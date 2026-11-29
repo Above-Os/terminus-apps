@@ -12,7 +12,7 @@ inactive: false
 {{- range splitList "," (index $env $key | default "") }}
 {{- with trim . }}
 {{- $name := lower . }}
-{{- /* The pinned upstream settings contain one mixed-case engine name. */}}
+{{- /* On image upgrades, check engines[].name in the new searx/settings.yml for mixed-case names and test their lowercase inputs here. */}}
 {{- if eq $name "torznab eztv" }}
 {{- $name = "Torznab EZTV" }}
 {{- end }}
