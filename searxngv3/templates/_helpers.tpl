@@ -22,3 +22,7 @@ inactive: false
 {{- end }}
 {{- $preferences | toJson }}
 {{- end }}
+
+{{- define "searxng.contactURL" -}}
+{{- index (.Values.olaresEnv | default dict) "SEARXNG_CONTACT_URL" | default "" | trim -}}
+{{- end }}
