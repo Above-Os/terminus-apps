@@ -83,6 +83,28 @@ data:
         export LD_LIBRARY_PATH="${LLAMA_SERVER_DIR}/lib:${LD_LIBRARY_PATH}"
     fi
 
+    # On SYCL every new process links and JIT-compiles the vision kernels on its first image (~2s),
+    # and neither the driver's compiler cache nor llama-server's --warmup covers that path. One tiny
+    # image right after startup pays it before a real request does. Runs as a child of the engine's
+    # process group, so supervise_engine's restart kills it together with the engine.
+    warmup_image() {
+        port=${LLAMACPP_PORT:-8081}
+        tries=0
+        until curl -sf -m 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 1800 ] || return 0
+            sleep 2
+        done
+        png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR42u3NMQ0AAAwDoEqv9KrYsQQMkB6LQCAQCAQCgUAg+BIMLd4AWwUPN68AAAAASUVORK5CYII='
+        body='{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,'"$png"'"}}]}],"max_tokens":1,"cache_prompt":false}'
+        started=$(date +%s)
+        if curl -sf -m 300 -o /dev/null -H 'Content-Type: application/json' -d "$body" "http://127.0.0.1:${port}/v1/chat/completions"; then
+            log "image warmup done in $(($(date +%s) - started))s"
+        else
+            log "image warmup failed"
+        fi
+    }
+
     run_llamacpp() {
         # Preserve container CMD extras before ENGINE_ARGS word-splitting.
         extra_argv="$*"
@@ -109,6 +131,9 @@ data:
         chat_defaults='--reasoning off'
         case " ${ARGV} " in *" --embedding "*) chat_defaults= ;; esac
         log "starting llama.cpp with -hf=$MODEL_NAME alias=${MODEL_NAME:-unset} argv=${chat_defaults:+$chat_defaults }${ARGV:-<empty>} (bin=$LLAMA_SERVER_BIN)"
+        if [ "${LLAMACPP_WARMUP_IMAGE:-0}" = "1" ] && [ -n "$chat_defaults" ]; then
+            warmup_image &
+        fi
         # shellcheck disable=SC2086  # intentional word-splitting of chat_defaults, ARGV and extra_argv
         exec "$LLAMA_SERVER_BIN" \
             -hf "$MODEL_NAME" \
