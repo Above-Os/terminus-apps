@@ -85,16 +85,17 @@ data:
 
     # On SYCL every new process links and JIT-compiles the vision kernels on its first image (~2s),
     # and neither the driver's compiler cache nor llama-server's --warmup covers that path. One tiny
-    # image right after startup pays it before a real request does. Runs as a child of the engine's
-    # process group, so supervise_engine's restart kills it together with the engine.
+    # image right after startup pays it before a real request does. It is detached so PID 1 reaps it
+    # (llama-server never reaps children), and dash without a tty keeps every process in one group,
+    # so a restart only kills the engine PID: the warmup watches that PID and gives up once it's gone.
     warmup_image() {
+        engine_pid=$1
         port=${LLAMACPP_PORT:-8081}
-        tries=0
         until curl -sf -m 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; do
-            tries=$((tries + 1))
-            [ "$tries" -lt 1800 ] || return 0
+            kill -0 "$engine_pid" 2>/dev/null || return 0
             sleep 2
         done
+        kill -0 "$engine_pid" 2>/dev/null || return 0
         png='iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR42u3NMQ0AAAwDoEqv9KrYsQQMkB6LQCAQCAQCgUAg+BIMLd4AWwUPN68AAAAASUVORK5CYII='
         body='{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,'"$png"'"}}]}],"max_tokens":1,"cache_prompt":false}'
         started=$(date +%s)
@@ -132,7 +133,9 @@ data:
         case " ${ARGV} " in *" --embedding "*) chat_defaults= ;; esac
         log "starting llama.cpp with -hf=$MODEL_NAME alias=${MODEL_NAME:-unset} argv=${chat_defaults:+$chat_defaults }${ARGV:-<empty>} (bin=$LLAMA_SERVER_BIN)"
         if [ "${LLAMACPP_WARMUP_IMAGE:-0}" = "1" ] && [ -n "$chat_defaults" ]; then
-            warmup_image &
+            # exec keeps this PID, so it is llama-server's PID once the engine starts.
+            read -r engine_pid _ < /proc/self/stat
+            ( warmup_image "$engine_pid" & )
         fi
         # shellcheck disable=SC2086  # intentional word-splitting of chat_defaults, ARGV and extra_argv
         exec "$LLAMA_SERVER_BIN" \
