@@ -84,6 +84,14 @@ spec:
           configMap:
             name: llm-init-wrappers
             defaultMode: 0555
+{{- if $isIntelGpu }}
+        # The Intel driver JIT-compiles SYCL kernels on first use (~55s on the
+        # first long prefill); keeping its compiler cache across Pods avoids it.
+        - name: neo-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/llm-init-run/{{ .Release.Name }}-neo"
+            type: DirectoryOrCreate
+{{- end }}
       containers:
         - name: llamacpp
 {{- if $isIntelGpu }}
@@ -144,6 +152,10 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
+{{- if $isIntelGpu }}
+            - name: neo-cache
+              mountPath: /root/.cache/neo_compiler_cache
+{{- end }}
           resources:
             # nvidia.com/gpumem is the per-instance GPU memory quota read by the
             # Olares gpu-inject webhook (accelerator is -1/auto, can't carry it).
