@@ -22,11 +22,11 @@
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
 {{- $engineArgs = include "llamacppqwen3635ba3bbyaudiov3.engineArgs" (dict "Args" $engineArgs "IsCpu" $isCpuMode) -}}
 {{- /* nvidia.com/gpumem needs a BARE MiB int; Spark unified memory reuses the
-       same value as pod memory ("<MiB>Mi"). Intel uses pod annotations for its 22Gi quota.
+       same value as pod memory ("<MiB>Mi"). Intel uses pod annotations for its 20Gi quota.
        CPU mode skips GPU inject and gpumem. */ -}}
 {{- $gpuMiB := include "llmbase.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "4096") -}}
 {{- if $isIntelGpu -}}
-{{- $gpuMiB = "22528" -}}
+{{- $gpuMiB = "20480" -}}
 {{- end -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
@@ -84,10 +84,18 @@ spec:
           configMap:
             name: llm-init-wrappers
             defaultMode: 0555
+{{- if $isIntelGpu }}
+        # The Intel driver JIT-compiles SYCL kernels on first use (~55s on the
+        # first long prefill); keeping its compiler cache across Pods avoids it.
+        - name: neo-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/llm-init-run/{{ .Release.Name }}-neo"
+            type: DirectoryOrCreate
+{{- end }}
       containers:
         - name: llamacpp
 {{- if $isIntelGpu }}
-          image: docker.io/beclab/ggml-org-llama.cpp:server-intel-b11718
+          image: docker.io/beclab/ggml-org-llama.cpp:server-intel-b12843
 {{- else }}
           image: docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10068
 {{- end }}
@@ -144,6 +152,10 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
+{{- if $isIntelGpu }}
+            - name: neo-cache
+              mountPath: /root/.cache/neo_compiler_cache
+{{- end }}
           resources:
             # nvidia.com/gpumem is the per-instance GPU memory quota read by the
             # Olares gpu-inject webhook (accelerator is -1/auto, can't carry it).
