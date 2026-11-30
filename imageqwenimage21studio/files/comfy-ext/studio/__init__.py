@@ -12,6 +12,7 @@ import collections
 import hashlib
 import importlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -175,8 +176,6 @@ class Studio:
                        state=os.path.join(data, "studio", "llm.json"))
         self.input_dir = folder_paths.get_input_directory()
         self.output_dir = folder_paths.get_output_directory()
-        self.poster_dir = os.path.join(data, "studio", "posters")
-        os.makedirs(self.poster_dir, exist_ok=True)
         os.makedirs(self.input_dir, exist_ok=True)
         self.store = Store(os.path.join(data, "db", "studio.db"), self.admin,
                            image_favorites=self.kind == "image" and not self.profile.get("composer"))
@@ -288,7 +287,43 @@ class Studio:
 
     def publish_asset(self, asset):
         if asset:
-            self.bus.publish("asset", asset, self.aud(asset))
+            self.bus.publish("asset", self.asset_view(asset), self.aud(asset))
+
+    @staticmethod
+    def asset_view(asset):
+        poster = None
+        if not asset["deleted"] and asset["kind"] in ("image", "video"):
+            poster = "/studio/api/poster/" + asset["id"]
+        return {**asset, "poster": poster}
+
+    @staticmethod
+    def asset_poster(asset):
+        # Serve a legacy preview while it remains available. Cleanup keeps
+        # it when the original cannot be used to rebuild it.
+        if asset["poster"]:
+            try:
+                with open(asset["poster"], "rb") as f:
+                    return f.read()
+            except OSError:
+                pass
+        try:
+            return media.poster(asset["path"], asset["kind"], asset["duration"])
+        except Exception as e:
+            log.warning("studio: poster for %s failed: %s", asset["id"], e)
+            return None
+
+    def cleanup_legacy_previews(self):
+        from .cleanup_posters import cleanup
+
+        try:
+            report = cleanup(self.data, apply=True)
+        except Exception:
+            log.exception("studio: legacy preview cleanup failed")
+            return
+        if report["removed"]:
+            log.info("studio: removed %d legacy previews", len(report["removed"]))
+        if report["blocked"]:
+            log.warning("studio: kept %d legacy previews that could not be safely removed", len(report["blocked"]))
 
     def user_of(self, request):
         """The Olares user behind the request: X-Bfl-User, which the Olares
@@ -331,13 +366,6 @@ class Studio:
         while True:
             await asyncio.get_event_loop().run_in_executor(None, self.directory.refresh)
             await asyncio.sleep(RESYNC)
-
-    def user_dir(self, root, owner):
-        """root/.users/<owner>: Olares Files shows a user only their own
-        folder under .users (from 1.12.9)."""
-        d = os.path.join(root, ".users", owner or "_")
-        os.makedirs(d, exist_ok=True)
-        return d
 
     def space_path(self, owner, project, kind):
         """input/.users/<owner>/<Private or the project's folder>/<kind>."""
@@ -474,7 +502,7 @@ class Studio:
     # asset registration
 
     def _ingest(self, tmp, filename, source, owner="", job_id=None, keep_path=False, md5=None, project=None):
-        """Probe a file, move it into place and make its poster (worker thread)."""
+        """Probe a file and move it into place (worker thread)."""
         aid = uuid.uuid4().hex
         md5 = md5 or file_md5(tmp)
         src = tmp
@@ -495,11 +523,6 @@ class Studio:
                 info = media.probe(path)
             else:
                 os.replace(src, path)
-        poster = None
-        try:
-            poster = media.poster(path, info["kind"], os.path.join(self.user_dir(self.poster_dir, owner), aid + ".webp"), info["duration"])
-        except Exception as e:
-            log.warning("studio: poster for %s failed: %s", path, e)
         name = clean_name(os.path.splitext(filename)[0], info["kind"])
         if source == "output" and info["kind"] == "image":
             name = name[:IMAGE_OUTPUT_NAME_MAX].rstrip()
@@ -508,7 +531,7 @@ class Studio:
             "name": name,
             "path": path, "mime": info["mime"], "bytes": os.path.getsize(path),
             "width": info["width"], "height": info["height"], "duration": info["duration"],
-            "has_audio": info["has_audio"], "poster": poster, "job_id": job_id, "md5": md5, "owner": owner,
+            "has_audio": info["has_audio"], "job_id": job_id, "md5": md5, "owner": owner,
             "fps": info.get("fps"), "frame_count": info.get("frame_count"),
             "project": project["id"] if project else None,
         }
@@ -1093,7 +1116,6 @@ class Studio:
             if a and not a.get("deleted") and it.get("role") != "mask" and (owner is None or self.sees_asset(a, owner, admin)):
                 rows.append((it.get("role") or "", a))
         edge = 1024 if sum(a["kind"] != "audio" for _, a in rows) <= 3 else 768
-        loop = asyncio.get_event_loop()
         out, images, n, seen = [], [], {}, set()
         for role, a in rows:
             tok, label = "{{%s}}" % a["id"], ""
@@ -1101,12 +1123,16 @@ class Studio:
                 n[role] = n.get(role, 0) + 1
                 label = tokens[role].replace("{n}", str(n[role]))
             seen.add(a["id"])
-            src = a["path"] if a["kind"] == "image" else a.get("poster") if a["kind"] == "video" else None
             attached = ""
-            if attach and src and os.path.exists(src) and len(images) < LLM_IMAGES:
+            if attach and len(images) < LLM_IMAGES and a["kind"] in ("image", "video"):
                 try:
-                    images.append((tok, await loop.run_in_executor(None, media.data_url, src, edge)))
-                    attached = "image attached" if a["kind"] == "image" else "a frame of it attached"
+                    src = a["path"]
+                    if a["kind"] == "video":
+                        frame = await self.run(self.asset_poster, a)
+                        src = io.BytesIO(frame) if frame else None
+                    if src is not None:
+                        images.append((tok, await self.run(media.data_url, src, edge)))
+                        attached = "image attached" if a["kind"] == "image" else "a frame of it attached"
                 except Exception as e:
                     log.info("studio: rewrite skips %s: %s", a["id"], e)
             out.append({"token": tok, "role": role, "kind": a["kind"], "name": a.get("name"), "duration": a.get("duration"),
@@ -1198,12 +1224,12 @@ class Studio:
         for aid in ids:
             a = self.store.asset(aid)
             if a:
-                assets[aid] = a
+                assets[aid] = self.asset_view(a)
         return web.json_response({"jobs": [self.job_view(j) for j in jobs], "assets": assets, "queue": self.queue_snapshot(), "seq": self.bus.seq, **extra})
 
     async def h_asset(self, request):
         a = self.asset_for(request, request.match_info["id"])
-        return web.json_response(a) if a else self.err(404, "not_found", "No such asset")
+        return web.json_response(self.asset_view(a)) if a else self.err(404, "not_found", "No such asset")
 
     async def h_job(self, request):
         job = self.job_for(request, request.match_info["id"])
@@ -1441,12 +1467,12 @@ class Studio:
             same = self.store.asset_by_md5(md5, owner, pid)
             if same:
                 self._rm(tmp)
-                return web.json_response({**same, "deduped": True})
+                return web.json_response({**self.asset_view(same), "deduped": True})
             a = await self.run(self._ingest, tmp, field.filename, source, owner=owner, md5=md5, project=project)
             same = self.store.asset_by_md5(md5, owner, pid)
             if same:
-                self._rm(a["path"], a["poster"])
-                return web.json_response({**same, "deduped": True})
+                self._rm(a["path"])
+                return web.json_response({**self.asset_view(same), "deduped": True})
         except web.HTTPRequestEntityTooLarge:
             self._rm(tmp)
             return self.err(413, "too_large", "Files up to 512 MB", limit=UPLOAD_LIMIT)
@@ -1459,7 +1485,7 @@ class Studio:
             return self.err(500, "upload_failed", str(e)[:300])
         asset = self.store.add_asset(a)
         self.publish_asset(asset)
-        return web.json_response(asset)
+        return web.json_response(self.asset_view(asset))
 
     @staticmethod
     def _rm(*paths):
@@ -1479,7 +1505,7 @@ class Studio:
         assets = self.store.assets(q.get("kind"), q.get("source"), q.get("q"), q.get("starred") == "1",
                                    q.get("before"), min(200, int(q.get("limit", 60))),
                                    owner=user, project=pid, after=q.get("after"))
-        result = {"assets": assets}
+        result = {"assets": [self.asset_view(a) for a in assets]}
         if q.get("with_jobs") == "1":
             ids = {a["job_id"] for a in assets if a["job_id"]}
             jobs = self.store.jobs(owner=user, project=pid, limit=len(ids), ids=ids)
@@ -1491,7 +1517,7 @@ class Studio:
         if not MD5_RE.match(md5):
             return self.err(400, "bad_md5", "Expected 32 hex digits")
         a = self.store.asset_by_md5(md5, self.user_of(request), request.query.get("project") or None)
-        return web.json_response(a) if a else self.err(404, "not_found", "No such asset")
+        return web.json_response(self.asset_view(a)) if a else self.err(404, "not_found", "No such asset")
 
     async def h_asset_patch(self, request):
         aid = request.match_info["id"]
@@ -1518,7 +1544,7 @@ class Studio:
             job = self.store.job(a["job_id"])
             if job and not job["deleted"] and self.aud(job) == self.aud(a):
                 self.publish_job(job)
-        return web.json_response(a)
+        return web.json_response(self.asset_view(a))
 
     async def h_asset_delete(self, request):
         aid = request.match_info["id"]
@@ -1557,7 +1583,7 @@ class Studio:
             return self.err(500 if "ffmpeg" not in str(e) else 501, "trim_failed", str(e)[:300])
         asset = self.store.add_asset(n)
         self.publish_asset(asset)
-        return web.json_response(asset)
+        return web.json_response(self.asset_view(asset))
 
     async def h_frame(self, request):
         body = await self.body(request)
@@ -1578,7 +1604,7 @@ class Studio:
             return self.err(500, "frame_failed", str(e)[:300])
         asset = self.store.add_asset(n)
         self.publish_asset(asset)
-        return web.json_response(asset)
+        return web.json_response(self.asset_view(asset))
 
     async def h_media(self, request):
         a = self.asset_for(request, request.match_info["id"])
@@ -1602,10 +1628,13 @@ class Studio:
 
     async def h_poster(self, request):
         a = self.asset_for(request, request.match_info["id"])
-        if not a or not a.get("poster") or not os.path.exists(a["poster"]):
-            return self.err(404, "not_found", "No poster")
-        return web.FileResponse(a["poster"], headers={"Content-Type": "image/webp", "Cache-Control": "private, max-age=31536000, immutable",
-                                                      "X-Content-Type-Options": "nosniff"})
+        if a and not a["deleted"] and a["kind"] in ("image", "video"):
+            body = await self.run(self.asset_poster, a)
+            if body:
+                return web.Response(body=body, content_type="image/webp",
+                                    headers={"Cache-Control": "private, max-age=31536000, immutable",
+                                             "X-Content-Type-Options": "nosniff"})
+        return self.err(404, "not_found", "No poster")
 
     # examples
 
@@ -1664,11 +1693,11 @@ class Studio:
                     return self.err(500, "example_failed", str(e)[:300])
                 asset = self.store.asset_by_md5(md5, owner, pid)
                 if asset:
-                    self._rm(n["path"], n["poster"])
+                    self._rm(n["path"])
                 else:
                     asset = self.store.add_asset(n)
                     self.publish_asset(asset)
-            out.append({"role": a["role"], "asset": asset})
+            out.append({"role": a["role"], "asset": self.asset_view(asset)})
         return web.json_response({"assets": out})
 
     async def h_model_add(self, request):
@@ -1832,6 +1861,7 @@ def setup():
     for coro in (studio.event_loop(), studio.queue_loop(), studio.reconcile_loop(), studio.directory_loop()):
         server.loop.create_task(coro)
     server.loop.run_in_executor(None, studio.backfill_md5)
+    server.loop.run_in_executor(None, studio.cleanup_legacy_previews)
     if studio.llm.base and studio.rewrite_modes:
         server.loop.create_task(studio.llm.probe())
     log.info("studio: ready, variant %s, %d flows", studio.preferred or "-", len(studio.flows))
