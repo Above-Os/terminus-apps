@@ -31,7 +31,7 @@ spec:
           image: docker.io/beclab/aboveos-busybox:1.37.0
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
           command: ["sh", "-c"]
           args:
             - |
@@ -45,7 +45,8 @@ spec:
                 exit 0
               fi
 
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
+              PENDING="${DEST}/.migration_from_appcache_pending"
+              if [ ! -f "$PENDING" ] && [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
                 echo "[migrate] appData already has data, skip."
                 echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
                 exit 0
@@ -53,8 +54,10 @@ spec:
 
               if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
                 echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
+                touch "$PENDING"
+                cp -R "$SOURCE"/. "$DEST"/
                 echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
+                rm -f "$PENDING"
                 echo "[migrate] done; legacy appCache left intact for rollback."
               else
                 echo "[migrate] no legacy data, fresh install."
@@ -66,22 +69,6 @@ spec:
               readOnly: true
             - name: mealie-data
               mountPath: /new-data
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              mkdir -p /app/data
-              chown 1000:1000 /app/data
-              find /app/data ! -user 1000 -exec chown 1000:1000 {} +
-          volumeMounts:
-            - name: mealie-data
-              mountPath: /app/data
       containers:
         - name: mealie
           image: "docker.io/beclab/mealie-recipes-mealie:v3.30.0"
