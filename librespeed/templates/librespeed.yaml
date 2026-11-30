@@ -39,13 +39,13 @@ spec:
         - name: prepare-persistent-state
           image: docker.io/beclab/harveyff-utils-jq:v0.0.1
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
           command: ["sh", "-ec"]
           args:
             - |
               for d in /data /data/.librespeed-state /data/.php-upgrade-backup; do
                 mkdir -p "$d"
-                chown 1000:1000 "$d"
               done
               chmod 750 /data/.librespeed-state /data/.php-upgrade-backup
           volumeMounts:
@@ -247,7 +247,19 @@ spec:
             - |
               export OBFUSCATION_SALT="$(cat /data/.librespeed-state/obfuscation-salt)"
               [[ "$OBFUSCATION_SALT" =~ ^0x[0-9a-fA-F]{8}$ ]]
-              exec bash /entrypoint.sh
+              # Stage Apache's packaged configuration for the unprivileged server.
+              export APACHE_CONFDIR="$(mktemp -d)"
+              cp -R /etc/apache2/. "$APACHE_CONFDIR/"
+              export APACHE_RUN_DIR="$APACHE_CONFDIR/run" APACHE_LOCK_DIR="$APACHE_CONFDIR/lock"
+              export APACHE_PID_FILE="$APACHE_RUN_DIR/apache2.pid"
+              mkdir -p "$APACHE_RUN_DIR" "$APACHE_LOCK_DIR"
+              # The generated site belongs to this process. PostgreSQL does not use /database.
+              sed -e 's|/etc/apache2/|"${APACHE_CONFDIR}"/|g' \
+                  -e '/^[[:space:]]*chown -R \(apache\|www-data\) \/\(database\|var\/www\/html\)\//s/.*/  :/' \
+                  -e '/^[[:space:]]*mkdir -p \/database\//s/.*/  :/' \
+                  -e 's|^  exec apache2-foreground$|  exec apache2-foreground -d "$APACHE_CONFDIR"|' \
+                  /entrypoint.sh > "$APACHE_CONFDIR/start.sh"
+              exec bash "$APACHE_CONFDIR/start.sh"
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -307,6 +319,8 @@ spec:
               containerPort: {{ .Values.port | default 8080 }}
               protocol: TCP
           volumeMounts:
+            - name: generated-site
+              mountPath: /var/www/html
             - name: librespeed-data
               mountPath: /data
               readOnly: true
@@ -319,6 +333,8 @@ spec:
               readOnly: true
       restartPolicy: Always
       volumes:
+        - name: generated-site
+          emptyDir: {}
         - name: librespeed-init-sql
           configMap:
             name: librespeed-init-sql
