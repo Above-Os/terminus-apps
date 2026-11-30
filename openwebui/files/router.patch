@@ -1,0 +1,90 @@
+--- a/config.py
++++ b/config.py
+@@ -37,6 +37,7 @@
+     log,
+ )
+ from open_webui.models.config import Config
++from open_webui.olares_router import seed_router_connection
+ from open_webui.utils.json_codec import JSONCodec
+ 
+ 
+@@ -44,6 +45,7 @@
+     await Config.rename_prefix('rag.web', 'web')
+     await Config.repair_config_rows()
+     await Config.seed_defaults(DEFAULT_CONFIG)
++    await seed_router_connection()
+ 
+ 
+ async def async_reset_config():
+--- a/routers/openai.py
++++ b/routers/openai.py
+@@ -35,6 +35,7 @@
+ from open_webui.internal.db import get_async_session
+ from open_webui.models.access_grants import AccessGrants
+ from open_webui.models.config import Config
++from open_webui.olares_router import chat_catalog
+ from open_webui.models.groups import Groups
+ from open_webui.models.models import Models
+ from open_webui.models.users import UserModel
+@@ -124,7 +125,8 @@
+ ):
+     if is_anthropic_url(url):
+         return await get_anthropic_models(url, key, user=user)
+-    return await send_get_request(request, f'{url}/models', key, user=user, config=config)
++    payload = await send_get_request(request, f'{url}/models', key, user=user, config=config)
++    return chat_catalog(url, payload)
+ 
+ 
+ def openai_reasoning_model_handler(payload):
+--- a/routers/images.py
++++ b/routers/images.py
+@@ -29,6 +29,7 @@
+ from open_webui.internal.db import get_async_session
+ from open_webui.models.chats import Chats
+ from open_webui.models.config import Config
++from open_webui.olares_router_images import ROUTER_URL, collect_router_images, router_error
+ from open_webui.retrieval.web.utils import assert_identity_encoding, get_ssrf_safe_session, validate_url
+ from open_webui.routers.files import get_file_content_by_id, upload_file_handler
+ from open_webui.utils.access_control import has_permission
+@@ -647,7 +648,7 @@
+             if ENABLE_FORWARD_USER_INFO_HEADERS:
+                 headers = include_user_info_headers(headers, user)
+ 
+-            url = f'{image_config.IMAGES_OPENAI_API_BASE_URL}/images/generations'
++            url = f"{image_config.IMAGES_OPENAI_API_BASE_URL.rstrip('/')}/images/generations"
+             if image_config.IMAGES_OPENAI_API_VERSION:
+                 url = f'{url}?api-version={image_config.IMAGES_OPENAI_API_VERSION}'
+ 
+@@ -672,16 +673,30 @@
+             }
+ 
+             session = await get_session()
++            is_router = image_config.IMAGES_OPENAI_API_BASE_URL.rstrip('/') == ROUTER_URL
++            needs_async = False
+             async with session.post(
+                 url=url,
+                 json=data,
+                 headers=headers,
+                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
++                **({'allow_redirects': False} if is_router else {}),
+             ) as r:
+-                r.raise_for_status()
+-                res = await r.json(content_type=None)
++                if is_router and not 200 <= r.status < 300:
++                    error = await router_error(r)
++                    needs_async = r.status == 400 and error.get('code') == 'image_generation_async_required'
++                    if not needs_async:
++                        raise ValueError(f"Router HTTP {r.status}: {error.get('message') or r.reason}")
++                else:
++                    r.raise_for_status()
++                    res = await r.json(content_type=None)
+ 
+             images = []
++            if needs_async:
++                for image_data, content_type in await collect_router_images(session, data, headers):
++                    _, image_file = await upload_image(request, image_data, content_type, {**data, **metadata}, user)
++                    images.append(image_file)
++                return images
+ 
+             for image in res['data']:
+                 if image_url := image.get('url', None):

@@ -1,6 +1,8 @@
 {{- $appDomainENV := split "," .Values.domain.openwebui -}}
 {{- $appDomain := index $appDomainENV "_0" -}}
 {{- $topDomain := regexReplaceAll ".*?([^.]+\\.[^.]+)$" $appDomain "$1" -}}
+{{- $routerURL := printf "https://router.%s/v1" .Values.user.zone -}}
+{{- $webuiImage := "docker.io/beclab/open-webui-open-webui:v0.13.3" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $persistSecretKey := true -}}
 {{- if hasKey $oe "ENABLE_WEBUI_SECRET_KEY_PERSIST" -}}
@@ -37,6 +39,8 @@ spec:
       io.kompose.service: openwebui
   template:
     metadata:
+      annotations:
+        checksum/router: {{ include (print $.Template.BasePath "/router-configmap.yaml") . | sha256sum }}
       labels:
         io.kompose.service: openwebui
         io.kompose.network/chrome-default: "true"
@@ -103,6 +107,29 @@ spec:
               mountPath: /backup-scripts
               readOnly: true
 {{- end }}
+        - name: prepare-router
+          image: {{ $webuiImage | quote }}
+          command: ['sh', '-ec']
+          args:
+            - |
+              cd /router-overlay
+              mkdir -p routers
+              cp /app/backend/open_webui/config.py .
+              cp /app/backend/open_webui/routers/openai.py /app/backend/open_webui/routers/images.py routers/
+              git apply /router-files/router.patch
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: router-files
+              mountPath: /router-files
+              readOnly: true
+            - name: router-overlay
+              mountPath: /router-overlay
       containers:
         # Sidecar: fill missing user Settings→Interface keys with false after signup.
         # Looping (not init) so registration after pod start is still covered.
@@ -131,7 +158,7 @@ spec:
               mountPath: /scripts
               readOnly: true
         - name: openwebui
-          image: "docker.io/beclab/open-webui-open-webui:v0.13.3"
+          image: {{ $webuiImage | quote }}
           ports:
             - containerPort: 8080
 
@@ -155,6 +182,12 @@ spec:
             failureThreshold: 60
 
           env:
+            - name: OLARES_ROUTER_URL
+              value: {{ $routerURL | quote }}
+            - name: OPENAI_API_BASE_URLS
+              value: {{ $routerURL | quote }}
+            - name: OPENAI_API_CONFIGS
+              value: {{ dict $routerURL (dict "auth_type" "none") | toJson | quote }}
             - name: TZ
               value: Etc/UTC
 {{- if $persistSecretKey }}
@@ -221,8 +254,34 @@ spec:
           volumeMounts:
             - name: appdata
               mountPath: /app/backend/data
+            - name: router-files
+              mountPath: /app/backend/open_webui/olares_router.py
+              subPath: olares_router.py
+              readOnly: true
+            - name: router-overlay
+              mountPath: /app/backend/open_webui/config.py
+              subPath: config.py
+              readOnly: true
+            - name: router-overlay
+              mountPath: /app/backend/open_webui/routers/openai.py
+              subPath: routers/openai.py
+              readOnly: true
+
+            - name: router-files
+              mountPath: /app/backend/open_webui/olares_router_images.py
+              subPath: olares_router_images.py
+              readOnly: true
+            - name: router-overlay
+              mountPath: /app/backend/open_webui/routers/images.py
+              subPath: routers/images.py
+              readOnly: true
 
       volumes:
+        - name: router-files
+          configMap:
+            name: openwebui-router
+        - name: router-overlay
+          emptyDir: {}
 {{- if $backupWebuiDbEnabled }}
         - name: backup-scripts
           configMap:
