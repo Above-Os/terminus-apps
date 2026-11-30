@@ -167,7 +167,9 @@ def data_url(path, edge):
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def poster(path, kind, dst, duration=None):
+def poster(path, kind, duration=None):
+    """A WebP thumbnail or video frame, without writing a file."""
+    dst = io.BytesIO()
     if kind == "image":
         with Image.open(path) as im:
             _save_poster(im, dst)
@@ -176,7 +178,7 @@ def poster(path, kind, dst, duration=None):
         _save_poster(_frame_at(path, t), dst)
     else:
         return None
-    return dst
+    return dst.getvalue()
 
 
 def grab_frame(path, dst, t=None, last=False):
