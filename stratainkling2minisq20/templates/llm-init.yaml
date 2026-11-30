@@ -11,7 +11,6 @@
 {{- $supportsGroups := dict
       "vision" "supports_vision"
       "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
-      "thinking" "supports_reasoning,supports_reasoning_effort"
       "none" ""
       "embedding" "" -}}
 {{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
@@ -109,9 +108,14 @@ spec:
             - -ec
             - |
               hub={{ include "strata.hfPath" . | quote }}
-              repo="$hub/models--strata-engine--Inkling-2-Mini-Strata"
-              mkdir -p "$hub/.locks/models--strata-engine--Inkling-2-Mini-Strata" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-              chown 1000:1000 "$hub" "$hub/.locks" "$hub/.locks/models--strata-engine--Inkling-2-Mini-Strata" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots" /run/llm-init
+              mkdir -p "$hub/.locks"
+              chown 1000:1000 "$hub" "$hub/.locks" /run/llm-init
+              # One folder per Hugging Face repository in MODEL_SOURCE: the model pack and the DFlash 2 drafter.
+              for name in models--strata-engine--Inkling-2-Mini-Strata models--strata-engine--Inkling-2-Mini-DFlash2; do
+                repo="$hub/$name"
+                mkdir -p "$hub/.locks/$name" "$repo/blobs" "$repo/refs" "$repo/snapshots"
+                chown 1000:1000 "$hub/.locks/$name" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots"
+              done
           volumeMounts:
             - name: hf-cache
               mountPath: {{ include "strata.hfPath" . }}
@@ -140,14 +144,6 @@ spec:
 {{- if $modelSupports }}
             - name: MODEL_SUPPORTS
               value: "{{ $modelSupports }}"
-{{- end }}
-{{- with $oe.MODEL_REASONING_EFFORT }}
-            - name: MODEL_REASONING_EFFORT
-              value: {{ . | quote }}
-{{- end }}
-{{- with $oe.MODEL_REASONING_EFFORT_DEFAULT }}
-            - name: MODEL_REASONING_EFFORT_DEFAULT
-              value: {{ . | quote }}
 {{- end }}
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
