@@ -1,5 +1,5 @@
 # openclaw.json lifecycle:
-  # 1) init-permissions prepares named roots; UID 1000 seeds missing defaults.
+  # 1) init-dirs (UID 1000) prepares named roots and seeds missing defaults.
   # 2) Runtime: app reads/writes openclaw.json on app-data-config; changes persist across restarts.
   # 3) Helm upgrade: init only copies default when file is missing; never overwrites.
 {{- $openclawImage := "beclab/openclaw-openclaw:2026.11.3" -}}
@@ -41,10 +41,13 @@ spec:
         fsGroup: 1000
 
       initContainers:
-        - name: init-permissions
+        - name: init-dirs
           image: "beclab/aboveos-busybox:1.37.0"
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           command: ["sh", "-c"]
           args:
             - |
@@ -56,14 +59,17 @@ spec:
                        /home/node/letsencrypt/logs /home/node/.openclaw/skills \
                        /home/linuxbrew /home/linuxbrew/.linuxbrew; do
                 if [ -L "$d" ]; then
-                  echo "[init-permissions] refusing symlink at managed directory: $d" >&2
+                  echo "[init-dirs] refusing symlink at managed directory: $d" >&2
                   exit 1
                 fi
                 mkdir -p "$d"
-                chown 1000:1000 "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-dirs] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
               done
               chmod 700 /home/node /home/node/.openclaw
-              echo "[init-permissions] prepared fixed directory roots; no recursive traversal"
+              echo "[init-dirs] prepared fixed directory roots; no recursive traversal"
           volumeMounts:
             - name: app-data-config
               mountPath: /home/node/.openclaw
@@ -171,7 +177,7 @@ spec:
         # Flatten the olares-* skills baked into the brew-base image
         # (/skills-staging) into OpenClaw's managed skills dir
         # (~/.openclaw/skills = /home/node/.openclaw/skills). Runs after
-        # init-permissions (dir exists + owned 1000). Per-dir refresh so any
+        # init-dirs (dir exists + owned 1000). Per-dir refresh so any
         # user/bundled skills are never touched; skipped if the image has no
         # /skills-staging.
         - name: init-skills
@@ -498,6 +504,8 @@ spec:
         - image: "docker.io/beclab/docker:29.3.0-dind"
           name: docker-dind
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
