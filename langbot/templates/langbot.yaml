@@ -27,46 +27,12 @@ spec:
         # root-owned directory is replaced by a copy and the original, which
         # cannot be emptied, is kept beside it as *.root-owned-backup.
         - name: migrate-ownership
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+          image: rockchin/langbot:v4.10.10
           command:
-            - sh
+            - python
             - -c
             - |
-              set -u
-              uid=$(id -u)
-              list=/tmp/foreign
-              for root in /app/data /app/plugins; do
-                find "$root" -mindepth 1 -name '*.root-owned-backup*' -prune -o \
-                  \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null
-              done > "$list"
-              while IFS= read -r p; do
-                [ -e "$p" ] || continue
-                [ "$(stat -c %u "$p")" = "$uid" ] && continue
-                tmp="$p.migrating.$$"
-                rm -rf "$tmp"
-                if ! cp -r "$p" "$tmp"; then
-                  rm -rf "$tmp"
-                  echo "migrate-ownership: cannot read $p, left as is" >&2
-                  continue
-                fi
-                if [ -d "$p" ]; then
-                  bak="$p.root-owned-backup"
-                  [ -e "$bak" ] && bak="$bak.$(date +%s)"
-                  if mv "$p" "$bak"; then
-                    if mv "$tmp" "$p"; then
-                      echo "migrate-ownership: $p (original kept as $bak)"
-                      continue
-                    fi
-                    mv "$bak" "$p"
-                  fi
-                elif mv -f "$tmp" "$p"; then
-                  echo "migrate-ownership: $p"
-                  continue
-                fi
-                rm -rf "$tmp"
-                echo "migrate-ownership: cannot replace $p, left as is" >&2
-              done < "$list"
-              mkdir -p /app/data/.cache/uv
+{{ .Files.Get "files/migrate_ownership.py" | indent 14 }}
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
