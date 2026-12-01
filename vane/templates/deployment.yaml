@@ -85,7 +85,7 @@ spec:
             fi
             if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
               echo "[migrate] copying appCache/data -> appData/data..."
-              cp -a "$SOURCE"/. "$DEST"/
+              cp -R -P "$SOURCE"/. "$DEST"/
               echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
               echo "[migrate] done; legacy appCache left intact for rollback."
             else
@@ -116,7 +116,7 @@ spec:
             fi
             if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
               echo "[migrate] copying appCache/uploads -> appData/uploads..."
-              cp -a "$SOURCE"/. "$DEST"/
+              cp -R -P "$SOURCE"/. "$DEST"/
               echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
               echo "[migrate] done; legacy appCache left intact for rollback."
             else
@@ -147,7 +147,7 @@ spec:
             fi
             if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
               echo "[migrate] copying appCache/config -> appData/config..."
-              cp -a "$SOURCE"/. "$DEST"/
+              cp -R -P "$SOURCE"/. "$DEST"/
               echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
               echo "[migrate] done; legacy appCache left intact for rollback."
             else
@@ -178,7 +178,7 @@ spec:
             fi
             if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
               echo "[migrate] copying appCache/root -> appData/root..."
-              cp -a "$SOURCE"/. "$DEST"/
+              cp -R -P "$SOURCE"/. "$DEST"/
               echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
               echo "[migrate] done; legacy appCache left intact for rollback."
             else
@@ -191,6 +191,35 @@ spec:
           readOnly: true
         - name: app-cache-root
           mountPath: /new-data
+      - name: prepare-legacy-files
+        image: "docker.io/beclab/busybox:1.37"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+        command: ["sh", "-ec"]
+        args:
+          - |
+            # Previous versions wrote configuration, database and upload files as root.
+            # Replace only read-only regular files with a private, byte-verified copy.
+            for file in /data/* /uploads/* /indexed/uploaded_files.json; do
+              [ -f "$file" ] && [ ! -L "$file" ] && [ ! -w "$file" ] || continue
+              next=$(mktemp "${file%/*}/.vane-file.XXXXXX")
+              trap 'rm -f "$next"' EXIT
+              cat "$file" > "$next"
+              cmp -s "$file" "$next"
+              mv -f "$next" "$file"
+              trap - EXIT
+            done
+        volumeMounts:
+        - name: appcache
+          mountPath: /data
+        - name: appuploads
+          mountPath: /uploads
+        - name: appcache
+          mountPath: /indexed
+          subPath: uploads
       - name: getconfigfile
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
         imagePullPolicy: IfNotPresent
@@ -200,6 +229,10 @@ spec:
             const fs = require('fs');
             const cfgPath = '/home/vane/config.toml';
             const tplPath = '/home/vane-config/config.toml';
+            // Earlier releases could leave an empty directory at the file path.
+            if (fs.lstatSync(cfgPath, { throwIfNoEntry: false })?.isDirectory()) {
+              fs.rmdirSync(cfgPath);
+            }
             if (!fs.existsSync(cfgPath)) {
               fs.copyFileSync(tplPath, cfgPath);
             }
@@ -225,7 +258,10 @@ spec:
                 t = t.replace(re, '$1"' + escaped + '"');
               }
             }
-            fs.writeFileSync(cfgPath, t);
+            // Replace the file in the writable parent even if the old file is owned by root.
+            const nextPath = cfgPath + '.tmp-' + require('crypto').randomUUID();
+            fs.writeFileSync(nextPath, t, { flag: 'wx', mode: 0o600 });
+            fs.renameSync(nextPath, cfgPath);
         env:
         - name: OPENAI_APIKEY
           valueFrom:
@@ -263,31 +299,23 @@ spec:
         - mountPath: /home/vane-config/config.toml
           name: config
           subPath: config.toml
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /app-cache-root
-        resources:
-          limits:
-            cpu: 100m
-            memory: 64Mi
-          requests:
-            cpu: 10m
-            memory: 16Mi
-        volumeMounts:
-          - name:  app-cache-root
-            mountPath: /app-cache-root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: vane
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
+        command: ["sh", "-ec"]
+        args:
+          - |
+            cd /usr/local/searxng/searxng-src
+            export SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
+            export FLASK_APP=searx/webapp.py
+            /usr/local/searxng/searx-pyenv/bin/python -m flask run --host=0.0.0.0 --port=8080 &
+            cd /home/vane
+            exec node server.js
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          periodSeconds: 5
         env:
         - name: SEARXNG_API_URL
           value: {{ .Values.olaresEnv.SEARXNG_API_URL | default "" | quote }}
@@ -328,9 +356,6 @@ spec:
           name: appcache
         - mountPath: /home/vane/uploads
           name: appuploads
-        - mountPath: /home/vane/config.toml
-          name: appconfig
-          subPath: config.toml        
       volumes:
       - hostPath:
           path: '{{ .Values.userspace.appData }}/data'
