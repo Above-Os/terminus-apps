@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
     app.kubernetes.io/version: "3.9.0.0"
-    helm.sh/chart: radicale-1.0.16
+    helm.sh/chart: radicale-1.0.17
   annotations:
 spec:
   type: ClusterIP
@@ -33,7 +33,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
     app.kubernetes.io/version: "3.9.0.0"
-    helm.sh/chart: radicale-1.0.16
+    helm.sh/chart: radicale-1.0.17
 spec:
   revisionHistoryLimit: 3
   replicas: {{ .Values.workloads.radicale.replicaCount }}
@@ -53,21 +53,45 @@ spec:
       automountServiceAccountToken: true
       dnsPolicy: ClusterFirst
       enableServiceLinks: true
+      # Group 2999 lets the app user read collections written by 1.0.16 and
+      # earlier, which ran Radicale as UID/GID 2999.
       securityContext:
         fsGroup: 2999
       initContainers:
-        - name: fix-permissions
+        # Each file or folder still owned by another user is replaced by a copy
+        # owned by the app user. A replaced folder, which cannot be emptied, is
+        # kept beside it as *.old-owner-backup.
+        - name: migrate-ownership
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - "-c"
           args:
             - |
+              set -u
+              uid=$(id -u)
+              list=/tmp/foreign
+              find /data -mindepth 1 -name '*.old-owner-backup*' -prune -o \
+                \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null > "$list"
+              while IFS= read -r p; do
+                [ -e "$p" ] || continue
+                [ "$(stat -c %u "$p")" = "$uid" ] && continue
+                tmp="$p.migrating.$$"; rm -rf "$tmp"
+                if ! cp -r "$p" "$tmp"; then rm -rf "$tmp"; echo "migrate-ownership: cannot read $p, left as is" >&2; continue; fi
+                if [ -d "$p" ]; then
+                  bak="$p.old-owner-backup"; [ -e "$bak" ] && bak="$bak.$(date +%s)"
+                  if mv "$p" "$bak"; then
+                    if mv "$tmp" "$p"; then echo "migrate-ownership: $p (original kept as $bak)"; continue; fi
+                    mv "$bak" "$p"
+                  fi
+                elif mv -f "$tmp" "$p"; then echo "migrate-ownership: $p"; continue; fi
+                rm -rf "$tmp"; echo "migrate-ownership: cannot replace $p, left as is" >&2
+              done < "$list"
               mkdir -p /data/collections
-              chown -R 2999:2999 /data
-              chmod -R 770 /data
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           volumeMounts:
             - name: radicale-data
               mountPath: /data
