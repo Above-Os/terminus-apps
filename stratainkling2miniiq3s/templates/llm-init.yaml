@@ -11,6 +11,7 @@
 {{- $supportsGroups := dict
       "vision" "supports_vision"
       "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
+      "thinking" "supports_reasoning,supports_reasoning_effort"
       "none" ""
       "embedding" "" -}}
 {{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
@@ -82,18 +83,23 @@ spec:
             - |
               mkdir -p /run/llm-init
               chown 1000:1000 /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
+              # One rewrite. Later starts keep the card llm-init generated, including Console edits.
+              if [ -f /run/llm-init/.model-spec-reseeded ]; then
                 exit 0
               fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
+              if [ ! -f /run/llm-init/model-spec.json ] && [ -f /legacy-run-state/model-spec.json ]; then
                 stage=/run/llm-init/.legacy-migration
                 mkdir -p "$stage"
                 cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                rm -f "$stage/model-spec.json"
                 cp -a "$stage/." /run/llm-init/
                 rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
+              # Drop the card whether it was copied from Cache just now or was already in Common.
+              # A card on disk wins over MODEL_SUPPORTS. llm-init seeds a new one from the chart env when the file is absent.
+              rm -f /run/llm-init/model-spec.json /run/llm-init/.model-spec.migrating
+              touch /run/llm-init/.model-spec-reseeded
+              chown 1000:1000 /run/llm-init/.model-spec-reseeded
           volumeMounts:
             - {name: legacy-run-state, mountPath: /legacy-run-state, readOnly: true}
             - {name: run-state, mountPath: /run/llm-init}
@@ -144,6 +150,14 @@ spec:
 {{- if $modelSupports }}
             - name: MODEL_SUPPORTS
               value: "{{ $modelSupports }}"
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT }}
+            - name: MODEL_REASONING_EFFORT
+              value: {{ . | quote }}
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT_DEFAULT }}
+            - name: MODEL_REASONING_EFFORT_DEFAULT
+              value: {{ . | quote }}
 {{- end }}
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
