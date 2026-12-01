@@ -19,28 +19,33 @@ spec:
         io.kompose.service: jdownloader2
     spec:
       initContainers:
-        - name: init-chmod-data
+        # kubelet would create a missing subPath as root.
+        - name: init-downloads
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - '-c'
             - |
+              set -eu
               mkdir -p /home-data/Downloads/jdownloader2
-              # Only app-created Downloads subtree + appData — never recurse the whole Home.
-              chown -R 1000:1000 /home-data/Downloads/jdownloader2 /config-data
-          resources: {}
-          imagePullPolicy: IfNotPresent
+              test -w /home-data/Downloads/jdownloader2
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: home-downloads
               mountPath: /home-data
-            - name: config
-              mountPath: /config-data
-          securityContext:
-            runAsUser: 0
       containers:
         - name: jdownloader2
-          image: "docker.io/jlesage/jdownloader-2:v26.08.2"
+          image: "docker.io/beclab/jlesage-jdownloader-2:v26.08.2"
           imagePullPolicy: IfNotPresent
+          # The image's init sets up its users and /config as root, then runs
+          # JDownloader as USER_ID/GROUP_ID.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
           ports:
             - containerPort: 5800
           env:
