@@ -6,7 +6,7 @@ decoded, so time is a fixed part plus a per-chunk part. Fitted on One at
 768x512 (HAMi time slicing, models unloaded between jobs): Lite at 2, 6 and
 12 chunks (283, 828 and 1649 s), Pro at 3 chunks (2182-2189 s); Pro's
 per-chunk cost is taken as constant, as it is for both models on the
-RTX PRO 6000 up to 12 chunks (local-model-bench kandinsky-s2v). 512x512
+RTX PRO 6000 up to 12 chunks. 512x512
 portraits have two thirds of the tokens per frame and are scaled by that,
 not measured. The studio scales the result by this install's own history."""
 
