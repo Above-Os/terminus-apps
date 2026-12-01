@@ -21,16 +21,59 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-        - name: init-permissions
+        - name: init-assets
           image: docker.io/beclab/busybox:1.37
           command:
             - sh
             - -c
             - |
               set -eu
-              # Old images left upload directories owned by root. Replacing
-              # plugin files requires write permission on their parent directory.
-              for relative in . uploads uploads/public uploads/private \
+              assets=/app/.assets
+              if [ "$(stat -c '%u' "$assets")" != 1000 ] || [ ! -w "$assets" ]; then
+                echo "$assets is not writable by uid 1000" >&2
+                exit 1
+              fi
+              # Images before 1.0.23 ran as root and left root-owned upload
+              # directories. uid 1000 cannot chown them, so each top-most
+              # foreign directory is replaced by a uid 1000 copy and the
+              # original is kept next to it as *.root-owned-backup.
+              find "$assets" -mindepth 1 -xdev -type d -name '*.uid1000-staging' > /tmp/staging
+              while IFS= read -r staging; do
+                [ -n "$staging" ] || continue
+                directory="${staging%.uid1000-staging}"
+                if [ ! -e "$directory" ] && [ -e "$directory.root-owned-backup" ]; then
+                  mv "$staging" "$directory"
+                  echo "Finished interrupted migration of $directory"
+                fi
+              done < /tmp/staging
+              find "$assets" -mindepth 1 -xdev -name '*.root-owned-backup' -prune -o \
+                -type d ! -user 1000 -print -prune > /tmp/foreign
+              while IFS= read -r directory; do
+                [ -n "$directory" ] || continue
+                backup="$directory.root-owned-backup"
+                staging="$directory.uid1000-staging"
+                if [ -e "$backup" ]; then
+                  echo "Backup already exists, skipping: $directory" >&2
+                  continue
+                fi
+                need=$(du -sk "$directory" | cut -f1)
+                free=$(df -Pk "$assets" | awk 'NR==2 {print $4}')
+                if [ "$need" -ge "$free" ]; then
+                  echo "Not enough free space to migrate $directory (${need}K needed, ${free}K free)" >&2
+                  continue
+                fi
+                rm -rf "$staging"
+                mkdir "$staging"
+                if ! cp -dR "$directory/." "$staging/"; then
+                  rm -rf "$staging"
+                  echo "Could not copy $directory; left unchanged" >&2
+                  continue
+                fi
+                mv "$directory" "$backup"
+                mv "$staging" "$directory"
+                echo "Migrated $directory; original kept at $backup"
+              done < /tmp/foreign
+              for relative in uploads uploads/public uploads/private \
                 uploads/public/plugin uploads/public/avatar uploads/public/form \
                 uploads/public/oauth uploads/public/logo uploads/public/template \
                 uploads/public/chat-data-visualization-code uploads/public/space-avatar \
@@ -39,37 +82,26 @@ spec:
                 uploads/private/automation uploads/private/record-history \
                 uploads/private/record-removal uploads/private/artifact \
                 uploads/private/workflow-run uploads/private/audit-log; do
-                directory="/app/.assets/$relative"
+                directory="$assets/$relative"
                 if [ -L "$directory" ]; then
                   echo "Refusing upload directory symlink: $directory" >&2
                   exit 1
                 fi
                 mkdir -p "$directory"
-                case "$(stat -c '%A' "$directory")" in
-                  drwx*) ;;
-                  *) chmod u+rwx "$directory" ;;
-                esac
-                if [ "$(stat -c '%u:%g' "$directory")" != '1000:1000' ]; then
-                  chown 1000:1000 "$directory"
-                fi
+                [ -w "$directory" ] || chmod u+rwx "$directory"
               done
-              mkdir -p /app/.temporary
-              chown 1000:1000 /app/.temporary
               touch /swagger/openapi.json
-              chown 1000:1000 /swagger/openapi.json
-              chown 1000:1000 /next-cache
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           volumeMounts:
             - mountPath: /app/.assets
               name: teable-data
               subPath: teable
-            - mountPath: /app/.temporary
-              name: teable-tmp
             - mountPath: /swagger
               name: swagger-write
-            - mountPath: /next-cache
-              name: next-cache
           imagePullPolicy: IfNotPresent
         - name: check-ready
           image: "docker.io/beclab/wait-for:0.1.0"

@@ -19,24 +19,33 @@ spec:
         app: teable-redis
     spec:
       initContainers:
-        - name: init-permissions
+        - name: set-aside-root-files
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          imagePullPolicy: IfNotPresent
           command:
             - sh
-            - "-c"
+            - -c
             - |
-              echo "[Init] Fixing permissions on /data..."
-              chown -R 1000:1000 /data
-              chmod -R 770 /data
-          resources: {}
+              set -eu
+              # Redis before 1.0.23 did not run as uid 1000 and left a dump
+              # that uid 1000 cannot read. It only holds cache and queue
+              # state, so start without it.
+              for f in /data/dump.rdb /data/appendonly.aof /data/appendonlydir; do
+                if [ -e "$f" ] && [ "$(stat -c '%u' "$f")" != 1000 ]; then
+                  backup="$f.root-owned-backup"
+                  [ ! -e "$backup" ] || backup="$backup-$(date -u +%Y%m%dT%H%M%SZ)"
+                  mv "$f" "$backup"
+                  echo "Moved $f to $backup"
+                fi
+              done
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: data
               mountPath: /data
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: Always
-          securityContext:
-            runAsUser: 0
       containers:
         - name: teable-redis
           image: "docker.io/beclab/aboveos-redis:7"
