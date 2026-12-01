@@ -65,7 +65,6 @@ spec:
             - -ec
             - |
               mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               # Reset derived state even when Common already contains a model card.
               rm -f /run/llm-init/run_state_generation \
                 /run/llm-init/model_download_finish /run/llm-init/model_path \
@@ -75,7 +74,6 @@ spec:
               if [ ! -f /run/llm-init/model-spec.json ] && [ -f /legacy-run-state/model-spec.json ]; then
                 # Only the model card survives migration; llm-init rebuilds runtime state.
                 cp /legacy-run-state/model-spec.json /run/llm-init/.model-spec.migrating
-                chown 1000:1000 /run/llm-init/.model-spec.migrating
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
               # Publish last: the independently started engine must not read old readiness.
@@ -88,23 +86,12 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.21
