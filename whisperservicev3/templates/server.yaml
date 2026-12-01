@@ -4,7 +4,7 @@
        cross-app HF Hub cache (App Common, /cache/hf/hub); the engine reads them
        via HF_HUB_CACHE and gates on /readyz. The English alignment weight is a
        torchaudio (download.pytorch.org) asset whisperX pulls lazily on first
-       word-level alignment; /root/.cache is a persistent hostPath so it is
+       word-level alignment; the Torch cache uses a persistent hostPath so it is
        downloaded once and cached (nltk + VAD are baked into the image). */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
@@ -34,17 +34,6 @@ spec:
       labels:
         app: whisperservice
     spec:
-      initContainers:
-        - name: prepare-storage
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command: [sh, -c, 'mkdir -p /state /request-data; chown 1000:1000 /state /request-data']
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: state
-              mountPath: /state
-            - name: requests
-              mountPath: /request-data
       containers:
         - name: whisperservice
           image: "docker.io/beclab/pavelzbornik-whisperx-fastapi:0.8.0"
@@ -80,6 +69,12 @@ spec:
                   key: HF_TOKEN
             # Read the big HF models from the shared cross-app cache populated by
             # the llm-init downloader (faster-whisper + pyannote).
+            - name: XDG_CACHE_HOME
+              value: /cache/whisper
+            - name: TORCH_HOME
+              value: /cache/whisper/torch
+            - name: UV_CACHE_DIR
+              value: /tmp/whisperx-uv-cache
             - name: HF_HOME
               value: /cache/hf
             - name: HF_HUB_CACHE
@@ -102,9 +97,30 @@ spec:
                 export DEVICE=cpu COMPUTE_TYPE=int8
               fi
               uv run --no-sync python - <<'PY'
+              import os
               import pathlib
+              import shutil
               import sqlite3
               destination = pathlib.Path('/state/records.db')
+              # Recreate stops the old service before this startup step. Keep SQLite's
+              # database and journal bytes together, including any uncheckpointed WAL.
+              for suffix in ('', '-wal', '-shm', '-journal'):
+                  current = destination.with_name(destination.name + suffix)
+                  if not current.is_file() or os.access(current, os.W_OK):
+                      continue
+                  if current.is_symlink():
+                      raise RuntimeError('Refusing to replace a linked task database: ' + str(current))
+                  staged = current.with_name('.' + current.name + '.uid-migration.pending')
+                  staged.unlink(missing_ok=True)
+                  with current.open('rb') as original:
+                      fd = os.open(staged, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
+                      with os.fdopen(fd, 'wb') as writable:
+                          shutil.copyfileobj(original, writable)
+                          writable.flush()
+                          os.fsync(writable.fileno())
+                  if staged.stat().st_size != current.stat().st_size:
+                      raise RuntimeError('Incomplete task database copy: ' + str(current))
+                  staged.replace(current)
               candidates = [pathlib.Path('/upgrade-backups/records.db'),
                             pathlib.Path('/legacy-data/records.db'),
                             pathlib.Path('/legacy-data/.upgrade-backups/records.db')]
@@ -148,7 +164,16 @@ spec:
             # Persistent app-local cache for the lazily-downloaded torchaudio
             # English alignment weight (and any other torch hub assets).
             - name: cache
-              mountPath: /root/.cache
+              mountPath: /cache/whisper
+            - name: cache
+              mountPath: /cache/whisper/torch/hub/checkpoints
+              subPath: torch/hub/checkpoints
+            - name: cache
+              mountPath: /app/logs
+              subPath: whisperx-logs
+            - name: cache
+              mountPath: /app/app/docs
+              subPath: whisperx-generated-docs
             - name: tmp
               mountPath: /tmp
             - name: data
@@ -242,7 +267,6 @@ spec:
             - -ec
             - |
               mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
               fi
@@ -250,9 +274,9 @@ spec:
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
                 mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
+                cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
+                cp -R "$stage/." /run/llm-init/
                 rm -rf "$stage"
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
@@ -263,23 +287,10 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.21
