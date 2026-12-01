@@ -1,0 +1,40 @@
+metadata:
+  description: "Qwen3.6-35B-A3B 在 Intel Arc vLLM 上运行，开启 MTP 投机解码，占 24Gi 显存分片：fp8 KV 缓存、前缀缓存，默认关闭思考。"
+  title: Qwen3.6-35B-A3B（Intel vLLM）
+
+spec:
+  upgradeDescription: |
+    v1.0.2：首个版本。Qwen3.6-35B-A3B，镜像 `beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`，仅支持 Intel 独显，占 24Gi 显存分片（32GB 的卡上还能放下 ASR 和 Kokoro TTS）。权重加载时量化为 int4（`sym_int4`），MTP 草稿 3 个 token、草稿 lm_head 用 int4，KV 缓存用 fp8，开启前缀缓存，上下文 48K，默认关闭思考。
+  fullDescription: |
+    **模型简介**
+    Qwen3.6-35B-A3B 是阿里巴巴 Qwen 系列的混合专家（MoE）视觉语言模型：总参数 35B，每个 token 激活约 3B，Gated DeltaNet 与注意力层混合，自带多 token 预测（MTP）层。支持思考、工具调用与图像理解。本应用用 vLLM 在 Intel Arc 上运行官方 BF16 权重 `Qwen/Qwen3.6-35B-A3B`，加载时量化为 int4。
+
+    **适用硬件**
+    32GB 显存的 Intel 独显，在 **Intel Arc Pro B70** 上调优；引擎只占 **24Gi** 显存分片，剩下的显存可以给小应用用。安装时选择 **`intel-gpu`** 模式。本应用不支持其他显卡。
+
+    **预设配置**
+    - 引擎镜像：`beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7` = `intel/llm-scaler-vllm:0.26.0-b2` 加上 V2 model runner 下的 MTP 修复和可选的 int4 草稿 lm_head。
+    - 权重：`--quantization sym_int4 --dtype float16`（加载时量化为 int4）。
+    - 投机解码：MTP，草稿 3 个 token，草稿 lm_head 用 int4。
+    - 执行器：`VLLM_USE_V2_MODEL_RUNNER=1`、`VLLM_XPU_ENABLE_XPU_GRAPH=1`、`-cc.cudagraph_mode=FULL_DECODE_ONLY`。
+    - KV 缓存用 fp8（`--kv-cache-dtype fp8`），Gated DeltaNet 状态仍为 float32。开启前缀缓存，但 XPU 上按 4096 token 的块缓存，只有超过约 8K token 的提示词才能命中。
+    - 思考：默认关闭（`--default-chat-template-kwargs.enable_thinking=false`）；单个请求可用 `chat_template_kwargs: {"enable_thinking": true}` 打开。
+    - 能力：思考、工具、视觉。
+    - 所需显存：`24Gi`。
+    - 上下文：单个请求 48K token（`--max-model-len 49152`）；KV 池约 5.5 万 token；最多 16 个并发请求。
+
+    **Intel Arc Pro B70 实测（24Gi 分片）**
+    - 解码：单用户短回复约 145 tok/s，512 token 回复 160–190 tok/s；两个用户总计 270 tok/s。
+    - 预填充：21K token 约 7,400 tok/s，42K token 约 3,900 tok/s。
+    - gsm8k（250 题，5-shot，关闭思考）：92.0%（fp16 KV 缓存为 91.2%）。
+    - 实际显存约 25 GiB，比分片多约 1 GiB（分片不计入的驱动内存），卡上需要留出这部分空间。
+
+    **工作流程说明**
+    首先，Model Console 下载并准备模型，然后 vLLM 在模型准备好后启动服务。这两个部分独立运行但共享文件与进度信息。
+
+    **技术栈说明**
+    - **vLLM**（`beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`）：运行模型并通过 8000 端口提供 API 服务
+    - **Model Console**：下载模型，展示进度，并通过 8090 端口提供 OpenAI API，代理到 vLLM
+
+    **模型存储**
+    所有模型文件存储在共享目录 `appCommon/huggingface`（挂载为 `/cache/hf/hub`），同类应用均使用此目录。
