@@ -56,26 +56,92 @@ spec:
               readOnly: true
             - name: api-vol
               mountPath: /new-data
-        - name: init-chmod-data
+        # Earlier versions ran this service as UID 1001, and plugin-daemon before 1.1.18
+        # as root. Hand their files to 1000: copy each top-level entry and keep the
+        # original beside it as *.root-owned-backup. Nothing is deleted or overwritten.
+        - name: export-legacy-storage
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
-          # busybox runs as root by default so can chown
           command:
             - sh
             - -c
             - |
-              set -eux
-              # ensure the directory exists then fix ownership
-              mkdir -p /app/api/storage
-              chown -R 1001:1001 /app/api/storage
-          resources: {}
+              set -eu
+              cd /data
+              for e in $(ls -A); do
+                case "$e" in *.root-owned-backup|*.migrating) continue ;; esac
+                [ "$(stat -c %u "$e")" = 1001 ] || continue
+                if tar -cf "/stage/$e.tar" "$e"; then
+                  echo "[export] $e"
+                else
+                  rm -f "/stage/$e.tar"
+                  echo "[export] $e could not be read, left in place"
+                fi
+              done
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: api-vol
-              mountPath: /app/api/storage
+              mountPath: /data
+            - name: legacy-stage
+              mountPath: /stage
+        - name: import-legacy-storage
+          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              cd /data
+              swap() {
+                rm -rf "$1.migrating"
+                mkdir "$1.migrating"
+                tar -xpf "$2" -C "$1.migrating"
+                mv "$1" "$1.root-owned-backup"
+                mv "$1.migrating/$1" "$1"
+                rmdir "$1.migrating"
+                echo "[import] $1"
+              }
+              for t in $(ls -A /stage); do
+                e=${t%.tar}
+                if [ -e "$e.root-owned-backup" ]; then
+                  echo "[import] $e.root-owned-backup already exists, $e left in place"
+                  continue
+                fi
+                swap "$e" "/stage/$t"
+              done
+              for e in $(ls -A); do
+                case "$e" in *.root-owned-backup|*.migrating) continue ;; esac
+                [ "$(stat -c %u "$e")" = 0 ] || continue
+                if [ -e "$e.root-owned-backup" ]; then
+                  echo "[import] $e.root-owned-backup already exists, $e left in place"
+                elif tar -cf /stage/root-owned.tar "$e"; then
+                  swap "$e" /stage/root-owned.tar
+                else
+                  echo "[import] $e could not be read, left in place"
+                fi
+                rm -f /stage/root-owned.tar
+              done
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: api-vol
+              mountPath: /data
+            - name: legacy-stage
+              mountPath: /stage
       containers:
         - name: api
           image: "docker.io/langgenius/dify-api:1.20.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           envFrom:
             - configMapRef:
                 name: dify-api-env
@@ -125,10 +191,16 @@ spec:
               cpu: "2"
               memory: 4Gi
           volumeMounts:
+            - name: app-logs
+              mountPath: /app/logs
             - mountPath: /app/api/storage
               name: api-vol
       restartPolicy: Always
       volumes:
+        - name: app-logs
+          emptyDir: {}
+        - name: legacy-stage
+          emptyDir: {}
         - name: api-vol-legacy
           hostPath:
             type: DirectoryOrCreate
