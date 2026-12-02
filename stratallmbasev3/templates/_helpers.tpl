@@ -61,8 +61,7 @@
        MODEL_SOURCE names in the official repositories (setup.py's catalog).
        values.yaml strata.family / strata.model name the build for a source this
        table does not know, such as a mirror repository. Rule: repository, file
-       pattern (the build is group 1 or 2), family, and a fixed build when the
-       repository holds only one. */ -}}
+       pattern (the build is group 1 or 2), family, and an optional fixed build. */ -}}
 {{- define "strata.build" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $s := .Values.strata | default dict -}}
@@ -79,6 +78,7 @@
       (list "unsloth/Qwen3.6-35B-A3B-MTP-GGUF" `^(?:.*/)?Qwen3\.6-35B-A3B-((?:UD-)?Q[0-9]_[A-Z0-9_]+)\.gguf$` "qwen36")
       (list "strata-engine/Hy4-Flash-Strata" `^(?:.*/)?Hy4-Flash-(SQ-[0-9]+)\.strata$` "hy4-flash")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-(SQ-[0-9]+)\.strata$` "inkling-2-mini")
+      (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-SQv2-20\.strata$` "inkling-2-mini" "SQ-20")
       (list "unsloth/Inkling-2-Mini-GGUF" `^(?:.*/)?Inkling-2-Mini-(UD-[A-Z0-9_]+)\.gguf$` "inkling-2-mini") -}}
 {{- $source := $oe.MODEL_SOURCE | default "" | trim -}}
 {{- $found := dict -}}
