@@ -21,66 +21,6 @@ type: Opaque
 data:
   coauthoring-secret: "{{ $coauthoring_secret }}"
 ---
-apiVersion: v1
-data:
-
-  local.json: |
-    {
-      "services": {
-        "CoAuthoring": {
-          "sql": {
-            "type": "postgres",
-            "dbHost": "{{ .Values.postgres.host }}",
-            "dbPort": "{{ .Values.postgres.port }}",
-            "dbName": "{{ .Values.postgres.databases.onlyoffice }}",
-            "dbUser": "{{ .Values.postgres.username }}",
-            "dbPass": "{{ .Values.postgres.password }}"
-          },
-          "token": {
-            "enable": {
-              "request": {
-                "inbox": true,
-                "outbox": true
-              },
-              "browser": true
-            },
-            "inbox": {
-              "header": "Authorization",
-              "inBody": false
-            },
-            "outbox": {
-              "header": "Authorization",
-              "inBody": false
-            }
-          },
-          "secret": {
-            "inbox": {
-              "string": "{{ $coauthoring_secret }}"
-            },
-            "outbox": {
-              "string": "{{ $coauthoring_secret }}"
-            },
-            "session": {
-              "string": "{{ $coauthoring_secret }}"
-            }
-          }
-        }
-      },
-      "rabbitmq": {
-        "url": "amqp://guest:guest@localhost"
-      },
-      "storage": {
-        "fs": {
-          "secretString": "lWjXgZbCCu5HC8gjBmJb"
-        }
-      }
-    }
-
-kind: ConfigMap
-metadata:
-  name: config2
-  namespace: {{ .Release.Namespace }}
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -103,19 +43,6 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: onlyofficeshare
     spec:
-      initContainers:
-      - image: beclab/onlyoffice-documentserver:9.2.0
-        imagePullPolicy: IfNotPresent
-        name: 'init-config'
-        command:
-          - 'sh'
-          - '-c'
-          - >
-            cp local.json /etc/onlyoffice/documentserver/local.json
-        volumeMounts:
-          - name: config
-            mountPath: /local.json
-            subPath: local.json
       containers:
       - env:
         - name: PGID
@@ -186,13 +113,6 @@ spec:
           path: '{{ .Values.userspace.appCache }}/logs'
           type: DirectoryOrCreate
         name: ds-logs
-      - name: config
-        configMap:
-          name: config2
-          defaultMode: 438
-          items:
-          - key: local.json
-            path: local.json
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
