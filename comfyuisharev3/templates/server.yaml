@@ -13,9 +13,7 @@
 {{- $gpuType = (.Values.GPU | default dict).Type | default "nvidia" -}}
 {{- end -}}
 {{- $isGb10 := or $gb10FromNodes (eq $gpuType "nvidia-gb10") -}}
-{{- /* intel-gpu = discrete Intel Arc (Xe2/Battlemage). Different image, different
-       CLI flags, and it needs /dev/dri + /sys/class/drm mounted by the chart —
-       the platform only binds the card, it does not inject the device nodes. */ -}}
+{{- /* Intel accelerator mode selects the XPU image. Olares supplies its devices. */ -}}
 {{- $isIntel := eq $gpuType "intel-gpu" -}}
 {{- $memRequest := "20Gi" -}}
 {{- $memLimit := "70Gi" -}}
@@ -94,27 +92,8 @@ spec:
               fi
               mkdir -p "$NEW"
               echo "migrate-io: rsync $LABEL sharedlib -> appCommon"
-              rsync -a --ignore-existing "$LEGACY/" "$NEW/"
-              echo "migrate-io: verifying $LABEL"
-              find "$LEGACY" -type f -exec sh -c '
-                src="$1"
-                NEW="$2"
-                LEGACY="$3"
-                rel="${src#$LEGACY/}"
-                dst="$NEW/$rel"
-                if [ ! -f "$dst" ]; then
-                  echo "migrate-io: verify failed, missing in new store: $rel (expected $dst)"
-                  exit 1
-                fi
-                src_size=$(wc -c < "$src" | tr -d " ")
-                dst_size=$(wc -c < "$dst" | tr -d " ")
-                if [ "$src_size" != "$dst_size" ]; then
-                  echo "migrate-io: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                  exit 1
-                fi
-              ' _ {} "$NEW" "$LEGACY" \;
-              echo "migrate-io: verification passed for $LABEL, removing legacy files"
-              find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
+              rsync -rl --ignore-existing "$LEGACY/" "$NEW/"
+              # rsync publishes completed files atomically. Keep the source for rollback.
               echo "migrate-io: $LABEL done"
             }
             migrate_dir /legacy-output /new-output output
@@ -133,7 +112,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: migrate-appdata
         image: {{ $image }}
         command:
@@ -149,32 +128,13 @@ spec:
             fi
             mkdir -p "$NEW"
             echo "migrate-appdata: rsync sharedlib/ai/comfyui -> appData/comfyui (excluding input/output)"
-            rsync -a --ignore-existing \
+            rsync -rl --ignore-existing \
               --exclude='ComfyUI/output/' \
               --exclude='ComfyUI/output' \
               --exclude='ComfyUI/input/' \
               --exclude='ComfyUI/input' \
               "$LEGACY/" "$NEW/"
-            echo "migrate-appdata: verifying every legacy file exists in new store with same size"
-            find "$LEGACY" -type f ! -path "$LEGACY/ComfyUI/output/*" ! -path "$LEGACY/ComfyUI/input/*" -exec sh -c '
-              src="$1"
-              NEW="$2"
-              LEGACY="$3"
-              rel="${src#$LEGACY/}"
-              dst="$NEW/$rel"
-              if [ ! -f "$dst" ]; then
-                echo "migrate-appdata: verify failed, missing in new store: $rel (expected $dst)"
-                exit 1
-              fi
-              src_size=$(wc -c < "$src" | tr -d " ")
-              dst_size=$(wc -c < "$dst" | tr -d " ")
-              if [ "$src_size" != "$dst_size" ]; then
-                echo "migrate-appdata: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                exit 1
-              fi
-            ' _ {} "$NEW" "$LEGACY" \;
-            echo "migrate-appdata: verification passed, removing legacy appdata files"
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
+            # Input and output are migrated separately; never remove the old parent tree.
             echo "migrate-appdata: done"
         resources: {}
         volumeMounts:
@@ -186,15 +146,14 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: upversion
         image: {{ $image }}
         command:
           - sh
           - '-c'
           - >-
-              chmod +x /runner-scripts/up-version-cp.sh; sh
-              /runner-scripts/up-version-cp.sh; rsync -av --update
+              set -e; sh /runner-scripts/up-version-cp.sh; rsync -rl --update
               /runner-scripts/ /root/runner-scripts/;
         resources: {}
         volumeMounts:
@@ -208,19 +167,32 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: installcomfyui
         image: {{ $image }}
         command:
           - sh
           - '-c'
-          - >-
-            if [ ! -d /root/ComfyUI ]; then chmod u+x
-            /runner-scripts/download.sh; /runner-scripts/download.sh; fi
+          - |
+            set -e
+            dest=/root/ComfyUI
+            pending=/root/.comfyui-seed-pending
+            if [ -s "$dest/main.py" ] && [ ! -f "$pending" ]; then
+              exit 0
+            fi
+            touch "$pending"
+            source=/default-comfyui-bundle/ComfyUI
+            test -s "$source/main.py"
+            rsync -rl --ignore-existing --exclude='/input/' --exclude='/output/' "$source/" "$dest/"
+            test -s "$dest/main.py"
+            rm -f "$pending"
         resources: {}
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: appdata
+            mountPath: /root/ComfyUI
+            subPath: ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -229,7 +201,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       # Seed or merge extra_model_paths.yaml: keep user edits, fill missing default keys.
       - name: seed-extra-model-paths
         image: {{ $image }}
@@ -265,6 +237,9 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: appdata
+            mountPath: /root/ComfyUI/user
+            subPath: ComfyUI/user
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -273,7 +248,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       # Grant ComfyUI-Manager full install rights by default.
       # The main container starts ComfyUI with --listen (non-loopback), so Manager refuses every
       # install unless network_mode = personal_cloud and security_level is normal or below.
@@ -366,6 +341,9 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: appdata
+            mountPath: /root/ComfyUI/user
+            subPath: ComfyUI/user
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -374,7 +352,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: migrate-models-appcommon
         image: {{ $image }}
         command:
@@ -432,14 +410,14 @@ spec:
               rsync -a "$src" "$dst"
               src_size=$(file_size "$src")
               dst_size=$(file_size "$dst")
-              if [ "$src_size" = "$dst_size" ]; then
+              if [ "$src_size" = "$dst_size" ] && cmp -s "$src" "$dst"; then
                 rm -f "$src"
                 return 0
               fi
               echo "migrate-models: size mismatch after rsync, re-sync $rel -> $(map_dst_rel "$rel")"
               rsync -a "$src" "$dst"
               dst_size=$(file_size "$dst")
-              if [ "$src_size" != "$dst_size" ]; then
+              if [ "$src_size" != "$dst_size" ] || ! cmp -s "$src" "$dst"; then
                 echo "migrate-models: size still mismatch after re-sync: $rel ($src_size vs $dst_size)"
                 exit 1
               fi
@@ -455,7 +433,7 @@ spec:
                   echo "migrate-models: destination exists and is not a file: $dst_rel"
                   exit 1
                 fi
-                if same_file_meta "$src" "$dst"; then
+                if same_file_meta "$src" "$dst" && cmp -s "$src" "$dst"; then
                   echo "migrate-models: already present (size+mtime ok), removing legacy: $rel"
                   rm -f "$src"
                   return 0
@@ -485,7 +463,6 @@ spec:
             done < "$FILE_LIST"
             rm -f "$FILE_LIST"
             find "$LEGACY" -depth -type d ! -path "$LEGACY" -exec rmdir {} + 2>/dev/null || true
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} + 2>/dev/null || true
             echo "migrate-models: done"
         resources: {}
         volumeMounts:
@@ -497,24 +474,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            # appData only — do not recurse appCommon shared model/I/O trees.
-            chown -R 1000:1000 /root
-        resources: {}
-        volumeMounts:
-          - name: appdata
-            mountPath: /root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: cleanup-folders
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -533,7 +493,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       - name: fix-crystools-save
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -549,7 +509,7 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
       containers:
         - env:
             - name: PGID
@@ -654,25 +614,6 @@ spec:
               mountPath: /root/ComfyUI/output
             - name: input
               mountPath: /root/ComfyUI/input
-{{- if $isIntel }}
-            # Intel Arc: the accelerator binding owns the device cgroup entry for
-            # the assigned render node (there is no Intel device plugin, and
-            # `privileged: true` is NOT required — the sibling intel-gpu apps on
-            # this platform run unprivileged). What the binding does not do is
-            # create the nodes inside the container, so the chart mounts them.
-            # /sys/class/drm is mounted alongside /dev/dri because Level-Zero
-            # reads card name and topology from sysfs, not from the node alone.
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-              readOnly: true
-            # Default /dev/shm in a container is 64MiB. ComfyUI's loader and
-            # several custom nodes use shared memory; tmpfs-backed emptyDir is
-            # what the other Intel apps on this platform do.
-            - name: dshm
-              mountPath: /dev/shm
-{{- end }}
           # Entrances route via comfyuientrance Service (8080->8190, 8081->8080 gateway).
           # Gate readiness on the Launcher ComfyUI proxy (:8190) so Olares does not
           # publish the entrance before the "please start" page can be served.
@@ -706,7 +647,7 @@ spec:
             type: DirectoryOrCreate
             path: {{ .Values.userspace.appCommon }}/comfyui/input
         # Legacy paths (pre appData/appCommon layout). migrate-* init containers
-        # rsync into the new stores, verify sizes, then remove legacy files.
+        # Copy missing files to the new stores and retain the original input, output and app data.
         - name: legacy-output
           hostPath:
             type: DirectoryOrCreate
@@ -741,24 +682,6 @@ spec:
           configMap:
             name: script
             defaultMode: 420
-{{- if $isIntel }}
-        # Intel Arc device passthrough (same shape as the platform's other
-        # intel-gpu apps: vllmintelqwen359bv3, audioqwen3asr06v3).
-        # type: Directory (not DirectoryOrCreate) — the host must really have
-        # these; creating an empty dir would silently hide a missing driver.
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 10Gi
-{{- end }}
 
 ---
 apiVersion: v1
