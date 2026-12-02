@@ -14,7 +14,6 @@
 {{- $gb10FromNodes := eq (include "llmbase.isGb10" .) "true" -}}
 {{- $isAmdGpu := eq $gpuType "amd-gpu" -}}
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
-{{- $needDri := or $isAmdGpu $isIntelGpu -}}
 {{- $unifiedMem := or $gb10FromNodes (eq $gpuType "nvidia-gb10") -}}
 {{- /* nvidia.com/gpumem is NVIDIA-HAMi only: HAMi's extender exempts it from
        the node capacity check, so it can carry a quota the kubelet never
@@ -101,7 +100,7 @@ spec:
             path: /dev/kfd
             type: CharDevice
 {{- end }}
-{{- if $needDri }}
+{{- if $isAmdGpu }}
         - name: dri
           hostPath:
             path: /dev/dri
@@ -158,6 +157,18 @@ spec:
             # ~90 lookups repeat on every start (measured 160s -> 105s on a 12B AWQ).
             - name: HF_HUB_OFFLINE
               value: "1"
+            - name: LOGNAME
+              value: vllm
+            - name: HOME
+              value: /tmp
+            - name: CUDA_CACHE_PATH
+              value: /cache/nvidia/ComputeCache
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /cache/vllm/torchinductor
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /cache/vllm
+            - name: TRITON_HOME
+              value: /cache/vllm
             - name: VLLM_CACHE_ROOT
               value: /cache/vllm
             - name: PYTHONUNBUFFERED
@@ -210,7 +221,7 @@ spec:
               mountPath: /cache/vllm
               subPath: vllm-cache
             - name: hf-cache
-              mountPath: /root/.nv/ComputeCache
+              mountPath: /cache/nvidia/ComputeCache
               subPath: .nv/ComputeCache
             - name: run-state
               mountPath: /run/llm-init
@@ -222,7 +233,7 @@ spec:
             - name: kfd
               mountPath: /dev/kfd
 {{- end }}
-{{- if $needDri }}
+{{- if $isAmdGpu }}
             - name: dri
               mountPath: /dev/dri
             - name: drm
