@@ -2,8 +2,7 @@
 
 Chat on Olares, wired to Router.
 
-Current app version: **0.26.119** — `version` and `appVersion` in `Chart.yaml`, the
-manifest version, and the image tag in `values.yaml` move together.
+Chart **0.26.120** packages Lares **0.26.119**. The chart and manifest use the package version. The app version and image tag identify the upstream release.
 
 ## Chart ownership (test / public index)
 
