@@ -42,10 +42,6 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
-        - name: legacy-run-state
-          hostPath:
-            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
-            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -55,7 +51,7 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        - name: migrate-run-state
+        - name: prepare-run-state
           image: docker.io/beclab/aboveos-busybox:1.37.0
           env:
             - name: RUN_STATE_GENERATION
@@ -71,18 +67,10 @@ spec:
                 /run/llm-init/extra_model_path /run/llm-init/engine_args \
                 /run/llm-init/engine_restart /run/llm-init/engine_restart_state \
                 /run/llm-init/progress_state.json /run/llm-init/wrappers/common.sh
-              if [ ! -f /run/llm-init/model-spec.json ] && [ -f /legacy-run-state/model-spec.json ]; then
-                # Only the model card survives migration; llm-init rebuilds runtime state.
-                cp /legacy-run-state/model-spec.json /run/llm-init/.model-spec.migrating
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
               # Publish last: the independently started engine must not read old readiness.
               printf '%s\n' "$RUN_STATE_GENERATION" > /run/llm-init/.run_state_generation.tmp
               mv /run/llm-init/.run_state_generation.tmp /run/llm-init/run_state_generation
           volumeMounts:
-            - name: legacy-run-state
-              mountPath: /legacy-run-state
-              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
