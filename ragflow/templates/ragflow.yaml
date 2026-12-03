@@ -26,61 +26,29 @@ spec:
     spec:
       initContainers:
       - name: migrate-appcache-to-appdata
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
         image: "docker.io/beclab/busybox:1.37"
         imagePullPolicy: IfNotPresent
         command: ["sh", "-c"]
         args:
           - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_ragflow_done"
-
-            if [ -f "$MARKER" ]; then
-              echo "[migrate] marker present, skip."
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_ragflow_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/ragflow -> appData/ragflow..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
+{{- include "ragflow.migrateAppCache" "ragflow" | nindent 12 }}
         volumeMounts:
           - name: ragflow-logs-legacy
             mountPath: /old-data
             readOnly: true
           - name: ragflow-logs
             mountPath: /new-data
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /ragflow/logs
-        resources: {}
-        volumeMounts:
-          - name: ragflow-logs
-            mountPath: /ragflow/logs
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: ragflow
-        image: "docker.io/infiniflow/ragflow:v0.27.2"
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+        image: "docker.io/beclab/infiniflow-ragflow:v0.27.2"
         args:
           - --enable-adminserver
           - --init-model-provider-tables
