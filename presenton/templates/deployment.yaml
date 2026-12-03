@@ -13,17 +13,6 @@ spec:
       enableServiceLinks: false
       securityContext: {runAsUser: 1000, runAsGroup: 1000}
       initContainers:
-      - name: init-permissions
-        image: docker.io/beclab/aboveos-busybox:1.37.0
-        securityContext: {runAsUser: 0}
-        command: [sh, -ec, 'chown 1000:1000 /data /run /nginx-lib /nginx-log /next-build /compat']
-        volumeMounts:
-        - {name: data, mountPath: /data}
-        - {name: run, mountPath: /run}
-        - {name: nginx-lib, mountPath: /nginx-lib}
-        - {name: nginx-log, mountPath: /nginx-log}
-        - {name: next-build, mountPath: /next-build}
-        - {name: compat, mountPath: /compat}
       - name: init-compatibility
         image: docker.io/beclab/presenton-presenton:v0.9.12-beta@sha256:09248cc4f2a2281fbc2ca1cdd567ce320cfc2ed424801f46a720c2a7921115c0
         resources:
@@ -36,7 +25,12 @@ spec:
           # Serialize only that batch; keep the pinned application's other behavior intact.
           from pathlib import Path
           import shutil
-          shutil.copytree('/app/servers/nextjs/.next-build', '/next-build', dirs_exist_ok=True)
+          for entry in Path('/app/servers/nextjs/.next-build').iterdir():
+              target = Path('/next-build') / entry.name
+              if entry.is_dir():
+                  shutil.copytree(entry, target, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(entry, target)
           source = Path('/app/servers/fastapi/api/v1/ppt/endpoints/presentation.py').read_text()
           old = 'batch_size = 10'
           assert source.count(old) == 1, 'Pinned upstream compatibility pattern changed'
