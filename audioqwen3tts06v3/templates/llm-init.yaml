@@ -42,10 +42,6 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
-        - name: legacy-run-state
-          hostPath:
-            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
-            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -54,38 +50,6 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-      initContainers:
-        - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              mkdir -p /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                # Publish the config last so an interrupted copy can be retried.
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -R /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -R "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
-          volumeMounts:
-            - name: legacy-run-state
-              mountPath: /legacy-run-state
-              readOnly: true
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 1000
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.24
