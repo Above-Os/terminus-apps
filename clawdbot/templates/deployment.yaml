@@ -1,5 +1,5 @@
 # openclaw.json lifecycle:
-  # 1) init-dirs (UID 1000) prepares named roots and seeds missing defaults.
+  # 1) init-data (UID 1000) prepares named directories and seeds missing defaults.
   # 2) Runtime: app reads/writes openclaw.json on app-data-config; changes persist across restarts.
   # 3) Helm upgrade: init only copies default when file is missing; never overwrites.
 {{- $openclawImage := "beclab/openclaw-openclaw:2026.11.3" -}}
@@ -41,42 +41,6 @@ spec:
         fsGroup: 1000
 
       initContainers:
-        - name: init-dirs
-          image: "beclab/aboveos-busybox:1.37.0"
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
-            allowPrivilegeEscalation: false
-          command: ["sh", "-c"]
-          args:
-            - |
-              set -eu
-              for d in /home/node /home/node/.openclaw /home/node/.npm-global \
-                       /home/node/.npm-global/bin /home/node/.config \
-                       /home/node/.config/letsencrypt /home/node/letsencrypt \
-                       /home/node/letsencrypt/config /home/node/letsencrypt/work \
-                       /home/node/letsencrypt/logs /home/node/.openclaw/skills \
-                       /home/linuxbrew /home/linuxbrew/.linuxbrew; do
-                if [ -L "$d" ]; then
-                  echo "[init-dirs] refusing symlink at managed directory: $d" >&2
-                  exit 1
-                fi
-                mkdir -p "$d"
-                if [ ! -w "$d" ]; then
-                  echo "[init-dirs] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
-                  exit 1
-                fi
-              done
-              chmod 700 /home/node /home/node/.openclaw
-              echo "[init-dirs] prepared fixed directory roots; no recursive traversal"
-          volumeMounts:
-            - name: app-data-config
-              mountPath: /home/node/.openclaw
-            - name: app-data-node
-              mountPath: /home/node
-            - name: brew-volume
-              mountPath: /home/linuxbrew
         - name: init-install-brew
           image: "{{ $brewBaseImage }}"
           securityContext:
@@ -88,6 +52,17 @@ spec:
               set -euo pipefail
               init_brew_started=$SECONDS
               echo "[init-timing] phase=brew event=start"
+              for d in /home/linuxbrew /home/linuxbrew/.linuxbrew; do
+                if [ -L "$d" ]; then
+                  echo "[init-brew] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-brew] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
               if [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && \
                  cmp -s /brew-staging/.linuxbrew/.brew-base-build /home/linuxbrew/.linuxbrew/.brew-base-build 2>/dev/null; then
                 echo "[init-brew] brew base up to date, skip"
@@ -129,7 +104,7 @@ spec:
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
-        - name: init-chmod-data
+        - name: init-data
           image: "beclab/aboveos-busybox:1.37.0"
           securityContext:
             runAsUser: 1000
@@ -139,6 +114,22 @@ spec:
             - "-c"
             - |
               set -eu
+              for d in /home/node /home/node/.openclaw /home/node/.npm-global \
+                       /home/node/.npm-global/bin /home/node/.config \
+                       /home/node/.config/letsencrypt /home/node/letsencrypt \
+                       /home/node/letsencrypt/config /home/node/letsencrypt/work \
+                       /home/node/letsencrypt/logs /home/node/.openclaw/skills; do
+                if [ -L "$d" ]; then
+                  echo "[init-data] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-data] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
+              chmod 700 /home/node /home/node/.openclaw
               umask 077
               if [ ! -f /home/node/.openclaw/openclaw.json ]; then
                 config_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.init.XXXXXX)"
@@ -177,7 +168,7 @@ spec:
         # Flatten the olares-* skills baked into the brew-base image
         # (/skills-staging) into OpenClaw's managed skills dir
         # (~/.openclaw/skills = /home/node/.openclaw/skills). Runs after
-        # init-dirs (dir exists + owned 1000). Per-dir refresh so any
+        # init-data (dir exists + owned 1000). Per-dir refresh so any
         # user/bundled skills are never touched; skipped if the image has no
         # /skills-staging.
         - name: init-skills
