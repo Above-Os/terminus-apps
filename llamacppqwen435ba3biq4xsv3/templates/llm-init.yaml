@@ -81,53 +81,6 @@ spec:
           hostPath:
             path: {{ printf "%s/llm-init" .Values.userspace.appData | quote }}
             type: DirectoryOrCreate
-      initContainers:
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown 1000:1000 /cache/hf/hub /cache/hf/hub/.locks /run/llm-init"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
-        - name: reuse-snapshot-blobs
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command: ["sh", "-ec"]
-          args:
-            - |
-              set -eu
-              repo=/cache/hf/hub/models--unsloth--Qwen4-35B-A3B-GGUF
-              snapshot="$repo/snapshots/85a51187d937d87d799be9a10fa30732ee31432c"
-              reuse_blob() {
-                  path="$snapshot/$1"
-                  blob="$repo/blobs/$2"
-                  if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
-                  if [ ! -f "$blob" ] || [ "$(stat -c %s "$blob")" != "$3" ]; then return 0; fi
-                  mkdir -p "$(dirname "$path")"
-                  case "$1" in */*) relative="../../../blobs/$2" ;; *) relative="../../blobs/$2" ;; esac
-                  ln -s "$relative" "$path" || test -f "$path"
-              }
-              reuse_blob "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" 513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c 20516282464
-              reuse_blob "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 11520258240
-              reuse_blob "mmproj-BF16.gguf" db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e 902822144
-          securityContext:
-            runAsUser: 1000
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-          resources:
-            requests:
-              cpu: 10m
-              memory: 8Mi
-            limits:
-              cpu: 100m
-              memory: 32Mi
       containers:
         - name: llm-init
           # v1.2.4 defaults to the stable LFS download path (hf_xet disabled
@@ -150,6 +103,10 @@ spec:
             - name: MODEL_SUPPORTS
               value: {{ $modelSupports | quote }}
 {{- end }}
+            - name: MODEL_REASONING_EFFORT
+              value: {{ $oe.MODEL_REASONING_EFFORT | default (index $preset "MODEL_REASONING_EFFORT") | quote }}
+            - name: MODEL_REASONING_EFFORT_DEFAULT
+              value: {{ $oe.MODEL_REASONING_EFFORT_DEFAULT | default (index $preset "MODEL_REASONING_EFFORT_DEFAULT") | quote }}
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
 {{- if $hfEndpoint }}
@@ -193,6 +150,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
