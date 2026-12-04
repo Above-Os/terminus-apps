@@ -1,0 +1,240 @@
+{{- $llamacppclientDomainENV := split "," .Values.domain.llamacppclient -}}
+{{- $llamacppclientDomain := index $llamacppclientDomainENV "_0" -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $preset := dict -}}
+{{- range (fromYaml (.Files.Get "OlaresManifest.yaml")).envs -}}
+{{- $_ := set $preset .envName .default -}}
+{{- end -}}
+{{- $modelName := $oe.MODEL_NAME | default (index $preset "MODEL_NAME") -}}
+{{- $modelMode := $oe.MODEL_MODE | default (index $preset "MODEL_MODE") -}}
+{{- /* MODEL_SUPPORTS is a multi-select of coarse capability GROUPS (vision /
+       tools / thinking / embedding). Expand each group one-to-many into the
+       supports_* keys llm-init validates against its gateway AllSupports mirror,
+       then re-join into the CSV the container env expects. "none" is the
+       required-field fallback (no extra capabilities); legacy "embedding"
+       token is kept as an alias. Unknown tokens pass through verbatim so a raw supports_* key still
+       works. */ -}}
+{{- $supportsGroups := dict
+      "vision" "supports_vision"
+      "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
+      "thinking" "supports_reasoning,supports_reasoning_effort"
+      "none" ""
+      "embedding" "" -}}
+{{- $modelSupports := index $preset "MODEL_SUPPORTS" -}}
+{{- $expandedSupports := list -}}
+{{- range $tok := splitList "," $modelSupports -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- if hasKey $supportsGroups $tok -}}
+{{- $mapped := index $supportsGroups $tok -}}
+{{- if $mapped -}}
+{{- $expandedSupports = append $expandedSupports $mapped -}}
+{{- end -}}
+{{- else -}}
+{{- $expandedSupports = append $expandedSupports $tok -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $modelSupports = join "," $expandedSupports -}}
+{{- $engineArgs := $oe.ENGINE_ARGS | default (index $preset "ENGINE_ARGS") | trim -}}
+{{- /* Keep ENGINE_ARGS symmetric with the engine Deployment: embedding
+       mode must seed --embedding onto the model card / handoff, or the
+       wrapper's file-preferred ENGINE_ARGS would drop the chart flag. */ -}}
+{{- if and (eq $modelMode "embedding") (not (contains "--embedding" $engineArgs)) -}}
+{{- $engineArgs = trim (printf "%s --embedding" $engineArgs) -}}
+{{- end -}}
+{{- $logLevel := $oe.LOG_LEVEL | default "debug" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+---
+# llm-init Pod (no GPU). Downloads GGUF models, writes sentinel + model_path,
+# serves progress UI + OpenAI /v1/* proxy on :8090, reverse-proxies the engine
+# at http://llamacpp:8081 (llm-init v1.1.0 derives URL from ENGINE_KIND).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Static name — engine Deployment uses {{ .Release.Name }} for allowMultipleInstall.
+  name: llminit
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: llm-init
+spec:
+  replicas: {{ .Values.workloads.llminit.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: llm-init
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: llm-init
+    spec:
+      restartPolicy: Always
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: {{ printf "%s/huggingface" .Values.userspace.appCommon | quote }}
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: {{ printf "%s/llm-init" .Values.userspace.appData | quote }}
+            type: DirectoryOrCreate
+      initContainers:
+        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
+        - name: init-chown
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command:
+            - sh
+            - -c
+            - "mkdir -p /cache/hf/hub/.locks && chown 1000:1000 /cache/hf/hub /cache/hf/hub/.locks /run/llm-init"
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+            - name: run-state
+              mountPath: /run/llm-init
+          securityContext:
+            runAsUser: 0
+        - name: reuse-snapshot-blobs
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-ec"]
+          args:
+            - |
+              set -eu
+              repo=/cache/hf/hub/models--unsloth--Qwen4-35B-A3B-GGUF
+              snapshot="$repo/snapshots/85a51187d937d87d799be9a10fa30732ee31432c"
+              reuse_blob() {
+                  path="$snapshot/$1"
+                  blob="$repo/blobs/$2"
+                  if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+                  if [ ! -f "$blob" ] || [ "$(stat -c %s "$blob")" != "$3" ]; then return 0; fi
+                  mkdir -p "$(dirname "$path")"
+                  case "$1" in */*) relative="../../../blobs/$2" ;; *) relative="../../blobs/$2" ;; esac
+                  ln -s "$relative" "$path" || test -f "$path"
+              }
+              reuse_blob "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" 513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c 20516282464
+              reuse_blob "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 11520258240
+              reuse_blob "mmproj-BF16.gguf" db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e 902822144
+          securityContext:
+            runAsUser: 1000
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+      containers:
+        - name: llm-init
+          # v1.2.4 defaults to the stable LFS download path (hf_xet disabled
+          # unless HF_ENABLE_XET=true); LFS streams each file to disk with a
+          # bounded RAM footprint, avoiding the hf_xet OOM (huggingface_hub#3300).
+          image: docker.io/beclab/llm-init:v1.7.28
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ENGINE_KIND
+              value: llamacpp
+            - name: MODEL_NAME
+              value: {{ $modelName | quote }}
+            - name: HF_HUB_CACHE
+              value: /cache/hf/hub
+            - name: MODEL_SOURCE
+              value: {{ index $preset "MODEL_SOURCE" | quote }}
+            - name: MODEL_MODE
+              value: {{ $modelMode | quote }}
+{{- if $modelSupports }}
+            - name: MODEL_SUPPORTS
+              value: {{ $modelSupports | quote }}
+{{- end }}
+            - name: ENGINE_ARGS
+              value: {{ $engineArgs | quote }}
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: {{ $hfEndpoint | quote }}
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: HF_TOKEN
+{{- end }}
+            - name: RUN_DIR
+              value: /run/llm-init
+            - name: PORT
+              value: "8090"
+            - name: LOG_LEVEL
+              value: {{ $logLevel | quote }}
+            - name: LOG_FORMAT
+              value: json
+            - name: APP_URL
+              value: {{ printf "https://%s" $llamacppclientDomain | quote }}
+          ports:
+            - name: http
+              containerPort: 8090
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+            - name: run-state
+              mountPath: /run/llm-init
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              # LFS download (v1.2.4 default) streams each file to disk with a
+              # bounded footprint, but `hf download` still runs a python
+              # subprocess in this cgroup; 4Gi gives the huggingface_hub CLI
+              # comfortable headroom on large sharded models.
+              cpu: "1"
+              memory: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: download-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8090
+  type: ClusterIP
