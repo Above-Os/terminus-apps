@@ -31,21 +31,15 @@ spec:
         command:
         - /bin/sh
         - /olares/entrypoint.sh
-        ports:
-        - name: http
-          containerPort: 25808
-          protocol: TCP
         env:
         - name: TZ
           value: {{ ((.Values.olaresEnv | default dict).TZ | default "UTC") | quote }}
         - name: HOME
           value: /data
-        - name: AIONUI_HOST
-          value: 0.0.0.0
         - name: AIONUI_PORT
-          value: "25808"
+          value: "25809"
         - name: AIONUI_ALLOW_REMOTE
-          value: "1"
+          value: "0"
         - name: AIONUI_OPEN_BROWSER
           value: "0"
         - name: AIONUI_DATA_DIR
@@ -70,9 +64,8 @@ spec:
               name: {{ .Release.Name }}-app
               key: ANTHROPIC_API_KEY
         startupProbe:
-          httpGet:
-            path: /api/auth/status
-            port: 25808
+          exec:
+            command: ["curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:25809/api/auth/status"]
           periodSeconds: 5
           timeoutSeconds: 3
           failureThreshold: 24
@@ -81,14 +74,13 @@ spec:
             command:
             - sh
             - -ec
-            - test -f /tmp/olares-bootstrap-ready && curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:25808/api/auth/status
+            - test -f /tmp/olares-bootstrap-ready && curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:25809/api/auth/status
           periodSeconds: 10
           timeoutSeconds: 5
           failureThreshold: 6
         livenessProbe:
-          httpGet:
-            path: /api/auth/status
-            port: 25808
+          exec:
+            command: ["curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:25809/api/auth/status"]
           periodSeconds: 30
           timeoutSeconds: 5
           failureThreshold: 3
@@ -104,6 +96,28 @@ spec:
           mountPath: /data
         - name: user-home
           mountPath: /workspace/Home
+        - name: olares-scripts
+          mountPath: /olares
+          readOnly: true
+      - name: gateway
+        image: nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+        command: ["nginx", "-c", "/olares/nginx.conf", "-g", "daemon off;"]
+        ports:
+        - name: http
+          containerPort: 25808
+        readinessProbe:
+          httpGet:
+            path: /api/auth/status
+            port: http
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 250m
+            memory: 64Mi
+        volumeMounts:
         - name: olares-scripts
           mountPath: /olares
           readOnly: true
