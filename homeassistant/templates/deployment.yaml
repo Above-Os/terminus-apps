@@ -29,7 +29,7 @@ spec:
                   - key: node-role.kubernetes.io/control-plane
                     operator: Exists
       initContainers:
-        - name: init-chmod-data
+        - name: prepare-config
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
@@ -47,13 +47,12 @@ spec:
                 fi
               fi
 
-              cp /config/configuration.yaml "${DEST}/configuration.yaml"
+              [ -f "${DEST}/configuration.yaml" ] || cp /config/configuration.yaml "${DEST}/configuration.yaml"
               mkdir -p "${DEST}/themes"
               [ -f "${DEST}/automations.yaml" ] || echo "[]" > "${DEST}/automations.yaml"
               for f in scripts.yaml scenes.yaml; do
                 [ -f "${DEST}/$f" ] || touch "${DEST}/$f"
               done
-              chown -R 1000:1000 "${DEST}"
           resources: {}
           volumeMounts:
             - name: config
@@ -64,7 +63,7 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
         - name: init-http-config
           image: "beclab/homeassistant-home-assistant:2026.10.0"
           command:
@@ -84,10 +83,13 @@ spec:
       containers:
         - name: homeassistant
           image: "beclab/homeassistant-home-assistant:2026.10.0"
-          {{- if eq (toString .Values.olaresEnv.USB_PASSTHROUGH) "true" }}
           securityContext:
+            # Core created the existing private auth store as UID 0 (0600).
+            runAsUser: 0
+            runAsGroup: 0
+            {{- if eq (toString .Values.olaresEnv.USB_PASSTHROUGH) "true" }}
             privileged: true
-          {{- end }}
+            {{- end }}
           resources:
             requests:
               cpu: 500m
