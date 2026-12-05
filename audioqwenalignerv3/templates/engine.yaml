@@ -102,21 +102,17 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
+        - name: openvino-cache
           hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 2Gi
+            path: "{{ .Values.userspace.appCache }}/openvino_cache_align"
+            type: DirectoryOrCreate
 {{- end }}
       containers:
         - name: {{ $cname }}
+{{- if eq $gpuType "intel-gpu" }}
+          securityContext:
+            runAsUser: 0
+{{- end }}
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/qwen.sh"]
@@ -145,6 +141,10 @@ spec:
             - name: REQUIRED_GPU_MEMORY
               value: "{{ $gpuRaw }}"
 {{- end }}
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
             - name: HF_HOME
               value: /cache/hf
             - name: HF_HUB_CACHE
@@ -184,12 +184,8 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-            - name: dshm
-              mountPath: /dev/shm
+            - name: openvino-cache
+              mountPath: /cache/hf/openvino_cache_align
 {{- end }}
           resources:
             requests:
