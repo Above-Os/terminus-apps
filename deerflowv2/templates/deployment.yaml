@@ -72,6 +72,54 @@ spec:
             - -c
             - |
               set -e
+
+              # Earlier versions ran this init as root, so files written after
+              # its last chown may still be root-owned. Each root-owned file is
+              # replaced by a copy owned by the app user; a root-owned directory
+              # is replaced by a copy and the original, which cannot be emptied,
+              # is kept beside it as *.root-owned-backup. skills_view is a
+              # projection the gateway rebuilds on start, so when it cannot be
+              # copied it is only moved aside.
+              uid=$(id -u)
+              list=/tmp/foreign
+              find /config /data/deer-flow /skills -mindepth 1 -name '*.root-owned-backup*' -prune -o \
+                \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null > "$list" || true
+              while IFS= read -r p; do
+                [ -e "$p" ] || continue
+                [ "$(stat -c %u "$p")" = "$uid" ] && continue
+                tmp="$p.migrating.$$"
+                rm -rf "$tmp"
+                if ! cp -r "$p" "$tmp"; then
+                  rm -rf "$tmp"
+                  if [ "$p" = /data/deer-flow/skills_view ]; then
+                    bak="$p.root-owned-backup"
+                    [ -e "$bak" ] && bak="$bak.$(date +%s)"
+                    if mv "$p" "$bak"; then
+                      echo "migrate-ownership: $p moved to $bak, rebuilt on start"
+                      continue
+                    fi
+                  fi
+                  echo "migrate-ownership: cannot read $p, left as is" >&2
+                  continue
+                fi
+                if [ -d "$p" ]; then
+                  bak="$p.root-owned-backup"
+                  [ -e "$bak" ] && bak="$bak.$(date +%s)"
+                  if mv "$p" "$bak"; then
+                    if mv "$tmp" "$p"; then
+                      echo "migrate-ownership: $p (original kept as $bak)"
+                      continue
+                    fi
+                    mv "$bak" "$p"
+                  fi
+                elif mv -f "$tmp" "$p"; then
+                  echo "migrate-ownership: $p"
+                  continue
+                fi
+                rm -rf "$tmp"
+                echo "migrate-ownership: cannot replace $p, left as is" >&2
+              done < "$list"
+
               echo "Initializing DeerFlow 2.0 config..."
 
               if [ ! -f /config/config.yaml ]; then
@@ -184,16 +232,6 @@ spec:
               mkdir -p /skills/custom/image-ocr
               cp /init-config/image-ocr-skill.md /skills/custom/image-ocr/SKILL.md
 
-              # The gateway container runs as PUID/PGID=1000 (the
-              # image flips to a non-root account at startup). hostPath dirs
-              # created here as uid 0 stay owned by root, so the runtime
-              # process cannot write memory.json / per-thread user-data /
-              # runtime scratch files. chown unconditionally --
-              # cheap, and harmless if the image actually stays as root.
-              # (Database state lives in postgres now; only filesystem
-              # state needs this treatment.)
-              chown -R 1000:1000 /data/deer-flow /skills /config
-
               echo "Init complete."
           volumeMounts:
             - name: init-config-vol
@@ -205,7 +243,10 @@ spec:
             - name: skills-volume
               mountPath: /skills
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
         {{- if $enableSandbox }}
         # Copy docker CLI so the gateway can wait on DinD (`docker info`).
         - name: init-docker-cli
@@ -289,6 +330,8 @@ spec:
           env:
             - name: CI
               value: "true"
+            - name: HOME
+              value: /tmp
             - name: DEER_FLOW_HOME
               value: "/data/deer-flow"
             # Same path in gateway + DinD so AioSandboxProvider bind-mounts
@@ -393,6 +436,8 @@ spec:
           image: docker.io/beclab/docker:29.3.0-dind
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
