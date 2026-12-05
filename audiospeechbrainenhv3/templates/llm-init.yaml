@@ -40,6 +40,9 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llm-init
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       restartPolicy: Always
       volumes:
         - name: legacy-run-state
@@ -62,7 +65,6 @@ spec:
             - -ec
             - |
               mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
               fi
@@ -70,9 +72,9 @@ spec:
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
                 mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
+                cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
+                cp -R "$stage/." /run/llm-init/
                 rm -rf "$stage"
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
@@ -83,23 +85,12 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.21
