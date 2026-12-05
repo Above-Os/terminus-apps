@@ -15,18 +15,13 @@ data:
     [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
 
     rm -f /tmp/olares-bootstrap-ready
-    /opt/aionui-web/aionui-web start --remote --no-open &
-    APP_PID=$!
     (
       until node /olares/bootstrap.js; do
         sleep 10
       done
       touch /tmp/olares-bootstrap-ready
     ) &
-    INIT_PID=$!
-    trap 'kill -TERM "$INIT_PID" "$APP_PID" 2>/dev/null || true' INT TERM
-
-    wait "$APP_PID"
+    exec /opt/aionui-web/aionui-web start --remote --no-open
   bootstrap.js: |
     const fs = require('fs');
 
@@ -43,11 +38,11 @@ data:
       return fetch(base + path, { ...options, signal: AbortSignal.timeout(5000) });
     }
 
-    function login() {
+    function login(username) {
       return request('/login', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: pw }),
+        body: JSON.stringify({ username, password: pw }),
       });
     }
 
@@ -59,7 +54,12 @@ data:
         throw new Error('auth service is starting');
       }
 
-      let lr = await login();
+      const systemUser = await request('/api/auth/internal/users/system');
+      if (!systemUser.ok) throw new Error('system user lookup returned HTTP ' + systemUser.status);
+      const username = (await systemUser.json()).data?.username;
+      if (typeof username !== 'string' || !username) throw new Error('missing system username');
+
+      let lr = await login(username);
       if (lr.status === 401) {
         const res = await request('/api/webui/change-password', {
           method: 'POST',
@@ -67,7 +67,7 @@ data:
           body: JSON.stringify({ new_password: pw }),
         });
         if (!res.ok) throw new Error('password sync returned HTTP ' + res.status);
-        lr = await login();
+        lr = await login(username);
       }
       if (!lr.ok) throw new Error('login returned HTTP ' + lr.status);
       const { token } = await lr.json();
