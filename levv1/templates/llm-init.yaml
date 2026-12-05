@@ -33,18 +33,20 @@ spec:
             - sh
             - -ec
             - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
+              fi
+              if [ ! -x /legacy-run-state ] || ! ls -A /legacy-run-state >/dev/null; then
+                echo "Cannot read or traverse legacy run-state directory" >&2
+                exit 1
               fi
               if [ -f /legacy-run-state/model-spec.json ]; then
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
                 mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
+                cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
+                cp -R "$stage/." /run/llm-init/
                 rm -rf "$stage"
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
@@ -55,21 +57,12 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - mkdir -p /run/llm-init && chown 1000:1000 /run/llm-init
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: run-state
-              mountPath: /run/llm-init
       containers:
         - name: llm-init
           image: '{{ include "levv1.llmInitImage" . }}'
