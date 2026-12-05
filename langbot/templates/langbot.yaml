@@ -22,17 +22,21 @@ spec:
       securityContext:
         fsGroup: 1000
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        # Data written by the root-run 1.0.13 and earlier stays root-owned. Without
+        # root, each such file is replaced by a copy owned by the app user; a
+        # root-owned directory is replaced by a copy and the original, which
+        # cannot be emptied, is kept beside it as *.root-owned-backup.
+        - name: migrate-ownership
+          image: rockchin/langbot:v4.10.10
           command:
-            - sh
+            - python
             - -c
             - |
-              for d in /app/data /app/data/.cache /app/data/.cache/uv /app/data/metadata /app/data/logs /app/data/labels /app/plugins; do
-                mkdir -p "$d" && chown 1000:1000 "$d"
-              done
+{{ .Files.Get "files/migrate_ownership.py" | indent 14 }}
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           imagePullPolicy: IfNotPresent
           resources:
             requests:
@@ -73,6 +77,12 @@ spec:
               value: /app/data/.cache
             - name: TMPDIR
               value: /app/temp
+            # The image ships /.dockerenv, so LangBot never starts its own
+            # stdio runtime and must be pointed at the plugin-runtime sidecar.
+            - name: PLUGIN__RUNTIME_WS_URL
+              value: ws://127.0.0.1:5400/control/ws
+            - name: BOX__ENABLED
+              value: "false"
           resources:
             requests:
               cpu: 200m
@@ -99,6 +109,49 @@ spec:
           volumeMounts:
             - name: app-plugins
               mountPath: /app/plugins
+            - name: app-data
+              mountPath: /app/data
+            - name: app-temp
+              mountPath: /app/temp
+        - image: rockchin/langbot:v4.10.10
+          imagePullPolicy: IfNotPresent
+          name: plugin-runtime
+          command:
+            - uv
+            - run
+            - --no-sync
+            - -m
+            - langbot_plugin.cli.__init__
+            - rt
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+            - name: HOME
+              value: /app/data
+            - name: UV_CACHE_DIR
+              value: /app/data/.cache/uv
+            - name: XDG_CACHE_HOME
+              value: /app/data/.cache
+            - name: TMPDIR
+              value: /app/temp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          livenessProbe:
+            tcpSocket:
+              port: 5400
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
             - name: app-data
               mountPath: /app/data
             - name: app-temp
