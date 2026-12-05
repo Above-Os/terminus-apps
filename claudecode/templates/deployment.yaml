@@ -23,18 +23,19 @@ spec:
         bytetrade.io/terminal: claudecode
     spec:
       securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
 
       initContainers:
-        # Fix ownership of the PVC so the non-root runtime user can
-        # write to it. Root is required here because hostPath volumes
-        # land on disk with root ownership on first create.
-        - name: init-chmod-data
+        - name: init-data
           image: "beclab/ubuntu:24.04"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           command:
             - sh
             - -c
@@ -50,7 +51,7 @@ spec:
               if [ ! -e /opt/data/.local/bin/olares-cli ] && [ ! -L /opt/data/.local/bin/olares-cli ]; then
                 ln -s /usr/local/bin/olares-cli /opt/data/.local/bin/olares-cli
               fi
-              echo "[init-chmod-data] ~/.local/bin/olares-cli -> /usr/local/bin/olares-cli"
+              echo "[init-data] ~/.local/bin/olares-cli -> /usr/local/bin/olares-cli"
               # certbot (clawdbot-style): non-root defaults under $HOME=/opt/data; Olares TLS needs RSA.
               mkdir -p /opt/data/.config/letsencrypt \
                        /opt/data/letsencrypt/config \
@@ -64,19 +65,15 @@ spec:
                   'logs-dir = /opt/data/letsencrypt/logs' \
                   'key-type = rsa' \
                   > /opt/data/.config/letsencrypt/cli.ini
-                echo "[init-chmod-data] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
+                echo "[init-data] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
               fi
               # certbot wrapper (opencode-style): image ships /usr/bin/certbot; init installs ~/.local/bin/certbot.
               if [ ! -e /opt/data/.local/bin/certbot ] && [ -f /opt/certbot-wrapper/certbot ]; then
                 cp /opt/certbot-wrapper/certbot /opt/data/.local/bin/certbot
                 chmod a+rx /opt/data/.local/bin/certbot
               fi
-              chown 1000:1000 /opt/data /opt/data/.local /opt/data/.local/bin /opt/data/.claude /opt/data/.claude/skills /opt/data/.install-state /opt/data/.config /opt/data/.config/letsencrypt /opt/data/letsencrypt /opt/data/letsencrypt/config /opt/data/letsencrypt/work /opt/data/letsencrypt/logs
-              chown 1000:1000 /opt/data/.config/letsencrypt/cli.ini /opt/data/.local/bin/certbot
-              mkdir -p /upgrade-backups
-              chown 1000:1000 /upgrade-backups
               chmod 0700 /upgrade-backups
-              echo "[init-chmod-data] /opt/data owned by 1000:1000"
+              echo "[init-data] persistent directories prepared"
           resources: {}
           volumeMounts:
             - mountPath: /opt/data
@@ -350,6 +347,8 @@ spec:
           image: "docker.io/beclab/docker:29.3.0-dind"
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
