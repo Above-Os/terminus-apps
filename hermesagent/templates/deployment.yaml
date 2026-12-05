@@ -58,17 +58,17 @@ spec:
         io.kompose.service: hermesagent
         bytetrade.io/terminal: hermesagent
     spec:
-      # Do NOT set runAsUser (breaks s6's drop); fsGroup keeps volumes at gid 1000.
+      # The manifest supplies the pod UID/GID; the supervised main container overrides it for s6.
       securityContext:
         fsGroup: 1000
 
       initContainers:
-        # Chown /opt/data to 1000 before runtime (hostPath may start root-owned).
-        - name: init-chmod-data
+        # Prepare the home layout after Olares assigns the data directory to UID 1000.
+        - name: prepare-home
           image: "beclab/aboveos-busybox:1.37.0"
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
           command:
             - sh
             - "-c"
@@ -99,15 +99,12 @@ spec:
                        /opt/data/.config /opt/data/.config/letsencrypt \
                        /opt/data/letsencrypt /opt/data/letsencrypt/config \
                        /opt/data/letsencrypt/work /opt/data/letsencrypt/logs; do
-                chown 1000:1000 "$d"
                 chmod u+rwX "$d"
               done
               if [ ! -L /opt/data/.ssh ]; then
                 mkdir -p /opt/data/.ssh
-                chown 1000:1000 /opt/data/.ssh
                 chmod 700 /opt/data/.ssh
                 if [ -f /opt/data/.ssh/id_ed25519 ] && [ ! -L /opt/data/.ssh/id_ed25519 ]; then
-                  chown 1000:1000 /opt/data/.ssh/id_ed25519
                   chmod 600 /opt/data/.ssh/id_ed25519
                 fi
               fi
@@ -137,7 +134,6 @@ spec:
                   } >> "$rc"
                 fi
               done
-              chown 1000:1000 /opt/data/.bashrc /opt/data/.profile 2>/dev/null || true
               echo "[init] /opt/data ready (owner=1000:1000, .olares-cli seeded)"
           resources: {}
           volumeMounts:
@@ -149,12 +145,12 @@ spec:
           image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
           command: ["/bin/bash", "-c"]
           args:
             - |
-              set -uo pipefail
+              set -euo pipefail
               if [ ! -d /brew-staging/.linuxbrew ]; then
                 echo "[init-brew] FATAL: /brew-staging/.linuxbrew missing"
                 exit 1
@@ -164,7 +160,7 @@ spec:
                 echo "[init-brew] brew base up to date"
               else
                 echo "[init-brew] materializing brew base..."
-                cp -a /brew-staging/.linuxbrew/. /home/linuxbrew/.linuxbrew/
+                cp -R /brew-staging/.linuxbrew/. /home/linuxbrew/.linuxbrew/
               fi
 
               # drop-to-hermes: interactive root kubectl exec re-execs as hermes (1000).
@@ -191,7 +187,6 @@ spec:
                 > /cli-bin/drop-to-hermes
               chmod 0755 /cli-bin/drop-to-hermes
 
-              chown -R 1000:1000 /home/linuxbrew || true
               echo "[init-brew] done"
           resources: {}
           volumeMounts:
@@ -206,8 +201,8 @@ spec:
           image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -217,12 +212,10 @@ spec:
                 exit 0
               fi
               mkdir -p /opt/data/skills
-              chown 1000:1000 /opt/data/skills || true
               for d in /skills-staging/*/; do
                 name="$(basename "$d")"
                 rm -rf "/opt/data/skills/$name"
-                cp -a "$d" "/opt/data/skills/$name"
-                chown -R 1000:1000 "/opt/data/skills/$name"
+                cp -R "$d" "/opt/data/skills/$name"
               done
               echo "[init-skills] Olares skills flattened into /opt/data/skills:"
               ls -1 /skills-staging
@@ -417,6 +410,9 @@ spec:
               name: olares-external-dir
             {{- end }}
           securityContext:
+            # s6 starts as root and launches the gateway as the hermes user.
+            runAsUser: 0
+            runAsGroup: 0
             allowPrivilegeEscalation: false
 
         # TCP/HTTP proxy: pod :9119 → loopback dashboard :19119 (shared net ns).
