@@ -47,56 +47,13 @@ spec:
         command: ["sh", "-c"]
         args:
           - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_done"
-
-            if [ -f "$MARKER" ]; then
-              echo "[migrate] marker present, skip."
-              exit 0
-            fi
-
-            # Destination already has content (ignore our marker name if present).
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache -> appData..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
+            {{- include "twenty.migrateStorage" . | nindent 12 }}
         volumeMounts:
           - name: appcache-legacy
             mountPath: /old-data
             readOnly: true
           - name: appcache
             mountPath: /new-data
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            mkdir -p /app-data-root
-            chown -R 1000:1000 /app-data-root || true
-            chmod -R 755 /app-data-root || true
-        resources: {}
-        volumeMounts:
-          - name: appcache
-            mountPath: /app-data-root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: twenty-worker
         image: "docker.io/twentycrm/twenty:v2.22.0"
