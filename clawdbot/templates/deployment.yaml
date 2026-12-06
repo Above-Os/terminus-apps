@@ -267,29 +267,57 @@ spec:
             - |
               {{- if eq (int .Values.workloads.clawdbot.replicaCount) 1 }}
               # Recreate has terminated the previous pod, and only this pod
-              # writes the state. Gateway locks from older OpenClaw releases
-              # lack processNamespace, so Doctor can never prove such a holder
-              # exited and refuses maintenance. Process start ticks are not
-              # usable here because they restart with every node boot.
-              /usr/local/bin/node --input-type=module <<'JS'
+              # writes the state. Owner records from OpenClaw releases before
+              # processNamespace (lock files and state leases) cannot be
+              # verified from a new pod, so Doctor refuses maintenance forever.
+              # Process start ticks are not usable here because they restart
+              # with every node boot.
+              /usr/local/bin/node --no-warnings=ExperimentalWarning --input-type=module <<'JS'
               import fs from 'node:fs';
+              import { DatabaseSync } from 'node:sqlite';
               const state = process.env.OPENCLAW_STATE_DIR;
               const dir = state + '/tmp/openclaw-1000';
-              const legacy = [];
+              const legacyOwner = (owner) => owner !== null && typeof owner === 'object' &&
+                Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.processNamespace == null;
+              let backup;
+              const archive = () => {
+                if (!backup) {
+                  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+                  backup = fs.mkdtempSync(dir + '/gateway-owners.legacy-');
+                }
+                return backup;
+              };
+
+              const locks = [];
               for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
-                if (!/^gateway(\.[^.]+)?\.lock$/.test(name) || !fs.lstatSync(dir + '/' + name).isFile()) continue;
+                if (!/\.lock(\.gateway-restoration)?$/.test(name) || !fs.lstatSync(dir + '/' + name).isFile()) continue;
                 let lock;
                 try { lock = JSON.parse(fs.readFileSync(dir + '/' + name, 'utf8')); } catch { continue; }
-                if (lock && lock.configPath === state + '/openclaw.json' &&
-                    (lock.stateDir === undefined || lock.stateDir === state) &&
-                    Number.isSafeInteger(lock.pid) && lock.pid > 0 && lock.processNamespace == null) {
-                  legacy.push(name);
-                }
+                if (legacyOwner(lock) && lock.configPath === state + '/openclaw.json' &&
+                    (lock.stateDir === undefined || lock.stateDir === state)) locks.push(name);
               }
-              if (legacy.length) {
-                const backup = fs.mkdtempSync(dir + '/gateway-locks.legacy-');
-                for (const name of legacy) fs.renameSync(dir + '/' + name, backup + '/' + name);
-                console.log('[init-state] archived legacy gateway locks to ' + backup + ': ' + legacy.join(', '));
+              for (const name of locks) fs.renameSync(dir + '/' + name, archive() + '/' + name);
+              if (locks.length) console.log('[init-state] archived legacy owner locks to ' + backup + ': ' + locks.join(', '));
+
+              const dbPath = state + '/state/openclaw.sqlite';
+              if (fs.existsSync(dbPath)) {
+                const db = new DatabaseSync(dbPath);
+                db.exec('PRAGMA busy_timeout = 15000');
+                if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_leases'").get()) {
+                  const leases = db.prepare('SELECT * FROM state_leases').all().filter((row) => {
+                    try { return legacyOwner(JSON.parse(row.payload_json ?? '').owner); } catch { return false; }
+                  });
+                  if (leases.length) {
+                    fs.writeFileSync(archive() + '/state_leases.json', JSON.stringify(leases, null, 2), { mode: 0o600 });
+                    const drop = db.prepare('DELETE FROM state_leases WHERE scope = ? AND lease_key = ? AND owner = ?');
+                    db.exec('BEGIN IMMEDIATE');
+                    for (const row of leases) drop.run(row.scope, row.lease_key, row.owner);
+                    db.exec('COMMIT');
+                    console.log('[init-state] released legacy state leases (saved to ' + backup + '/state_leases.json): ' +
+                      leases.map((row) => row.scope + '/' + row.lease_key).join(', '));
+                  }
+                }
+                db.close();
               }
               JS
               {{- end }}
