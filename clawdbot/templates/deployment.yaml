@@ -266,28 +266,30 @@ spec:
           args:
             - |
               {{- if eq (int .Values.workloads.clawdbot.replicaCount) 1 }}
-              # Recreate has terminated the previous pod. Legacy locks lack
-              # host identity, so Doctor cannot recognize an exited holder.
+              # Recreate has terminated the previous pod, and only this pod
+              # writes the state. Gateway locks from older OpenClaw releases
+              # lack processNamespace, so Doctor can never prove such a holder
+              # exited and refuses maintenance. Process start ticks are not
+              # usable here because they restart with every node boot.
               /usr/local/bin/node --input-type=module <<'JS'
               import fs from 'node:fs';
               const state = process.env.OPENCLAW_STATE_DIR;
-              const path = state + '/tmp/openclaw-1000/gateway.state.lock';
-              function startTicks(pid) {
-                // Fields after the process name begin at 3. Start time is 22.
-                const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
-                return Number(stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19]);
-              }
-              if (fs.existsSync(path) && fs.realpathSync(path) === path && fs.lstatSync(path).isFile()) {
-                const lock = JSON.parse(fs.readFileSync(path, 'utf8'));
-                if (lock.stateDir === state && lock.configPath === state + '/openclaw.json' &&
-                    lock.cronOwnerProjection === 'dynamic-default-v1' && !lock.hostname && !lock.role &&
-                    Number.isSafeInteger(lock.pid) && lock.pid > 0 &&
-                    Number.isSafeInteger(lock.startTime) && lock.startTime > 0 && lock.startTime < startTicks(1) &&
-                    (!fs.existsSync('/proc/' + lock.pid + '/stat') || startTicks(lock.pid) !== lock.startTime)) {
-                  const backup = fs.mkdtempSync(path + '.legacy-');
-                  fs.renameSync(path, backup + '/gateway.state.lock');
-                  console.log('[init-state] archived a legacy gateway lock predating this pod');
+              const dir = state + '/tmp/openclaw-1000';
+              const legacy = [];
+              for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+                if (!/^gateway(\.[^.]+)?\.lock$/.test(name) || !fs.lstatSync(dir + '/' + name).isFile()) continue;
+                let lock;
+                try { lock = JSON.parse(fs.readFileSync(dir + '/' + name, 'utf8')); } catch { continue; }
+                if (lock && lock.configPath === state + '/openclaw.json' &&
+                    (lock.stateDir === undefined || lock.stateDir === state) &&
+                    Number.isSafeInteger(lock.pid) && lock.pid > 0 && lock.processNamespace == null) {
+                  legacy.push(name);
                 }
+              }
+              if (legacy.length) {
+                const backup = fs.mkdtempSync(dir + '/gateway-locks.legacy-');
+                for (const name of legacy) fs.renameSync(dir + '/' + name, backup + '/' + name);
+                console.log('[init-state] archived legacy gateway locks to ' + backup + ': ' + legacy.join(', '));
               }
               JS
               {{- end }}
