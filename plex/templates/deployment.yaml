@@ -1,8 +1,9 @@
 {{- $gpu := .Values.gpu | default ((.Values.GPU | default dict).Type) | default "cpu" -}}
-{{- $transcodeLimit := (get (.Values.olaresEnv | default dict) "PLEX_TRANSCODE_SIZE_LIMIT" | default "10Gi" | toString) -}}
-{{- if not (regexMatch "^[1-9][0-9]*Gi$" $transcodeLimit) -}}
-  {{- fail "PLEX_TRANSCODE_SIZE_LIMIT must be a positive whole number of GiB with a Gi suffix (for example, 20Gi)" -}}
+{{- $transcodeLimit := (get (.Values.olaresEnv | default dict) "PLEX_TRANSCODE_SIZE_LIMIT" | default "10Gi" | toString | trim) -}}
+{{- if not (regexMatch "^[1-9][0-9]*Gi?$" $transcodeLimit) -}}
+  {{- fail "PLEX_TRANSCODE_SIZE_LIMIT must be a positive whole number followed by G or Gi (for example, 20G or 20Gi)" -}}
 {{- end -}}
+{{- $transcodeLimit = printf "%sGi" ($transcodeLimit | trimSuffix "Gi" | trimSuffix "G") -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +49,10 @@ spec:
       containers:
         - name: plex
           image: plexinc/pms-docker:1.43.5.11079-b3b13e506
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           ports:
             - name: http
               containerPort: 32400
@@ -84,6 +89,9 @@ spec:
               port: http
             periodSeconds: 10
           volumeMounts:
+            # s6-overlay-preinit only needs setuid root to create this directory.
+            - name: s6-runtime
+              mountPath: /run/s6
             - name: plex-service
               mountPath: /etc/services.d/plex/run
               subPath: run
@@ -129,6 +137,8 @@ spec:
               mountPath: /app
               readOnly: true
       volumes:
+        - name: s6-runtime
+          emptyDir: {}
         - name: plex-service
           emptyDir: {}
         - name: setup-script
