@@ -108,8 +108,6 @@ spec:
             - sh
             - -ec
             - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
               fi
@@ -130,24 +128,13 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
         # Legacy installs (supports_translate + mode=chat) persist chat on
         # hostPath model-spec.json; disk wins over MODEL_MODE=translate env.
         # Patch mode before llm-init starts so /translate mounts immediately
@@ -167,12 +154,14 @@ spec:
                 sed -i 's/"mode"[[:space:]]*:[[:space:]]*"chat"/"mode": "translate"/' "$SPEC"
                 echo "upgraded model-spec mode chat -> translate"
               fi
-              chown 1000:1000 "$SPEC" || true
           volumeMounts:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
       containers:
         - name: llm-init
           # v1.3.6 is the first tag with MODEL_MODE=translate. It also defaults
