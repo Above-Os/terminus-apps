@@ -171,8 +171,29 @@ spec:
                 chmod 600 "$config_tmp"
                 mv "$config_tmp" /home/node/.openclaw/openclaw.json
               fi
-              if [ ! -r /home/node/.openclaw/openclaw.json ] || [ ! -w /home/node/.openclaw/openclaw.json ]; then
-                echo "[init-data] openclaw.json is not readable/writable by UID 1000; repair its ownership/permissions explicitly before resuming." >&2
+              cfg=/home/node/.openclaw/openclaw.json
+              if [ -L "$cfg" ]; then
+                echo "[init-data] refusing symlink at $cfg" >&2
+                exit 1
+              fi
+              # A root container sharing this volume (docker run -v) can leave the config owned by another UID.
+              # .openclaw belongs to UID 1000, so a same-directory rename replaces the file without root.
+              owner="$(stat -c %u "$cfg")"
+              if [ "$owner" = 1000 ]; then
+                if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then chmod u+rw "$cfg"; fi
+              elif [ -r "$cfg" ]; then
+                heal_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.heal.XXXXXX)"
+                cat "$cfg" > "$heal_tmp"
+                if ! cmp -s "$cfg" "$heal_tmp"; then
+                  rm -f "$heal_tmp"
+                  echo "[init-data] could not copy openclaw.json owned by UID $owner; it was left unchanged." >&2
+                  exit 1
+                fi
+                mv -f "$heal_tmp" "$cfg"
+                echo "[init-data] openclaw.json was owned by UID $owner; replaced it with an identical copy owned by UID 1000"
+              fi
+              if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then
+                echo "[init-data] openclaw.json is not readable/writable by UID 1000. In LarePass Files, open Data/{{ .Release.Name }}/config/openclaw.json, set Permission to User, then resume the app." >&2
                 exit 1
               fi
               if [ ! -f /home/node/.config/letsencrypt/cli.ini ]; then
