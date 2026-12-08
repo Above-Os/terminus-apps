@@ -25,7 +25,7 @@
 {{- end -}}
 {{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
 {{- /* No manifest default: a filled ENGINE_IMAGE pins every mode to one image. */ -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen3voice-ov:v1.1.40" "docker.io/beclab/audio-qwen3voice:v1.1.40" $isIntel) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen3voice-ov:v1.1.40-voice-permissions.1" "docker.io/beclab/audio-qwen3voice:v1.1.40-voice-permissions.1" $isIntel) -}}
 {{- if eq $gpuType "intel" -}}
 {{- /* iGPU: request 6Gi, limit 32Gi. OpenVINO compile plus a second checkpoint on a design call. */ -}}
 {{- $memRequest = "6Gi" -}}
@@ -78,6 +78,48 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+      securityContext:
+        runAsGroup: 1000
+      initContainers:
+        - name: repair-shared-voice-permissions
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+          command:
+            - sh
+            - -ec
+            - |
+              cd /data/shared-voices
+              # Use the same lock as the engine while repairing published voice cards.
+              if [ -L .voices.lock ] || { [ -e .voices.lock ] && [ ! -f .voices.lock ]; }; then
+                echo 'Invalid shared voice lock file' >&2
+                exit 1
+              fi
+              (
+                flock -x 9
+                chown -h 1000:1000 . .voices.lock
+                chmod g+rwxs .
+                chmod 0660 .voices.lock
+                for card in ./*; do
+                  [ "$card" != ./pending ] && [ -d "$card" ] && [ ! -L "$card" ] || continue
+                  [ -f "$card/meta.json" ] && [ ! -L "$card/meta.json" ] || continue
+                  chown -h 1000:1000 "$card"
+                  chmod g+rwxs "$card"
+                  for file in "$card/meta.json" "$card/prompt.wav" "$card/prompt.txt"; do
+                    [ -f "$file" ] && [ ! -L "$file" ] || continue
+                    [ "$(stat -c %h "$file")" -eq 1 ] || continue
+                    chown -h 1000:1000 "$file"
+                    chmod g+rw "$file"
+                  done
+                done
+              ) 9>>.voices.lock
+          volumeMounts:
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       volumes:
         - name: hf-cache
           hostPath:
