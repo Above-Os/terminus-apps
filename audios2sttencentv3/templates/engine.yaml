@@ -1,5 +1,8 @@
 {{- $oe := .Values.olaresEnv | default dict -}}
-{{- $gpuType := .Values.gpu | default "nvidia" -}}
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}{{- end -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-s2st-tencent-intel:v1.1.2" "docker.io/beclab/audio-s2st-tencent:v1.1.2" $isIntel) -}}
 {{- $modelName := $oe.MODEL_NAME | default "" -}}
 {{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
 {{- $gpuRaw := $oe.REQUIRED_GPU_MEMORY | default "24000Mi" -}}
@@ -7,8 +10,12 @@
 {{- $unified := eq $gpuType "nvidia-gb10" -}}
 {{- $memRequest := ternary "24Gi" ($oe.MEMORY_REQUEST | default "8Gi") $unified -}}
 {{- $memLimit := ternary "48Gi" ($oe.MEMORY_LIMIT | default "40Gi") $unified -}}
+{{- if $isIntel -}}{{- $memRequest = "4Gi" -}}{{- $memLimit = "40Gi" -}}{{- end -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
-{{- if eq $engineArgs "" -}}{{- $engineArgs = "--cache-dir /data/s2st --translation-model /data/s2st/assets/Tencent_GGUF/Hy-SimulMT-30B-A3B-Q4_K_M.gguf --translation-metadata /data/s2st/assets/Tencent_meta --vad-model /data/s2st/assets/Tencent_VAD --n-cpu-moe 8" -}}{{- end -}}
+{{- if eq $engineArgs "" -}}
+{{- $engineArgs = "--cache-dir /data/s2st --translation-model /data/s2st/assets/Tencent_GGUF/Hy-SimulMT-30B-A3B-Q4_K_M.gguf --translation-metadata /data/s2st/assets/Tencent_meta --vad-model /data/s2st/assets/Tencent_VAD" -}}
+{{- if not $isIntel -}}{{- $engineArgs = printf "%s --n-cpu-moe 8" $engineArgs -}}{{- end -}}
+{{- end -}}
 {{- $cname := "audio-s2st-tencent" -}}
 ---
 apiVersion: apps/v1
@@ -39,6 +46,14 @@ spec:
           hostPath: {path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}", type: DirectoryOrCreate}
         - name: wrappers
           configMap: {name: audio-wrappers, defaultMode: 0555}
+{{- if $isIntel }}
+        - name: dri
+          hostPath: {path: /dev/dri, type: Directory}
+        - name: drm
+          hostPath: {path: /sys/class/drm, type: Directory}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+{{- end }}
       initContainers:
         - name: init-data
           image: docker.io/beclab/aboveos-busybox:1.37.0
@@ -50,8 +65,10 @@ spec:
             limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: {{ $cname }}
+{{- if not $isIntel }}
           securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
-          image: {{ $oe.ENGINE_IMAGE | default "docker.io/beclab/audio-s2st-tencent:v1.1.1" | quote }}
+{{- end }}
+          image: {{ $engineImage | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/s2st.sh"]
           env:
@@ -78,17 +95,22 @@ spec:
             - {name: data, mountPath: /data}
             - {name: run-state, mountPath: /run/llm-init, readOnly: true}
             - {name: wrappers, mountPath: /wrappers, readOnly: true}
+{{- if $isIntel }}
+            - {name: dri, mountPath: /dev/dri}
+            - {name: drm, mountPath: /sys/class/drm, readOnly: true}
+            - {name: dshm, mountPath: /dev/shm}
+{{- end }}
           resources:
             requests:
               cpu: {{ $oe.CPU_REQUEST | default "2" | quote }}
               memory: {{ $memRequest | quote }}
-{{- if not $unified }}
+{{- if and (not $unified) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: {{ $oe.CPU_LIMIT | default "16" | quote }}
               memory: {{ $memLimit | quote }}
-{{- if not $unified }}
+{{- if and (not $unified) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---
