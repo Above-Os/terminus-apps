@@ -1,3 +1,6 @@
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}{{- end -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -47,6 +50,9 @@ data:
     import argparse
     import hashlib
     import json
+{{- if $isIntel }}
+    import os
+{{- end }}
     from pathlib import Path
     import time
 
@@ -54,8 +60,22 @@ data:
     def digest(path):
         result = hashlib.sha256()
         with path.open('rb') as reader:
+{{- if $isIntel }}
+            offset = 0
+            can_discard = (os.environ.get('OLARES_GPU_MODE', '').startswith('intel')
+                           and hasattr(os, 'posix_fadvise'))
+{{- end }}
             for block in iter(lambda: reader.read(8 * 1024**2), b''):
                 result.update(block)
+{{- if $isIntel }}
+                if can_discard:
+                    try:
+                        os.posix_fadvise(reader.fileno(), offset, len(block), os.POSIX_FADV_DONTNEED)
+                    except OSError as error:
+                        print('file cache advice unavailable:', error, flush=True)
+                        can_discard = False
+                offset += len(block)
+{{- end }}
         return result.hexdigest()
 
 
@@ -235,3 +255,64 @@ data:
       "model_inference_started": false,
       "observed_utc": "2026-11-26T17:27:02.456289+00:00"
     }
+{{- if $isIntel }}
+  prepare-recognition.sh: |
+    #!/bin/sh
+    set -eu
+    while [ ! -r "$WRAPPER_COMMON" ]; do sleep 2; done
+    . "$WRAPPER_COMMON"
+    wait_for_sentinel
+    python3 /wrappers/prepare-assets.py --family youdao --lock /wrappers/asset-lock.json
+    exec python3 /wrappers/export-recognition.py --model /data/s2st/assets/R2T2_meta --output /data/s2st/cache/r2t2-openvino
+  export-recognition.py: |
+    "Export the locked R2T2 checkpoint outside the inference image."
+
+    import argparse
+    import fcntl
+    import hashlib
+    import importlib.metadata
+    import json
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import tempfile
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    a = p.parse_args()
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    versions = {n: importlib.metadata.version(n) for n in ("openvino", "optimum-intel", "transformers", "torch")}
+    fingerprint = hashlib.sha256((a.model / "config.json").read_bytes() + json.dumps(versions, sort_keys=True).encode() + b"fp16-with-past").hexdigest()
+    with a.output.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        receipt = a.output / "export-receipt.json"
+        if receipt.is_file():
+            old = json.loads(receipt.read_text())
+            files = old.get("files", {})
+            if old.get("fingerprint") == fingerprint and files and all((a.output / n).is_file() and (a.output / n).stat().st_size == size for n, size in files.items()):
+                print("R2T2 OpenVINO export already verified", flush=True)
+                raise SystemExit(0)
+        stage = Path(tempfile.mkdtemp(prefix="r2t2-export-", dir=a.output.parent))
+        try:
+            subprocess.run(["optimum-cli", "export", "openvino", "--model", str(a.model),
+                            "--task", "automatic-speech-recognition-with-past", "--weight-format", "fp16",
+                            "--trust-remote-code", str(stage)], check=True)
+            for part in ("encoder", "decoder"):
+                if not (stage / ("openvino_" + part + "_model.xml")).is_file():
+                    raise RuntimeError("OpenVINO export is incomplete")
+            if "beam_idx" not in (stage / "openvino_decoder_model.xml").read_text():
+                raise RuntimeError("OpenVINO decoder lacks stateful beam input")
+            files = {str(f.relative_to(stage)): f.stat().st_size for f in stage.rglob("*") if f.is_file()}
+            (stage / "export-receipt.json").write_text(json.dumps({"fingerprint": fingerprint,
+                "versions": versions, "files": files, "weight_format": "fp16", "device_independent": True,
+                "source_checkpoint_modified": False}, indent=2) + "\n")
+            if a.output.exists():
+                shutil.rmtree(a.output)
+            stage.replace(a.output)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+    print("R2T2 OpenVINO export ready", flush=True)
+
+{{ end -}}
