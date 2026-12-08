@@ -7,7 +7,7 @@ metadata:
   description: "A text-to-speech model with built-in, cloned, and description-based voices"
   appid: audiobreezettsv3
   title: Breeze TTS 2
-  version: '1.0.23'
+  version: '1.0.24'
   categories:
     - AI
     - models
@@ -24,21 +24,31 @@ sharedEntrances:
     invisible: true
     authLevel: internal
     icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
-# Entrance -> llm-init (download-svc:8090): dashboard on "/", engine /v1/* reverse-proxied; authLevel internal.
+# The primary entrance shows download progress and hands off to Voice when ready.
 entrances:
   - name: audiobreezettsv3
-    port: 8090
-    host: download-svc
+    port: 8080
+    host: voice-gateway
     title: Breeze TTS 2
     icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
     openMethod: window
     authLevel: internal
+  - name: voice-workbench
+    host: voice-svc
+    port: 8430
+    title: Breeze TTS 2
+    icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
+    openMethod: window
+    authLevel: private
+    invisible: true
 workloadReplicas:
   audiobreezettsv3: 1
   llminit: 1
+  voice: 1
+  voice-gateway: 1
 spec:
   upgradeDescription: |
-    v1.0.22: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
+    After the model is downloaded and ready, the app opens Voice automatically. Use Manage model in Voice Settings to open Model Console.
   onlyAdmin: true
   versionName: 'BreezeBlue/Breeze-TTS-2'
   fullDescription: |
@@ -79,38 +89,36 @@ spec:
       url: https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/main/LICENSE
 
   accelerator:
-    # Sum rule: accelerator >= engine + llm-init (200m/256Mi req, 1/4Gi lim). On nvidia-gb10 the engine's memory request AND limit become the GPU quota (unified memory).
     - mode: nvidia
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "20Gi"
-      requiredMemory: "4352Mi"
+      limitedMemory: "23Gi"
+      requiredMemory: "4640Mi"
       requiredGPUMemory: "12Gi"
       limitedGPUMemory: "12Gi"
     - mode: nvidia-gb10
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "16Gi"
-      requiredMemory: "12544Mi"
-    # Intel iGPU: engine request 6Gi / limit 32Gi + llm-init 256Mi/4Gi.
+      limitedMemory: "19Gi"
+      requiredMemory: "12832Mi"
     - mode: intel
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "36Gi"
-      requiredMemory: "6400Mi"
+      limitedMemory: "39Gi"
+      requiredMemory: "6688Mi"
     - mode: intel-gpu
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "20Gi"
-      requiredMemory: "4352Mi"
+      limitedMemory: "23Gi"
+      requiredMemory: "4640Mi"
       requiredGPUMemory: "12Gi"
       limitedGPUMemory: "12Gi"
 
@@ -130,6 +138,15 @@ options:
     - name: olares
       version: '>=1.12.7-0'
       type: system
+    - name: router
+      type: application
+      version: '>=1.0.0'
+middleware:
+  postgres:
+    username: audiobreezettsv3
+    databases:
+      - name: voice
+        distributed: false
 envs:
   - envName: MODEL_SOURCE
     required: true
@@ -204,8 +221,7 @@ envs:
     applyOnChange: false
     default: "16Gi"
     description: "Engine container memory limit on CUDA and intel-gpu. nvidia-gb10
-      replaces it with the GPU quota. intel iGPU replaces it with 32Gi (OpenVINO
-      weights share the cgroup; 32Gi + llm-init 4Gi = that mode's limitedMemory 36Gi)."
+      replaces it with the GPU quota. Intel integrated graphics uses a 32Gi limit."
   - envName: LOG_LEVEL
     required: false
     type: string
