@@ -10,6 +10,20 @@ type: Opaque
 stringData:
   password: {{ .Values.postgres.password | quote }}
 ---
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "voice-generations" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: voice-generations
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+data:
+  {{- if and $existing (hasKey $existing.data "token") }}
+  token: {{ index $existing.data "token" | quote }}
+  {{- else }}
+  token: {{ randAlphaNum 48 | b64enc | quote }}
+  {{- end }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -52,6 +66,11 @@ spec:
           env:
             - name: VOICE_ADDR
               value: ":8430"
+            - name: VOICE_GENERATIONS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: voice-generations
+                  key: token
             - name: VOICE_DATA_DIR
               value: /data
             - name: VOICE_FIXED_MODEL
