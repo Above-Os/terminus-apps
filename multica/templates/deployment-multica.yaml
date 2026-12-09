@@ -19,8 +19,6 @@ spec:
     type: Recreate
   template:
     metadata:
-      annotations:
-        checksum/attachment-gateway: {{ include (print $.Template.BasePath "/attachment-gateway.yaml") . | sha256sum }}
       labels:
         app: multica
     spec:
@@ -32,26 +30,6 @@ spec:
             - "-it"
             - "{{ .Values.postgres.host }}:{{ .Values.postgres.port }}"
       containers:
-        - name: attachment-gateway
-          image: docker.io/beclab/library-nginx:1.30.8-alpine
-          command: ["nginx", "-g", "daemon off;"]
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: 1000
-            runAsGroup: 1000
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-          ports:
-            - {name: web-gateway, containerPort: 3002}
-            - {name: api-gateway, containerPort: 8082}
-          readinessProbe:
-            tcpSocket: {port: web-gateway}
-          resources:
-            requests: {cpu: 10m, memory: 8Mi}
-            limits: {cpu: 500m, memory: 64Mi}
-          volumeMounts:
-            - {name: gateway-config, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true}
         - name: multica
           image: docker.io/beclab/multica-ai-multica-web:v0.14.3
           ports:
@@ -162,9 +140,6 @@ spec:
             - name: uploads
               mountPath: /app/data/uploads
       volumes:
-        - name: gateway-config
-          configMap:
-            name: {{ .Release.Name }}-attachment-gateway
         - name: web-cache
           emptyDir: {}
         - name: uploads
