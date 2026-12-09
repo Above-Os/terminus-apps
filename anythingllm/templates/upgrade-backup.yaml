@@ -13,7 +13,7 @@ data:
     envfile=root/'.env'
     if (root/'anythingllm.db').exists() and not envfile.is_file():
         raise RuntimeError('Original .env is missing for the existing database. Restore it before resuming.')
-    hostroot=Path('{{ .Values.userspace.appData }}/{{ .Release.Name }}')
+    hostroot=Path({{ include "anythingllm.storagePath" . | toJson }})
     uid,gid=os.getuid(),os.getgid()
     for p in (root,root/'comkey',envfile):
         if p.exists() and p.stat().st_uid!=uid:
@@ -33,9 +33,30 @@ data:
         with p.open('rb') as f:
             for b in iter(lambda:f.read(1024*1024),b''): h.update(b)
         return h.hexdigest()
+    def initialized(db):
+        expected={p.parent.name for p in Path('/app/server/prisma/migrations').glob('*/migration.sql')}
+        if not expected or not db.is_file():
+            return False
+        with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_prisma_migrations'").fetchone():
+                return False
+            rows=conn.execute('SELECT migration_name, finished_at FROM _prisma_migrations WHERE rolled_back_at IS NULL').fetchall()
+        return all(finished for _,finished in rows) and expected.issubset(name for name,_ in rows)
+
     if marker.exists():
         record=json.loads(marker.read_text())
-        for name,sha in record.get('archives',{}).items():
+        archives=record['archives']
+        if record['fresh'] is True:
+            valid=archives=={}
+        else:
+            valid=(record['fresh'] is False and record.get('sqlite_integrity')=='ok'
+                   and set(archives)=={'anythingllm.db','storage.tar.gz'})
+        if not valid:
+            raise RuntimeError('Unrecognized upgrade backup record')
+        if envfile.stat().st_size and initialized(root/'anythingllm.db'):
+            print('Persistent configuration and completed 1.18.0 migrations confirmed; skipping historical backup')
+            raise SystemExit(0)
+        for name,sha in archives.items():
             if digest(backup/name)!=sha: raise RuntimeError('Upgrade backup integrity failure: '+name)
         print('Previously verified pre-1.18.0 backup retained')
     else:

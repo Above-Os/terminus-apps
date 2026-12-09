@@ -1,3 +1,9 @@
+# Chart 1.0.25
+
+The pre-upgrade hook checks the active configuration before starting an export. A nonempty file that already resolves to the persistent storage path needs no export. A container-local file still follows the verified export procedure below.
+
+At startup the UID 1000 init checks ownership and prepares the storage root, comkey and .env. If an existing 1.18.0 backup record is present, it compares the migrations shipped in the image against the finished migrations in the live SQLite database. A nonempty persistent configuration and a completed migration history allow startup to retain the existing backup without rereading the archives. Pending migrations keep the archive verification step. An installation without a backup record follows the original backup procedure.
+
 # Configuration migration in Chart 1.0.24
 
 Chart 1.0.23 required a manual export of `/app/server/.env` before upgrading a legacy installation. Legacy Charts kept that file in the container layer. Without the export, replacing the old Pod made the original provider settings unavailable and the new initialization correctly refused to migrate the existing database. Release notes alone did not make the upgrade automatic.
