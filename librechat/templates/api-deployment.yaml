@@ -232,6 +232,15 @@ spec:
           if [ "$PROXY" = "PROXY" ]; then
             unset PROXY
           fi
+          # The Secret is recreated on reinstall; the stored copy keeps DB-encrypted credentials readable.
+          CREDS_FILE=/app-config/creds.env
+          if [ -s "$CREDS_FILE" ]; then
+            CREDS_KEY=$(sed -n 's/^CREDS_KEY=//p' "$CREDS_FILE")
+            CREDS_IV=$(sed -n 's/^CREDS_IV=//p' "$CREDS_FILE")
+            export CREDS_KEY CREDS_IV
+          elif [ -n "$CREDS_KEY" ] && [ -n "$CREDS_IV" ]; then
+            (umask 077 && printf 'CREDS_KEY=%s\nCREDS_IV=%s\n' "$CREDS_KEY" "$CREDS_IV" > "$CREDS_FILE.tmp") && mv "$CREDS_FILE.tmp" "$CREDS_FILE"
+          fi
           # Start the application
           exec node /app/api/server/index.js
         volumeMounts:
