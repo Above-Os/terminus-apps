@@ -26,6 +26,8 @@
 {{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
 {{- /* No manifest default: a filled ENGINE_IMAGE pins every mode to one image. */ -}}
 {{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen3voice-ov:v1.1.40-voice-permissions.1" "docker.io/beclab/audio-qwen3voice:v1.1.40-voice-permissions.1" $isIntel) -}}
+{{- /* Use the trusted launcher only with the packaged OpenVINO engine. Custom images keep their own user. */ -}}
+{{- $setupRenderGroups := and (eq $gpuType "intel") (regexMatch `^(docker\.io/)?beclab/audio-qwen3voice-ov([:@]|$)` $engineImage) -}}
 {{- if eq $gpuType "intel" -}}
 {{- /* iGPU: request 6Gi, limit 32Gi. OpenVINO compile plus a second checkpoint on a design call. */ -}}
 {{- $memRequest = "6Gi" -}}
@@ -147,13 +149,23 @@ spec:
             defaultMode: 0555
       containers:
         - name: {{ $cname }}
+{{- if $setupRenderGroups }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SETGID", "SETUID"]
+          command: ["/usr/bin/python3", "-IS", "/wrappers/intel-render-groups.py"]
+{{- else }}
 {{- if eq $gpuType "intel-gpu" }}
           securityContext:
             runAsUser: 0
 {{- end }}
+          command: ["/bin/sh", "/wrappers/qwen3voice.sh"]
+{{- end }}
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "/wrappers/qwen3voice.sh"]
           env:
             - name: ENGINE_KIND
               value: audio
