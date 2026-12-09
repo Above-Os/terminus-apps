@@ -21,20 +21,6 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
-      initContainers:
-        - name: backup-before-migration
-          image: docker.io/mintplexlabs/anythingllm:1.18.0
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
-          command: [python3, /upgrade/backup.py]
-          resources:
-            requests: {cpu: 50m, memory: 128Mi}
-            limits: {cpu: 500m, memory: 512Mi}
-          volumeMounts:
-            - {name: anythingllm-storage, mountPath: /app/server/storage}
-            - {name: upgrade-backup, mountPath: /upgrade, readOnly: true}
       containers:
         - name: anythingllm
           image: "docker.io/mintplexlabs/anythingllm:1.18.0"
@@ -42,11 +28,33 @@ spec:
             - /bin/bash
             - -ec
             - |
-              test -f /app/server/storage/.env
-              rm -f /app/server/.env
-              ln -s /app/server/storage/.env /app/server/.env
+              cd /app/server/storage
+              for entry in . comkey .env; do
+                if [[ -e "$entry" && ! -O "$entry" ]]; then
+                  printf 'Unexpected owner. On the Olares host run: chown 1000:1000 %q\n' "$STORAGE_HOST_PATH/${entry}" >&2
+                  exit 1
+                fi
+              done
+              if [[ -e anythingllm.db && ! -f .env ]]; then
+                echo 'Restore the original storage/.env before starting the existing database.' >&2
+                exit 1
+              fi
+              mkdir -p comkey
+              chmod 0770 . comkey
+              if [[ ! -e .env ]]; then
+                tmp=$(mktemp .env.XXXXXX)
+                trap 'rm -f -- "$tmp"' EXIT
+                cp /app/server/.env "$tmp"
+                mv -T "$tmp" .env
+                trap - EXIT
+              fi
+              chmod 0600 .env
+              ln -sfn /app/server/storage/.env /app/server/.env
+              cd "$OLDPWD"
               exec /bin/bash /usr/local/bin/docker-entrypoint.sh
           env:
+            - name: STORAGE_HOST_PATH
+              value: {{ include "anythingllm.storagePath" . | quote }}
             - name: PGID
               value: "1000"
             - name: PUID
@@ -95,9 +103,6 @@ spec:
             - mountPath: /app/server/storage
               name: anythingllm-storage
       volumes:
-        - name: upgrade-backup
-          configMap:
-            name: anythingllm-upgrade
         - name: anythingllm-storage
           hostPath:
             path: {{ include "anythingllm.storagePath" . | quote }}
