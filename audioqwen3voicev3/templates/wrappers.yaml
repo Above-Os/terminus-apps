@@ -7,6 +7,40 @@ metadata:
   labels:
     io.kompose.service: audio-engine
 data:
+  intel-render-groups.py: |
+    import os
+    import pwd
+    import stat
+    import sys
+    from pathlib import Path
+
+    uid = int(os.environ["PUID"])
+    gid = int(os.environ["PGID"])
+    groups = {gid}
+    try:
+        account = pwd.getpwuid(uid)
+    except KeyError:
+        pass  # A custom image can use a numeric UID without a passwd entry.
+    else:
+        groups.update(os.getgrouplist(account.pw_name, gid))
+
+    # OpenVINO opens PCI aliases first. Their permissions can differ from renderD*.
+    dri = Path("/dev/dri")
+    for node in (*dri.glob("by-path/*-render"), *dri.glob("renderD*")):
+        try:
+            device = node.stat()
+        except FileNotFoundError:
+            continue  # Ignore dangling aliases.
+        if not stat.S_ISCHR(device.st_mode) or device.st_uid == uid:
+            continue
+        if device.st_mode & 0o060 == 0o060 and device.st_mode & 0o006 != 0o006:
+            groups.add(device.st_gid)
+
+    os.setgroups(sorted(groups))
+    os.setgid(gid)
+    os.setuid(uid)
+    os.execv("/bin/sh", ["sh", "/wrappers/qwen3voice.sh", *sys.argv[1:]])
+
   qwen3voice.sh: |
     #!/bin/sh
     set -eu
