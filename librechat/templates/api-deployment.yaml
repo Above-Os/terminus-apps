@@ -232,15 +232,43 @@ spec:
           if [ "$PROXY" = "PROXY" ]; then
             unset PROXY
           fi
-          # The Secret is recreated on reinstall; the stored copy keeps DB-encrypted credentials readable.
-          CREDS_FILE=/app-config/creds.env
-          if [ -s "$CREDS_FILE" ]; then
-            CREDS_KEY=$(sed -n 's/^CREDS_KEY=//p' "$CREDS_FILE")
-            CREDS_IV=$(sed -n 's/^CREDS_IV=//p' "$CREDS_FILE")
-            export CREDS_KEY CREDS_IV
-          elif [ -n "$CREDS_KEY" ] && [ -n "$CREDS_IV" ]; then
-            (umask 077 && printf 'CREDS_KEY=%s\nCREDS_IV=%s\n' "$CREDS_KEY" "$CREDS_IV" > "$CREDS_FILE.tmp") && mv "$CREDS_FILE.tmp" "$CREDS_FILE"
-          fi
+          # A retained database needs the same encryption pair after its Secret is recreated.
+          creds=$(node <<'JS'
+          const fs = require('node:fs');
+          const { randomUUID } = require('node:crypto');
+          const file = '/app-config/creds.env';
+          function validate(key, iv) {
+            if (!key || key.length !== 64 || /[^a-f0-9]/i.test(key) ||
+                !iv || iv.length !== 32 || /[^a-f0-9]/i.test(iv)) {
+              throw new Error('Incomplete or invalid credential encryption pair. Restore the original CREDS_KEY and CREDS_IV before starting.');
+            }
+            return key + ':' + iv;
+          }
+          let pair;
+          try {
+            const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+            function field(name) {
+              const matches = lines.filter(line => line.startsWith(name + '='));
+              return matches.length === 1 ? matches[0].slice(name.length + 1) : '';
+            }
+            pair = validate(field('CREDS_KEY'), field('CREDS_IV'));
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            const { CREDS_KEY: key, CREDS_IV: iv } = process.env;
+            pair = validate(key, iv);
+            const tmp = file + '.' + randomUUID();
+            try {
+              fs.writeFileSync(tmp, 'CREDS_KEY=' + key + '\nCREDS_IV=' + iv + '\n', { flag: 'wx', mode: 0o600 });
+              fs.linkSync(tmp, file);
+            } finally {
+              fs.rmSync(tmp, { force: true });
+            }
+          }
+          process.stdout.write(pair);
+          JS
+          ) || exit 1
+          export CREDS_KEY="${creds%:*}" CREDS_IV="${creds#*:}"
+          unset creds
           # Start the application
           exec node /app/api/server/index.js
         volumeMounts:
