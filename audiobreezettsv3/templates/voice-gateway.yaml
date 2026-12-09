@@ -46,15 +46,6 @@ http {
             return 200;
         }
 
-        location = /__models_ready {
-            internal;
-            proxy_pass http://download-svc:8090/readyz;
-            proxy_pass_request_body off;
-            proxy_set_header Content-Length "";
-            proxy_connect_timeout 2s;
-            proxy_read_timeout 3s;
-        }
-
         location = /__voice_live {
             internal;
             proxy_pass http://voice-svc:8430/livez;
@@ -67,10 +58,6 @@ http {
         location = /__voice_ready {
             add_header Cache-Control "no-store" always;
             content_by_lua_block {
-                local models = ngx.location.capture("/__models_ready")
-                if models.status ~= 200 then
-                    return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
-                end
                 local voice = ngx.location.capture("/__voice_live")
                 return ngx.exit(voice.status == 200 and ngx.HTTP_NO_CONTENT or ngx.HTTP_SERVICE_UNAVAILABLE)
             }
@@ -87,9 +74,17 @@ http {
             proxy_pass http://download-svc:8090;
         }
 
-        # The model management link opens the dashboard without the automatic handoff.
+        # Keep the dashboard available to Settings and to the embedded model status panel.
         location = /model-console/ {
+            proxy_intercept_errors on;
+            error_page 502 503 504 = @model_console_starting;
             proxy_pass http://download-svc:8090/;
+        }
+
+        location @model_console_starting {
+            default_type text/html;
+            add_header Cache-Control "no-store" always;
+            return 503 '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Model Console</title><p>Starting Model Console…</p>';
         }
 
         location = / {
