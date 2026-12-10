@@ -25,6 +25,28 @@ data:
     const b=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
     const token=role=>{const h=b({alg:'HS256',typ:'JWT'})+'.'+b({role,iss:'supabase',iat:1700000000,exp:2147483647});return h+'.'+crypto.createHmac('sha256',process.env.JWT_SECRET).update(h).digest('base64url')};
     const values={...credentials,ANON_KEY:token('anon'),SERVICE_ROLE_KEY:token('service_role')};
+    if (process.env.PUBLISH_RERUN_KEYS === 'true') {
+      const https = require('node:https');
+      const request = https.request({
+        hostname: 'kubernetes.default.svc',
+        path: '/api/v1/namespaces/{{ .Release.Namespace }}/secrets/rerun-supabase-client',
+        method: 'PATCH',
+        ca: fs.readFileSync('/publisher/ca.crt'),
+        headers: {
+          Authorization: 'Bearer '+fs.readFileSync('/publisher/token','utf8').trim(),
+          'Content-Type': 'application/merge-patch+json'
+        }
+      }, response => {
+        response.resume();
+        if (response.statusCode !== 200) {
+          console.error('Rerun credential publication failed, HTTP', response.statusCode);
+          process.exitCode = 1;
+        }
+      });
+      request.setTimeout(10000, () => request.destroy(new Error('API timeout')));
+      request.on('error', error => { console.error(error.message); process.exitCode = 1; });
+      request.end(JSON.stringify({stringData: {anon: values.ANON_KEY, service_role: values.SERVICE_ROLE_KEY}}));
+    }
     const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
     fs.writeFileSync('/runtime/keys.env',Object.entries(values).map(([k,v])=>`export ${k}=${quote(v)}`).join('\n')+'\n',{mode:0o600});
     if(process.env.GATEWAY==='true') {
