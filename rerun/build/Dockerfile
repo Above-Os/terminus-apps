@@ -1,4 +1,5 @@
-# The web app of Rerun. Built from the repository root: docker build -f apps/ui/Dockerfile .
+# The web app of Rerun with the Olares runtime scripts.
+# Build from the upstream checkout root after copying mail/, isolation/, configure.mjs and private-database.mjs into it.
 # The NEXT_PUBLIC_* values are read by the browser bundle, so they are baked in at build time.
 FROM node:22-bookworm-slim AS base
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -8,6 +9,11 @@ WORKDIR /app
 FROM base AS mail
 WORKDIR /mail
 COPY mail/package*.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
+FROM base AS isolation
+WORKDIR /opt/rerun
+COPY isolation/package*.json ./
 RUN npm ci --omit=dev --ignore-scripts
 
 FROM base AS build
@@ -42,10 +48,12 @@ COPY --from=build --chown=node:node /app/apps/ui/.next/standalone/ ./
 COPY --from=build --chown=node:node /app/apps/ui/.next/static/ ./apps/ui/.next/static/
 COPY --from=build --chown=node:node /app/apps/ui/public/ ./apps/ui/public/
 COPY --from=mail /mail/node_modules/nodemailer ./apps/ui/node_modules/nodemailer
-COPY configure.mjs migrate.mjs ./apps/ui/
+COPY configure.mjs ./apps/ui/
 COPY supabase/migrations ./apps/ui/supabase/migrations
 COPY supabase/seed.sql ./apps/ui/supabase/seed.sql
+COPY --from=isolation /opt/rerun /opt/rerun
+COPY private-database.mjs isolation/*.mjs /opt/rerun/
 WORKDIR /app/apps/ui
 USER node
 EXPOSE 3000
-CMD ["sh", "-ec", "node migrate.mjs && node configure.mjs && exec node server.js"]
+CMD ["node", "server.js"]
