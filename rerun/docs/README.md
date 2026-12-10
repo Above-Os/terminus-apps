@@ -1,0 +1,1 @@
+Copy the docs/ directory in this folder into the Olares documentation repository and apply navigation.patch at its root. The patch adds the English and Chinese sidebar links and the bilingual gallery entry. The original docs-site base is 95bc5373fbc0e3a937d320849f9d4ca2367a078e.
