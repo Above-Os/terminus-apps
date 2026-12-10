@@ -5,8 +5,8 @@ head:
   - - meta
     - name: keywords
       content: "Olares, Browser Workspace, Rerun, Supabase, email sign-in, browser engine"
-app_version: "0.1.11"
-doc_version: "1.2"
+app_version: "0.1.13"
+doc_version: "1.3"
 doc_updated: "2026-12-10"
 ---
 
@@ -28,10 +28,18 @@ Use the existing local **Supabase** Market app (0.0.15 or later) under the same 
 ## Upgrade an existing 0.1.7 workspace
 
 1. Back up the existing Supabase project, Storage objects, Rerun engine data and Rerun secrets. Keep the original Supabase connection settings. Finish active work and pause any external writers to the old Rerun data during the upgrade.
-2. In **Market**, open your installed **Browser Workspace** and select **Upgrade** to 0.1.11. The installer copies Rerun records and files into the isolated layout and verifies them before starting the Web app. The original project and objects remain in place.
+2. In **Market**, open your installed **Browser Workspace** and select **Upgrade** to 0.1.13. The installer copies Rerun records and files into the isolated layout and verifies them before starting the Web app. The original project and objects remain in place.
 3. Open Browser Workspace and sign in with a new code sent to your original email address. Open the same workspace and check a file you saved before the upgrade. Future changes go to the isolated workspace.
 
 The automatic path supports email accounts with a Rerun profile. It stops for accounts with verified MFA, phone or external sign-in identities, or when it cannot establish file ownership. Keep the original installation and data if the import stops for review.
+
+### Recover from a file ownership error
+
+If the import log says `Cannot attribute an object`, keep the original installation, credentials and data. On the tested Market version, **Cancel upgrade** stopped the app. Starting it again retried the same migration.
+
+1. Ask your administrator for the Rerun **0.1.12 recovery chart**. In Market, cancel the stalled upgrade, apply the recovery chart to the same installation through its upload source, then start the app. This package serves the original 0.1.7 Web app only after checking that the private destination has no committed import, users, workspaces or file mappings.
+2. Open the same entrance, sign in with a new email code and open a known file. Check the ambiguous object's provenance. If it belongs to a Rerun workspace, move it into that workspace's original ID directory and verify its contents. If the owner is still unknown, keep the object in place and investigate.
+3. Pause workspace edits. Use Market to upgrade the same installation to **0.1.13** with the same Supabase credentials. Once it is running, open the original workspace and check both public and private files. A completed import is recorded so later starts can skip it.
 
 ## Install and sign in
 

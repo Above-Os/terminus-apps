@@ -16,7 +16,7 @@ To rebuild the underlying Web image from source, check out the upstream commit, 
 
 The installer discovers the existing same-user Supabase app and uses the two project keys supplied at installation. The project management endpoint provisions a dedicated logical database and installation-specific PostgreSQL roles. The installer checks the database identity through the session pool before preparing it. Auth and application migrations run against that database. Its migration history, role names, bucket registry and credentials survive a Market upgrade. Preserve the `rerun-installer` and `rerun-keys` Secrets when restoring the app.
 
-The default pool mapping is TCP 45432 on the Olares node. A chart maintainer testing an instance with a different mapped port can set `sessionPoolPort`. Chart 0.1.11 can upgrade the original 0.1.7 dedicated-project layout in place. Helm detects the old Rerun Secret, checks the supplied service key against the original and retains the installation marker across retries. Existing isolated installations skip the legacy import.
+The default pool mapping is TCP 45432 on the Olares node. A chart maintainer testing an instance with a different mapped port can set `sessionPoolPort`. Chart 0.1.13 can upgrade the original 0.1.7 dedicated-project layout in place. Helm detects the old Rerun Secret, checks the supplied service key against the original and retains the installation marker across retries. Existing isolated installations skip the legacy import.
 
 ### Legacy import
 
@@ -25,6 +25,14 @@ The initializer verifies the pinned upstream migration history and seed in the s
 The importer stages rows in the destination connection and verifies row counts and content digests against the source and the restored database. Business records and the completion marker commit in one destination transaction. On repeat startup it recognizes that marker. The source project remains available for recovery. Keep legacy Rerun writers quiescent during the copy.
 
 The installer copies supported Rerun Storage objects into registered installation-specific buckets and checks the SHA-256 of each source and destination object. It checks bucket visibility and verifies a workspace or user namespace or a persisted asset reference. Review ambiguous objects before upgrading. The engine data path stays in place. The upgrade preserves the existing engine and application sealing secrets.
+
+### Recover an interrupted ownership check
+
+For a 0.1.7 upgrade blocked by `Cannot attribute an object`, record the failing bucket and keep the original project, Rerun app data and Secrets. In the tested upload-source Market flow, cancel stopped the release and resume retried the failed chart. The 0.1.12 administrator recovery chart restores the pinned 0.1.7 runtime on that same release. The retry target is 0.1.13. Ordinary installs and successful upgrades go directly to 0.1.13.
+
+From a checkout containing commit `0c9166a146d18263349fb3d1a799a4b1b08d9ed0`, run `python rerun/build/recovery/package.py rerun-0.1.12-recovery.tgz`. The default session pool port is 45432. For a custom mapping, pass the original port with `--pool-port`. Upload this administrator package to the same Market upload source and apply it to the stopped installation. Resume it. The recovery package preserves the existing installer and engine credentials. Its read-only startup check connects as the installation owner and requires the expected database, no completed import, no private users or workspaces, and no mapped file buckets. A failed check requires investigation. Keep the private destination and its keys intact.
+
+Use the original email and entrance to verify the workspace and a known file. Review ambiguous objects with their owners. Move a confirmed Rerun file to the appropriate legacy workspace directory and check its checksum. Quiesce legacy writers, upload the normal 0.1.13 package, and upgrade the same installation. Check its workspace, file contents, private access and the completion marker before reopening for writes. This recovery procedure was tested for file attribution failure before any storage mapping was created. Failures after file copying starts require separate assessment.
 
 ## Runtime access
 
