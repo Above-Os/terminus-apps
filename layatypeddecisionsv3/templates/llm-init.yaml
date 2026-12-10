@@ -45,15 +45,41 @@ spec:
                 echo "Cannot read legacy model-spec.json" >&2
                 exit 1
               fi
+              common=/run/llm-init
+              stage="$common/.legacy-migration"
+
+              # Roll back an interrupted publication before taking a fresh snapshot.
+              if [ -f "$stage/publishing" ]; then
+                for entry in "$stage/payload/"* "$stage/payload/".[!.]* "$stage/payload/"..?*; do
+                  [ -e "$entry" ] || [ -L "$entry" ] || continue
+                  name=${entry##*/}
+                  rm -rf "$common/$name"
+                  if [ -e "$stage/original/$name" ] || [ -L "$stage/original/$name" ]; then
+                    cp -R "$stage/original/$name" "$common/$name"
+                  fi
+                done
+                rm -f "$stage/publishing"
+              fi
+              rm -rf "$stage"
               if [ -f /legacy-run-state/model-spec.json ]; then
-                # Publish the config last so an interrupted copy can be retried.
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -R /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -R "$stage/." /run/llm-init/
+                if [ -e /legacy-run-state/.legacy-migration ] || [ -L /legacy-run-state/.legacy-migration ]; then
+                  echo "Reserved migration path exists in legacy run-state" >&2
+                  exit 1
+                fi
+                mkdir -p "$stage/payload" "$stage/original"
+                cp -R /legacy-run-state/. "$stage/payload/"
+                mv "$stage/payload/model-spec.json" "$stage/model-spec.json"
+                for entry in "$stage/payload/"* "$stage/payload/".[!.]* "$stage/payload/"..?*; do
+                  [ -e "$entry" ] || [ -L "$entry" ] || continue
+                  name=${entry##*/}
+                  if [ -e "$common/$name" ] || [ -L "$common/$name" ]; then
+                    cp -R "$common/$name" "$stage/original/$name"
+                  fi
+                done
+                touch "$stage/publishing"
+                cp -R "$stage/payload/." "$common/"
+                mv "$stage/model-spec.json" "$common/model-spec.json"
                 rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
           volumeMounts:
             - name: legacy-run-state
