@@ -21,6 +21,8 @@ spec:
         checksum/runtime: '{{ include (print $.Template.BasePath "/runtime.yaml") . | sha256sum }}'
         checksum/environment: '{{ include (print $.Template.BasePath "/environment.yaml") . | sha256sum }}'
     spec:
+      serviceAccountName: rerun-credential-publisher
+      automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 120
       securityContext:
@@ -78,12 +80,18 @@ spec:
         command:
         - node
         - /config/keys.js
+        env:
+        - name: PUBLISH_RERUN_KEYS
+          value: "true"
         envFrom: &id001
         - configMapRef:
             name: supabase-environment
         - secretRef:
             name: supabase-secrets
         volumeMounts:
+        - name: publisher-identity
+          mountPath: /publisher
+          readOnly: true
         - name: credentials
           mountPath: /credentials
         - name: studio-runtime
@@ -344,6 +352,16 @@ spec:
           periodSeconds: 30
           failureThreshold: 5
       volumes:
+      - name: publisher-identity
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 600
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - {key: ca.crt, path: ca.crt}
       - name: credentials
         hostPath:
           path: '{{ .Values.userspace.appData }}/credentials'
