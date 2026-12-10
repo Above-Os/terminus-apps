@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: engine
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.engine.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: engine
+  template:
+    metadata:
+      labels:
+        app: engine
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        - name: init-permissions
+          image: beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-ec", "mkdir -p /data/home && chown 1000:1000 /data /data/home"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      containers:
+        - name: engine
+          image: {{ .Values.images.engine | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - {name: http, containerPort: 3000}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          env:
+            - {name: HOME, value: /data/home}
+            - {name: PLAYWRIGHT_BROWSERS_PATH, value: /home/rerun/.cache/ms-playwright}
+            - name: RERUN_API_KEY
+              valueFrom:
+                secretKeyRef: {name: rerun-keys, key: RERUN_ENGINE_API_KEY}
+            - {name: RERUN_HUB_BASE_URL, value: "http://rerun:3000"}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/engine"
+            type: DirectoryOrCreate
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+

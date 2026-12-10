@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rerun
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.rerun.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rerun
+  template:
+    metadata:
+      annotations:
+        checksum/supabase: {{ include "rerun.clientKeys" . | sha256sum | quote }}
+      labels:
+        app: rerun
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: gateway
+          image: nginxinc/nginx-unprivileged:1.28-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+          volumeMounts:
+            - {name: gateway, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf}
+        - name: rerun
+          image: {{ .Values.images.web | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+          ports:
+            - {name: next, containerPort: 3000}
+          readinessProbe:
+            tcpSocket: {port: next}
+            periodSeconds: 5
+          envFrom:
+            - secretRef: {name: rerun-keys}
+          env:
+            - {name: NEXT_PUBLIC_APP_URL, value: "https://{{ .Values.domain.rerun }}"}
+            - name: NEXT_PUBLIC_SUPABASE_URL
+              value: "https://{{ .Values.domain.rerun }}"
+            - {name: NODE_OPTIONS, value: "--require=/opt/olares/server-fetch.cjs"}
+            - {name: SUPABASE_INTERNAL_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
+            - name: NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+              valueFrom:
+                secretKeyRef: {name: rerun-keys, key: SUPABASE_PUBLISHABLE_KEY}
+            - {name: FOREMAN_HUB_TOKEN_REQUIRED, value: "1"}
+            - {name: RERUN_ENGINE_URL, value: "http://engine:3000"}
+            - {name: RERUN_ENGINE_BROWSER_URL, value: "https://{{ .Values.domain.engine }}"}
+          volumeMounts:
+            - {name: gateway, mountPath: /opt/olares, readOnly: true}
+      volumes:
+        - name: gateway
+          configMap: {name: rerun-gateway}
+
+
+
+
