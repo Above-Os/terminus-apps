@@ -1,0 +1,92 @@
+diff --git a/apps/ui/app/(authflow)/(onboarding)/auth/EmailAuth.tsx b/apps/ui/app/(authflow)/(onboarding)/auth/EmailAuth.tsx
+index 2d642c8..55cded5 100644
+--- a/apps/ui/app/(authflow)/(onboarding)/auth/EmailAuth.tsx
++++ b/apps/ui/app/(authflow)/(onboarding)/auth/EmailAuth.tsx
+@@ -1,7 +1,7 @@
+ 'use client'
+ 
+ import { useErrorText } from '@/hooks/useErrorText'
+-import { askInvitedCode, prepareEmailSignIn, resendLiveSignInCode } from '@/app/(authflow)/(onboarding)/auth/actions'
++import { askInvitedCode, prepareEmailSignIn } from '@/app/(authflow)/(onboarding)/auth/actions'
+ import { EmailCodeForm, type EmailCodeStep } from '@/components/auth/EmailCodeForm'
+ import { useCaptcha } from '@/components/auth/captcha/useCaptcha'
+ import { EmailSendError, trackEmailSend } from '@/components/auth/email-send'
+@@ -43,13 +43,9 @@ export default function EmailAuth({
+                 if (!asked.ok) throw new EmailSendError(errorText(asked), asked.reason)
+                 return
+             }
+-            const live = await resendLiveSignInCode(email)
+-            if (live.resent) return live.held ? 'held' : undefined
+             const prepared = await prepareEmailSignIn({ email, captcha: await getToken() })
+             if (!prepared.ok) throw new EmailSendError(errorText(prepared), prepared.reason)
+             if (prepared.created) setSharedCookie(SIGNUP_INTENT_COOKIE, 'email', 1)
+-            const { error } = await supabase.auth.signInWithOtp({ email, options: { shouldCreateUser: false } })
+-            if (error) throw error
+         })
+ 
+     const verifyCode = async (email: string, code: string) => {
+diff --git a/apps/ui/app/(authflow)/(onboarding)/auth/actions.ts b/apps/ui/app/(authflow)/(onboarding)/auth/actions.ts
+index b3022c7..58c9fc6 100644
+--- a/apps/ui/app/(authflow)/(onboarding)/auth/actions.ts
++++ b/apps/ui/app/(authflow)/(onboarding)/auth/actions.ts
+@@ -2,6 +2,7 @@
+ 
+ import { claimEmailCodeAsk, ensureEmailAccount } from '@/app/api/_services/email-sign-up.service'
+ import { resendSignInCodeIfLive } from '@/app/api/_services/sign-in-code.service'
++import { mailWorkspaceCode } from '@/app/api/_services/workspace-mail'
+ import { callerIp } from '@/lib/auth/caller-ip'
+ import { EMAIL_PREPARATION_CODES, type EmailPreparationFailure } from '@/lib/auth/email-sign-in-messages'
+ import { failure, type ActionFailure } from '@/lib/i18n/action-error'
+@@ -53,7 +54,10 @@ export async function prepareEmailSignIn(input: z.input<typeof prepareSchema>):
+     if (refusal) return preparationRefused(refusal)
+ 
+     const result = await ensureEmailAccount(normalizeEmail(parsed.data.email), ip)
+-    return result.ok ? result : preparationRefused(result.error)
++    if (!result.ok) return preparationRefused(result.error)
++    const sent = await mailWorkspaceCode(normalizeEmail(parsed.data.email))
++    if (sent !== 'sent') return preparationRefused(sent === 'limited' ? 'too_many_codes' : 'unavailable')
++    return result
+ }
+ 
+ // The only way in on an organization's address. Whoever the address belongs to, the answer is the
+diff --git a/apps/ui/app/api/_services/workspace-mail.ts b/apps/ui/app/api/_services/workspace-mail.ts
+new file mode 100644
+index 0000000..362d552
+--- /dev/null
++++ b/apps/ui/app/api/_services/workspace-mail.ts
+@@ -0,0 +1,35 @@
++import 'server-only'
++import { createServiceRoleClient } from '@/supabase/serviceRole'
++import { claimAuthEmailSend } from '@/app/api/_services/email-sign-up.service'
++
++// Keep SMTP and the admin-generated OTP on the server. The browser receives
++// only the send status and submits the user's code to Supabase for verification.
++export async function mailWorkspaceCode(email: string): Promise<'sent' | 'limited' | 'failed'> {
++    const { MAIL_SERVER: host, MAIL_FROM: from, MAIL_USERNAME: user, MAIL_PASSWORD: pass } = process.env
++    const port = Number(process.env.MAIL_PORT || 587)
++    if (!host || !from || !Number.isInteger(port) || port <= 0 || port > 65535) return 'failed'
++    const admin = createServiceRoleClient()
++    const throttle = await admin.rpc('claim_email_sign_up', {
++        p_ip: 'olares-login:' + email, p_ip_max: 1, p_window_seconds: 60,
++    })
++    if (throttle.error) return 'failed'
++    if (!throttle.data || !(await claimAuthEmailSend(email))) return 'limited'
++    try {
++        const { data, error } = await admin.auth.admin.generateLink({ type: 'magiclink', email })
++        if (error || !data?.properties?.email_otp || data.user.email?.toLowerCase() !== email.toLowerCase()) return 'failed'
++        const code = data.properties.email_otp
++        if (!/^\d{6}$/.test(code)) return 'failed'
++        const mailer = require('nodemailer')
++        const transport = mailer.createTransport({
++            host, port, secure: port === 465, requireTLS: port !== 465,
++            auth: user ? { user, pass } : undefined,
++            connectionTimeout: 10000, socketTimeout: 20000,
++        })
++        await transport.sendMail({ from, to: email, subject: 'Your Browser Workspace sign-in code',
++            text: 'Enter this code in Browser Workspace to sign in: ' + code + '\nIf you did not request it, ignore this email.' })
++        return 'sent'
++    } catch {
++        console.error('[workspace-login] Could not deliver sign-in email')
++        return 'failed'
++    }
++}

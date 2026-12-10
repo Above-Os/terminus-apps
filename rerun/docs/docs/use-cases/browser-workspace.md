@@ -5,7 +5,7 @@ head:
   - - meta
     - name: keywords
       content: "Olares, Browser Workspace, Rerun, Supabase, email sign-in, browser engine"
-app_version: "0.1.5"
+app_version: "0.1.6"
 doc_version: "1.0"
 doc_updated: "2026-12-10"
 ---
@@ -21,15 +21,15 @@ Browser Workspace is based on Rerun. It pairs an AI coworker with a browser and 
 
 ## Prepare email sign-in
 
-Use an **amd64** Olares device and an email inbox you can open. Configure outgoing email (SMTP) for your Olares user before installing Supabase. Supabase uses this configuration to send sign-in codes.
+Use an **amd64** Olares device and configure outgoing email (SMTP) for the current Olares user. Browser Workspace uses this sender to deliver sign-in codes. Supabase keeps its own email templates.
 
-In **Market**, install **Supabase** 0.0.20 or later under the same Olares user. Dedicate the instance to Browser Workspace and wait for it to start. Browser Workspace creates its tables and storage buckets in this instance on first launch.
+Use the existing local **Supabase** Market app (0.0.15 or later) under the same user. Start with an empty project, or reuse one already initialized for Browser Workspace. Use a project reserved for this app because its upstream migrations create objects in the public schema, authentication and storage.
 
 ## Install and sign in
 
-1. In **Market**, open **Browser Workspace** and click **Install**. Wait until it is running. The installer connects to local Supabase and prepares the database automatically.
+1. As an administrator, open **Browser Workspace** in **Market** and click **Install**. Enter the project's **anon** key in `SUPABASE_PUBLISHABLE_KEY` and its **service_role** key in `SUPABASE_SECRET_KEY` (server only). The keys are needed once during setup. The app discovers the local Supabase address and prepares the database. Wait until it is running.
 2. Open **Browser Workspace** from the Olares desktop. The application’s sign-in page uses the upstream Rerun name. Enter your email address and select **Continue with email**.
-3. Open the sign-in email and enter its six-digit code on the same page. If the email has not arrived, check your spam folder and the outgoing email configuration used by Supabase.
+3. Open the sign-in email and enter its six-digit code on the same page. If the email has not arrived, check your spam folder and the outgoing email settings of your Olares user.
 
 ## Open your workspace
 

@@ -23,14 +23,28 @@ async function query(sql) {
 
 // Each anonymous block is one transaction, including its migration-history write.
 const block = body => 'do $rerun_install$ begin ' + lock + '\n' + body + '\nend $rerun_install$;';
+const files = (await readdir(new URL('migrations/',root))).filter(f => f.endsWith('.sql')).sort();
+const versions = files.map(f => literal(f.split('_')[0])).join(',');
 await query(block(`
+  declare known_project boolean := false;
+  begin
+  if to_regclass('supabase_migrations.schema_migrations') is not null then
+    select exists(select from supabase_migrations.schema_migrations where version='20260812121014') into known_project;
+    if exists(select from supabase_migrations.schema_migrations where version not in (${versions})) then
+      raise exception 'This project has migrations outside Rerun; use a dedicated project';
+    end if;
+  end if;
+  if not known_project and
+     (exists(select from pg_tables where schemaname='public') or exists(select from auth.users)) then
+    raise exception 'This project already contains application data; refusing first-time setup';
+  end if;
+  end;
   create schema if not exists supabase_migrations;
   create table if not exists supabase_migrations.schema_migrations
     (version text primary key, statements text[], name text);
   create table if not exists supabase_migrations.seed_files (path text primary key, hash text not null);
 `));
 const history = new Set((await query('select version from supabase_migrations.schema_migrations')).map(row => row.version));
-const files = (await readdir(new URL('migrations/',root))).filter(f => f.endsWith('.sql')).sort();
 for (const filename of files) {
   const [,version,name] = /^(\d+)_(.+)\.sql$/.exec(filename);
   if (history.has(version)) continue;

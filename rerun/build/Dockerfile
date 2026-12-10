@@ -5,6 +5,11 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 WORKDIR /app
 
+FROM base AS mail
+WORKDIR /mail
+COPY mail/package*.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
 FROM base AS build
 ARG NEXT_PUBLIC_APP_URL=https://rerun-app.invalid
 ARG NEXT_PUBLIC_SUPABASE_URL=https://rerun-db.invalid
@@ -26,6 +31,7 @@ ENV NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL \
 COPY . .
 RUN --mount=type=cache,id=rerun-pnpm-store,target=/pnpm-store \
     pnpm install --frozen-lockfile --store-dir /pnpm-store --filter rerun... --filter @rerun/contracts
+COPY --from=mail /mail/node_modules/nodemailer /app/apps/ui/node_modules/nodemailer
 RUN --mount=type=cache,id=rerun-ui-next-cache,target=/app/apps/ui/.next/cache \
     pnpm --filter @rerun/contracts build && NEXT_PRIVATE_STANDALONE=1 pnpm --filter rerun build
 
@@ -35,6 +41,7 @@ WORKDIR /app
 COPY --from=build --chown=node:node /app/apps/ui/.next/standalone/ ./
 COPY --from=build --chown=node:node /app/apps/ui/.next/static/ ./apps/ui/.next/static/
 COPY --from=build --chown=node:node /app/apps/ui/public/ ./apps/ui/public/
+COPY --from=mail /mail/node_modules/nodemailer ./apps/ui/node_modules/nodemailer
 COPY configure.mjs migrate.mjs ./apps/ui/
 COPY supabase/migrations ./apps/ui/supabase/migrations
 COPY supabase/seed.sql ./apps/ui/supabase/seed.sql

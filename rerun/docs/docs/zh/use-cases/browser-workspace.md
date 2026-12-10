@@ -5,7 +5,7 @@ head:
   - - meta
     - name: keywords
       content: "Olares, Browser Workspace, Rerun, Supabase, 邮箱登录, 浏览器引擎"
-app_version: "0.1.5"
+app_version: "0.1.6"
 doc_version: "1.0"
 doc_updated: "2026-12-10"
 ---
@@ -25,15 +25,15 @@ Browser Workspace 基于 Rerun，为 AI 同事提供浏览器和可持久保存�
 
 ## 准备登录邮件
 
-准备一台 **amd64** 架构的 Olares 设备和一个能正常收信的邮箱。在安装 Supabase 之前，为当前 Olares 用户配置邮件发送服务（SMTP）。Supabase 会使用这项配置发送登录验证码。
+准备一台 **amd64** 架构的 Olares 设备，并为当前 Olares 用户配置 SMTP。Browser Workspace 通过这个发件服务发送验证码，Supabase 保留自己的邮件模板。
 
-用同一 Olares 用户在**应用市场**中安装 **Supabase** 0.0.20 或更高版本，等待应用启动。请为 Browser Workspace 准备专用实例。首次启动时，Browser Workspace 会在其中创建数据表和存储桶。
+使用同一用户已安装的市场版 **Supabase**（0.0.15 或更高版本）。首次初始化时请使用空项目，已有 Browser Workspace 项目可继续使用。避免将含有其他应用数据的 Supabase 项目用于此安装，因为上游迁移会在公共 schema、认证和存储中创建对象。
 
 ## 安装并登录
 
-1. 在**应用市场**中打开 **Browser Workspace**，点击**安装**，等待应用开始运行。安装过程中会自动连接本机 Supabase 并初始化数据库。
+1. 管理员在**应用市场**选择 **Browser Workspace**，点击**安装**。把同一项目的 **anon** key 填入 `SUPABASE_PUBLISHABLE_KEY`，把 **service_role** key 填入 `SUPABASE_SECRET_KEY`（仅服务端）。只需在安装时填写一次。应用会读取本机 Supabase 地址并初始化数据库。等待应用开始运行。
 2. 从 Olares 桌面打开 **Browser Workspace**。登录页显示上游应用名 Rerun。输入邮箱地址，点击 **Continue with email**。
-3. 打开登录邮件，在刚才的页面输入六位验证码。如果没有收到邮件，检查垃圾邮件文件夹，并确认 Supabase 使用的发件配置正常。
+3. 打开登录邮件，在刚才的页面输入六位验证码。如果没有收到邮件，检查垃圾邮件文件夹，并确认 Olares 用户的发件配置正常。
 
 ## 进入工作区
 
