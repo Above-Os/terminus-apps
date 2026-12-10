@@ -15,15 +15,19 @@ data:
       proxy_http_version 1.1;
       proxy_read_timeout 3600s;
       proxy_buffering off;
-      location ~ ^/(auth|rest|storage|realtime)/v1/ {
+      location /auth/v1/ {
+        proxy_set_header Cookie "";
+        proxy_pass http://127.0.0.1:9999/;
+      }
+      location /rest/v1/ {
+        proxy_set_header Cookie "";
+        proxy_pass http://127.0.0.1:3101/;
+      }
+      location ~ ^/(storage|realtime)/v1/ {
+        proxy_set_header Cookie "";
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
-        proxy_set_header Cookie "";
-        proxy_ssl_server_name on;
-        proxy_ssl_verify on;
-        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
-        proxy_ssl_verify_depth 4;
-        proxy_pass https://{{ include "rerun.supabaseHost" . }};
+        proxy_pass http://127.0.0.1:3102;
       }
       location / {
         proxy_set_header Host $http_host;
@@ -34,17 +38,6 @@ data:
       }
     }
   server-fetch.cjs: |
-    // Check the supplied roles before the public key can enter a browser bundle.
-    function role(key) {
-      try {
-        const parts = key.split(".");
-        return parts.length === 3 && JSON.parse(Buffer.from(parts[1], "base64url")).role;
-      } catch { return null; }
-    }
-    if (role(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) !== "anon" ||
-        role(process.env.SUPABASE_SECRET_KEY) !== "service_role") {
-      throw new Error("Enter this Supabase project's anon key and service_role key in their respective installation fields.");
-    }
     // Keep the same public origin for Supabase cookies in SSR and the browser.
     // Server requests to its API use the gateway directly inside the cluster.
     const request = globalThis.fetch.bind(globalThis);
