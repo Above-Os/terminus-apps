@@ -1,4 +1,9 @@
 {{- $env := .Values.olaresEnv | default dict -}}
+{{- $shared := "http://3a77b15d.shared.olares.com/v1" -}}
+{{- $endpoint := $shared -}}
+{{- with $env.MODEL_ENTRANCE -}}
+{{- $endpoint = printf "https://%s.%s/v1" . (join "." (rest (splitList "." $.Values.domain.openmausbot))) -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -18,8 +23,11 @@ data:
     const entry = config.instances.olares.config;
     const host = process.env.APP_HOST;
     const label = process.env.MODEL_ENTRANCE;
-    if (!host || !host.includes(".") || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label || "") ||
-        entry.url !== "https://" + label + host.slice(host.indexOf(".")) + "/v1" || !entry.model?.trim()) {
+    if (label && (!host?.includes(".") || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+      throw Error("Invalid direct model entrance.");
+    }
+    const expected = label ? "https://" + label + host.slice(host.indexOf(".")) + "/v1" : {{ $shared | toJson }};
+    if (entry.url !== expected || !entry.model?.trim()) {
       throw Error("Configure an Olares model entrance label and model ID before starting.");
     }
     // The official OpenAI-compatible driver uses fetch for model discovery and turns.
@@ -34,6 +42,8 @@ data:
       if (url.origin !== endpoint.origin || modelRoutes.get(url.pathname) !== request.method) {
         return Promise.reject(new Error("Endpoint disabled in Olares API mode"));
       }
+      // The shared Router authenticates the app through the Olares gateway.
+      if (!label) request.headers.delete("authorization");
       return send(request, {redirect: "error"});
     };
     await import("/app/dist-server/index.js");
@@ -43,7 +53,7 @@ data:
       "mcpServers": {},
       "defaultModelSelection": {"instanceId": "olares", "model": {{ $env.MODEL_ID | default "default-chat" | toJson }} },
       "instances": {"olares": {"driver": "openai-compat", "displayName": "Olares", "config": {
-        "url": {{ printf "https://%s.%s/v1" ($env.MODEL_ENTRANCE | default "router") (join "." (rest (splitList "." .Values.domain.openmausbot))) | toJson }},
+        "url": {{ $endpoint | toJson }},
         "model": {{ $env.MODEL_ID | default "default-chat" | toJson }}, "tools": false, "local": true
       }}}
     }
