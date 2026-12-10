@@ -120,7 +120,7 @@ async function run(){
   const tables=await descriptors();
   const initial=new Map((await fingerprints(tables)).map(row=>[row.name,row]));
   await stage(tables,initial);
-  const files=await copyLegacyFiles({db,bridge,endpoint,secret});
+  const files=await copyLegacyFiles({db,bridge,endpoint,secret,source});
   await db.query('begin');
   await restoreRows(tables);
   for(const t of tables.filter(t=>t.rel)){
