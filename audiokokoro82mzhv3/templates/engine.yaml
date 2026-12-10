@@ -1,0 +1,114 @@
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}{{- end -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $image := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-kokoro-xpu:v1.1.0" "docker.io/beclab/audio-kokoro:v1.1.0" $isIntel) -}}
+{{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
+{{- if eq $engineArgs "" -}}{{- $engineArgs = ternary "--device xpu --voice af_maple --zh-voice zf_001" "--device cuda --voice af_maple --zh-voice zf_001" $isIntel -}}{{- end -}}
+{{- $gpu := include "llmbase.gpuMiB" ($oe.REQUIRED_GPU_MEMORY | default "3Gi") -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: '{{ .Release.Name }}'
+  namespace: '{{ .Release.Namespace }}'
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: audio-kokoro
+spec:
+  replicas: {{ .Values.workloads.audiokokoro82mzhv3.replicaCount }}
+  selector:
+    matchLabels: {io.kompose.service: audio-engine}
+  strategy: {type: Recreate}
+  template:
+    metadata:
+      labels: {io.kompose.service: audio-engine}
+    spec:
+{{- if not $isIntel }}
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+{{- end }}
+      initContainers:
+        - name: prepare-data
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command: [sh, -ec, 'mkdir -p /data && chown 1000:1000 /data']
+          securityContext: {runAsUser: 0}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      containers:
+        - name: audio-kokoro
+          image: '{{ $image }}'
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, /wrappers/kokoro.sh]
+          env:
+            - {name: ENGINE_KIND, value: audio}
+            - {name: MODEL_NAME, value: '{{ $oe.MODEL_NAME | default "hexgrad/Kokoro-82M-v1.1-zh" }}'}
+            - {name: MODEL_SOURCE, value: '{{ $oe.MODEL_SOURCE | default "hf://hexgrad/Kokoro-82M-v1.1-zh --revision 01e7505bd6a7a2ac4975463114c3a7650a9f7218" }}'}
+            - {name: MODEL_SUPPORTS, value: supports_tts}
+            - {name: ENGINE_PORT, value: '8000'}
+            - {name: ENGINE_ARGS, value: {{ $engineArgs | quote }}}
+            - {name: WRAPPER_COMMON, value: /run/llm-init/wrappers/common.sh}
+            - {name: OLARES_GPU_MODE, value: {{ $gpuType | quote }}}
+            - {name: REQUIRED_GPU_MEMORY, value: '{{ $oe.REQUIRED_GPU_MEMORY | default "3Gi" }}'}
+            - {name: GPU_CORE_UTILIZATION_POLICY, value: disable}
+            - {name: HF_HOME, value: /cache/hf}
+            - {name: HF_HUB_CACHE, value: /cache/hf/hub}
+            - {name: HUGGINGFACE_HUB_CACHE, value: /cache/hf/hub}
+            - {name: PYTHONUNBUFFERED, value: '1'}
+          ports:
+            - {name: http, containerPort: 8000}
+          readinessProbe:
+            httpGet: {path: /v1/models, port: 8000}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - {name: data, mountPath: /tmp}
+            - {name: hf-cache, mountPath: /cache/hf/hub}
+            - {name: run-state, mountPath: /run/llm-init, readOnly: true}
+            - {name: wrappers, mountPath: /wrappers, readOnly: true}
+{{- if $isIntel }}
+            - {name: dri, mountPath: /dev/dri}
+            - {name: drm, mountPath: /sys/class/drm, readOnly: true}
+            - {name: dshm, mountPath: /dev/shm}
+{{- end }}
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+{{- if not $isIntel }}
+              nvidia.com/gpumem: {{ $gpu }}
+{{- end }}
+            limits:
+              cpu: '4'
+              memory: {{ ternary "8Gi" "4Gi" $isIntel }}
+{{- if not $isIntel }}
+              nvidia.com/gpumem: {{ $gpu }}
+{{- end }}
+      volumes:
+        - name: data
+          hostPath: {path: '{{ .Values.userspace.appData }}/data', type: DirectoryOrCreate}
+        - name: hf-cache
+          hostPath: {path: '{{ .Values.userspace.appCommon }}/huggingface', type: DirectoryOrCreate}
+        - name: run-state
+          hostPath: {path: '{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}', type: DirectoryOrCreate}
+        - name: wrappers
+          configMap: {name: audio-wrappers, defaultMode: 0555}
+{{- if $isIntel }}
+        - name: dri
+          hostPath: {path: /dev/dri, type: Directory}
+        - name: drm
+          hostPath: {path: /sys/class/drm, type: Directory}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audio-engine
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  selector: {io.kompose.service: audio-engine}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}
