@@ -34,9 +34,16 @@ spec:
             - sh
             - -ec
             - |
-              mkdir -p /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
+              fi
+              if [ ! -x /legacy-run-state ] || ! ls -A /legacy-run-state >/dev/null; then
+                echo "Cannot read or traverse legacy run-state directory" >&2
+                exit 1
+              fi
+              if [ -e /legacy-run-state/model-spec.json ] && [ ! -r /legacy-run-state/model-spec.json ]; then
+                echo "Cannot read legacy model-spec.json" >&2
+                exit 1
               fi
               if [ -f /legacy-run-state/model-spec.json ]; then
                 # Publish the config last so an interrupted copy can be retried.
@@ -56,6 +63,8 @@ spec:
               mountPath: /run/llm-init
           securityContext:
             runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
@@ -129,9 +138,6 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
-            - name: hf-cache
-              mountPath: /cache/hf/hub/.locks
-              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
       volumes:
