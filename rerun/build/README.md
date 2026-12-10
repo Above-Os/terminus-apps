@@ -16,7 +16,15 @@ To rebuild the underlying Web image from source, check out the upstream commit, 
 
 The installer discovers the existing same-user Supabase app and uses the two project keys supplied at installation. The project management endpoint provisions a dedicated logical database and installation-specific PostgreSQL roles. The installer checks the database identity through the session pool before preparing it. Auth and application migrations run against that database. Its migration history, role names, bucket registry and credentials survive a Market upgrade. Preserve the `rerun-installer` and `rerun-keys` Secrets when restoring the app.
 
-The default pool mapping is TCP 45432 on the Olares node. A chart maintainer testing an instance with a different mapped port can set `sessionPoolPort`. Upgrading directly from the legacy dedicated-project layout is blocked to protect existing workspaces.
+The default pool mapping is TCP 45432 on the Olares node. A chart maintainer testing an instance with a different mapped port can set `sessionPoolPort`. Chart 0.1.11 can upgrade the original 0.1.7 dedicated-project layout in place. Helm detects the old Rerun Secret, checks the supplied service key against the original and retains the installation marker across retries. Existing isolated installations skip the legacy import.
+
+### Legacy import
+
+The initializer verifies the pinned upstream migration history and seed in the source. It reads only application tables present in the new Rerun schema, selects email identities through the legacy Rerun profile, and preserves user IDs, workspace IDs, sealed application records and sequence positions. Passwords, active sessions, pending actions and unrelated Auth users are excluded. Verified MFA, SSO, anonymous, phone and non-email identities require review. The original email receives a fresh sign-in code after cutover.
+
+The importer stages rows in the destination connection and verifies row counts and content digests against the source and the restored database. Business records and the completion marker commit in one destination transaction. On repeat startup it recognizes that marker. The source project remains available for recovery. Keep legacy Rerun writers quiescent during the copy.
+
+The installer copies supported Rerun Storage objects into registered installation-specific buckets and checks the SHA-256 of each source and destination object. It checks bucket visibility and verifies a workspace or user namespace or a persisted asset reference. Review ambiguous objects before upgrading. The engine data path stays in place. The upgrade preserves the existing engine and application sealing secrets.
 
 ## Runtime access
 

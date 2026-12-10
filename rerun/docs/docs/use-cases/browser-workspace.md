@@ -5,8 +5,8 @@ head:
   - - meta
     - name: keywords
       content: "Olares, Browser Workspace, Rerun, Supabase, email sign-in, browser engine"
-app_version: "0.1.9"
-doc_version: "1.1"
+app_version: "0.1.11"
+doc_version: "1.2"
 doc_updated: "2026-12-10"
 ---
 
@@ -25,7 +25,13 @@ Use an **amd64** Olares device and configure outgoing email (SMTP) for the curre
 
 Use the existing local **Supabase** Market app (0.0.15 or later) under the same user. Keep the Supabase session pool available on its standard Olares port, 45432. The installer creates a separate database inside that instance. Browser Workspace has its own accounts and file buckets. You can use the same email address in another app and sign in to each independently.
 
-If you already use chart 0.1.7 with a dedicated project, keep that installation in place. The isolated chart blocks direct upgrades from the legacy layout.
+## Upgrade an existing 0.1.7 workspace
+
+1. Back up the existing Supabase project, Storage objects, Rerun engine data and Rerun secrets. Keep the original Supabase connection settings. Finish active work and pause any external writers to the old Rerun data during the upgrade.
+2. In **Market**, open your installed **Browser Workspace** and select **Upgrade** to 0.1.11. The installer copies Rerun records and files into the isolated layout and verifies them before starting the Web app. The original project and objects remain in place.
+3. Open Browser Workspace and sign in with a new code sent to your original email address. Open the same workspace and check a file you saved before the upgrade. Future changes go to the isolated workspace.
+
+The automatic path supports email accounts with a Rerun profile. It stops for accounts with verified MFA, phone or external sign-in identities, or when it cannot establish file ownership. Keep the original installation and data if the import stops for review.
 
 ## Install and sign in
 

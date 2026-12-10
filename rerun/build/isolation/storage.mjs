@@ -3,8 +3,8 @@ import {pipeline} from 'node:stream/promises';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 
 // Only these server-managed buckets are used by the pinned Rerun release.
-const privateBuckets=new Set(['agent-archives','agent-shares','foreman-files','published']);
-const publicBuckets=new Set(['banner-illustrations','blob-illustrations','changelog-images','coworker-images','expert-photos','landing-media','organization-fonts','organization-icons','service-icons','template-media','user-avatars','workspace-logos']);
+export const privateBuckets=new Set(['agent-archives','agent-shares','foreman-files','published']);
+export const publicBuckets=new Set(['banner-illustrations','blob-illustrations','changelog-images','coworker-images','expert-photos','landing-media','organization-fonts','organization-icons','service-icons','template-media','user-avatars','workspace-logos']);
 const secureEqual=(a,b)=>typeof a==='string'&&Buffer.byteLength(a)===Buffer.byteLength(b)&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 function fail(status,message){throw Object.assign(Error(message),{status});}
 async function jsonBody(req){
