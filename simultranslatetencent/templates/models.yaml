@@ -1,0 +1,106 @@
+{{- $mode := .Values.gpu | default (get (.Values.GPU | default dict) "Type" | default "nvidia") -}}
+{{- $intel := or (eq $mode "intel") (eq $mode "intel-gpu") -}}
+{{- $t := fromYaml (include "simultranslate.translator" .) -}}
+{{- $k := fromYaml (include "simultranslate.tts" .) -}}
+{{- $ts := $t.spec.template.spec -}}
+{{- $ks := $k.spec.template.spec -}}
+{{- range $volume := $ks.volumes -}}{{- $_ := set $volume "name" (printf "tts-%s" $volume.name) -}}{{- end -}}
+{{- range $container := concat $ks.containers $ks.initContainers -}}
+{{- range $mount := $container.volumeMounts -}}{{- $_ := set $mount "name" (printf "tts-%s" $mount.name) -}}{{- end -}}
+{{- end -}}
+{{- range $container := $ks.initContainers -}}{{- $_ := set $container "name" (printf "tts-%s" $container.name) -}}{{- end -}}
+{{- $engine := index $ks.containers 0 -}}
+{{- range $env := $engine.env -}}{{- if eq $env.name "ENGINE_PORT" -}}{{- $_ := set $env "value" "8001" -}}{{- end -}}{{- end -}}
+{{- $_ := set $engine "ports" (list (dict "name" "tts-http" "containerPort" 8001)) -}}
+{{- $_ := set $engine.readinessProbe.httpGet "port" 8001 -}}
+{{- if $ks.securityContext -}}{{- $_ := set $engine "securityContext" (pick $ks.securityContext "runAsUser" "runAsGroup") -}}{{- end -}}
+{{- $_ := set $engine "volumeMounts" (append $engine.volumeMounts (dict "name" "run-state" "mountPath" "/run/translator" "readOnly" true)) -}}
+{{- range $env := $engine.env -}}{{- if eq $env.name "WRAPPER_COMMON" -}}{{- $_ := set $env "value" "/run/translator/wrappers/common.sh" -}}{{- end -}}{{- end -}}
+{{- $args := "" -}}{{- range $env := $engine.env -}}{{- if eq $env.name "ENGINE_ARGS" -}}{{- $args = $env.value -}}{{- end -}}{{- end -}}
+{{- $console := index $ks.containers 1 -}}
+{{- $_ := set $console "name" "tts-init" -}}
+{{- range $env := $console.env -}}
+{{- if eq $env.name "PORT" -}}{{- $_ := set $env "value" "8091" -}}{{- end -}}
+{{- if eq $env.name "ENGINE_KIND" -}}{{- $_ := set $env "value" "" -}}{{- end -}}
+{{- end -}}
+{{- $_ := set $console "env" (append $console.env (dict "name" "ENGINE_ARGS" "value" $args)) -}}
+{{- $_ := set $console "ports" (list (dict "name" "tts-console" "containerPort" 8091)) -}}
+{{- $_ := set $console.livenessProbe.httpGet "port" 8091 -}}
+{{- $_ := set $console.readinessProbe.httpGet "port" 8091 -}}
+{{- $translator := index $ts.containers 0 -}}
+{{- $translationConsole := index $ts.containers 1 -}}
+{{- $ttsEnv := dict -}}{{- range $entry := $engine.env -}}{{- $_ := set $ttsEnv $entry.name $entry.value -}}{{- end -}}
+{{- $_ := set $ttsEnv "AUDIO_BASE" (ternary "kokoro-xpu" "kokoro" $intel) -}}
+{{- $_ := set $ttsEnv "PYTHONPATH" "/opt/kokoro-app" -}}
+{{- if $intel -}}
+{{- $_ := set $ttsEnv "LD_LIBRARY_PATH" "/opt/kokoro-runtime/lib" -}}
+{{- $_ := set $ttsEnv "ONEDNN_PRIMITIVE_CACHE_CAPACITY" "16384" -}}
+{{- end -}}
+{{- $_ := set $ttsEnv "PATH" "/opt/venvs/kokoro/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" -}}
+{{- $_ := set $ttsEnv "WRAPPER_COMMON" "/run/llm-init/wrappers/common.sh" -}}
+{{- $_ := set $ttsEnv "SENTINEL" "/run/tts/model_download_finish" -}}
+{{- $_ := set $ttsEnv "MODEL_PATH_FILE" "/run/tts/model_path" -}}
+{{- $_ := set $ttsEnv "ENGINE_ARGS_FILE" "/run/tts/engine_args" -}}
+{{- $_ := set $ttsEnv "ENGINE_RESTART_FILE" "/run/tts/engine_restart" -}}
+{{- range $name := list "OMP_NUM_THREADS" "MKL_NUM_THREADS" "OPENBLAS_NUM_THREADS" -}}{{- $_ := set $ttsEnv $name "4" -}}{{- end -}}
+{{- $processes := list (dict "command" (list "/bin/sh" "/wrappers/s2st.sh") "env" (dict "AUDIO_BASE" (ternary "tencent-s2tt-intel" "tencent-s2tt" $intel) "OMP_NUM_THREADS" "16" "MKL_NUM_THREADS" "16" "OPENBLAS_NUM_THREADS" "16")) (dict "command" (list "/bin/sh" "-ec" "cd /opt/kokoro-app && exec /bin/sh /wrappers-tts/kokoro.sh") "env" $ttsEnv) -}}
+{{- $mounts := $translator.volumeMounts -}}
+{{- range $mount := $engine.volumeMounts -}}
+{{- if eq $mount.name "tts-run-state" -}}{{- $_ := set $mount "mountPath" "/run/tts" -}}{{- $mounts = append $mounts $mount -}}{{- end -}}
+{{- if eq $mount.name "tts-wrappers" -}}{{- $_ := set $mount "mountPath" "/wrappers-tts" -}}{{- $mounts = append $mounts $mount -}}{{- end -}}
+{{- if eq $mount.name "tts-data" -}}{{- $mounts = append $mounts $mount -}}{{- end -}}
+{{- end -}}
+{{- $mounts = append $mounts (dict "name" "process-config" "mountPath" "/config" "readOnly" true) -}}
+{{- $_ := set $translator "volumeMounts" $mounts -}}
+{{- $_ := set $translator "command" (list "/opt/venvs/frontend/bin/python" "/opt/simultranslate/run.py" "/config/engines.json") -}}
+{{- $_ := set $translator "image" (.Values.runtimeImage | default (ternary "docker.io/beclab/simultranslate-tencent-sycl-xpu:v1.1.0" "docker.io/beclab/simultranslate-tencent:v1.1.0" $intel)) -}}
+{{- $_ := set $translator "ports" (list (dict "name" "http" "containerPort" 8000) (dict "name" "tts-http" "containerPort" 8001)) -}}
+{{- $_ := set $translator.resources.requests "cpu" "2500m" -}}
+{{- $_ := set $translator.resources.limits "cpu" "20" -}}
+{{- $_ := set $translator.resources.requests "memory" (ternary "5Gi" (ternary "25Gi" "9Gi" (eq $mode "nvidia-gb10")) $intel) -}}
+{{- $_ := set $translator.resources.limits "memory" (ternary "48Gi" (ternary "52Gi" "44Gi" (eq $mode "nvidia-gb10")) $intel) -}}
+{{- $_ := set $ts "containers" (list $translator $translationConsole $console) -}}
+{{- $_ := set $ts "initContainers" (concat $ts.initContainers $ks.initContainers) -}}
+{{- $_ := set $ts "volumes" (append (concat $ts.volumes $ks.volumes) (dict "name" "process-config" "configMap" (dict "name" "model-processes"))) -}}
+{{- $_ := set $t.metadata "name" .Release.Name -}}
+{{- $_ := set $t.metadata.annotations "applications.app.bytetrade.io/gpu-inject" "audio-s2st-tencent" -}}
+{{- $_ := set $t.spec "replicas" .Values.workloads.simultranslatetencent.replicaCount -}}
+{{- $_ := set $t.spec.selector "matchLabels" (dict "app" "models") -}}
+{{- $_ := set $t.spec.template.metadata "labels" (dict "app" "models") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-processes
+  namespace: '{{ .Release.Namespace }}'
+data:
+  engines.json: {{ $processes | toJson | quote }}
+---
+{{ toYaml $t }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: translator-model
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  selector: {app: models}
+  ports: [{name: http, port: 8090, targetPort: 8090}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tts-model
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  selector: {app: models}
+  ports: [{name: http, port: 8090, targetPort: 8001}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-api
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  selector: {app: models}
+  ports: [{name: http, port: 80, targetPort: 8090}]
+  type: ClusterIP
