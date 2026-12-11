@@ -3,7 +3,7 @@
 {{- $gpuType := .Values.gpu | default "" -}}
 {{- if not $gpuType -}}{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}{{- end -}}
 {{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
-{{- $image := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-kokoro-xpu:v1.1.0" "docker.io/beclab/audio-kokoro:v1.1.1" $isIntel) -}}
+{{- $image := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-kokoro-xpu:v1.1.0" "docker.io/beclab/audio-kokoro:v1.1.0" $isIntel) -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
 {{- if eq $engineArgs "" -}}{{- $engineArgs = ternary "--device xpu --voice af_maple --zh-voice zf_001" "--device cuda --voice af_maple --zh-voice zf_001" $isIntel -}}{{- end -}}
 {{- $gpu := include "llmbase.gpuMiB" ($oe.REQUIRED_GPU_MEMORY | default "24000Mi") -}}
