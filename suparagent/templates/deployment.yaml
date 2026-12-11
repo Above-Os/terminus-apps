@@ -24,30 +24,22 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-        - name: init-permissions
-          image: beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              for d in /data /data/workspace /data/attachments /data/decisions /data/engines /data/auth-limits /data/cli; do
-                mkdir -p "$d" && chown 1000:1000 "$d"
-              done
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: data
-              mountPath: /data
         # Runs the migration and sets the first owner passphrase here, so the passphrase
         # never enters the server's environment, which agent processes can read.
         - name: init-owner
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/anil-matcha-suparagent:v0.8.14
           command:
             - sh
             - -c
             - |
               set -e
+              id
+              mkdir -p /data/workspace /data/attachments /data/decisions /data/engines /data/auth-limits /data/cli
               python -m app.server migrate
               PYTHONPATH=/app/backend python /bootstrap/init_owner.py
           env:
