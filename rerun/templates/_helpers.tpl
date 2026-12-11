@@ -6,7 +6,7 @@
 {{- $settings := lookup "v1" "ConfigMap" (printf "supabase-%s" (.Values.bfl.username | default "")) "supabase-environment" | default dict -}}
 {{- $url := get ($settings.data | default dict) "SUPABASE_PUBLIC_URL" | default "" -}}
 {{- if and (not $url) (include "rerun.cluster" .) -}}
-{{- fail "Install the Supabase app for this Olares user before Browser Workspace." -}}
+{{- fail "Install the Supabase app for this Olares user before Rerun." -}}
 {{- end -}}
 {{- $url | default "supabase.invalid" | trimPrefix "https://" | trimSuffix "/" -}}
 {{- end -}}
