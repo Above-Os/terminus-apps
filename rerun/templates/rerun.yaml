@@ -13,6 +13,7 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/gateway: {{ include (print $.Template.BasePath "/gateway.yaml") . | sha256sum | quote }}
         checksum/mail: {{ include "rerun.mailSettings" . | sha256sum | quote }}
         checksum/supabase: {{ include "rerun.clientKeys" . | sha256sum | quote }}
       labels:
@@ -133,6 +134,18 @@ spec:
           resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 250m, memory: 256Mi}}
           volumeMounts:
             - {name: private-config, mountPath: /run/rerun/bridge.json, subPath: bridge.json, readOnly: true}
+        - name: router-client
+          image: {{ .Values.images.web | quote }}
+          command: ["node", "/opt/olares/router.mjs"]
+          env:
+            - {name: OLARES_ROUTER_URL, value: "https://router.{{ .Values.user.zone }}"}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: gateway, mountPath: /opt/olares, readOnly: true}
+          resources: {requests: {cpu: 10m, memory: 48Mi}, limits: {cpu: 500m, memory: 512Mi}}
         - name: gateway
           securityContext:
             runAsNonRoot: true
