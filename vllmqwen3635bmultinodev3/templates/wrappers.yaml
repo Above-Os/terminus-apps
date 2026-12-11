@@ -125,10 +125,6 @@ data:
 
     pip install ray || exit 1
 
-    iptables -t nat -I OUTPUT 1 -d 192.168.100.0/24 -j ACCEPT 
-
-    iptables -t nat -I PROXY_INIT_REDIRECT 1 -d 192.168.100.0/24 -j ACCEPT
-
     ENGINE=vllm
     # Source the shared helpers llm-init publishes into RUN_DIR. That copy can
     # arrive late - the two containers are separate Deployments with no ordering
@@ -286,11 +282,29 @@ data:
         worker) node_ip=$WORKER_IP; peer_ip=$MASTER_IP ;;
         *) log "Invalid vLLM role: $role"; exit 1 ;;
     esac
-    if ! ip -4 address flush dev thunderbolt0 to "$peer_ip/32" ||
-       ! ip -4 address replace "$node_ip/24" dev thunderbolt0; then
-        log "Failed to configure $node_ip on thunderbolt0 for role $role."
+    if ! ip link set dev thunderbolt0 up ||
+       ! ip -4 address flush dev thunderbolt0 to "$peer_ip/32" ||
+       ! ip -4 address replace "$node_ip/24" dev thunderbolt0 ||
+       ! ip -4 route replace "$peer_ip/32" dev thunderbolt0 src "$node_ip"; then
+        log "Failed to configure thunderbolt0 for role $role (local $node_ip, peer $peer_ip)."
+        ip -br link show dev thunderbolt0 >&2 || true
         exit 1
     fi
+
+    # Keep peer traffic on the dedicated link in both directions. Olares'
+    # proxy-init hooks otherwise redirect TCP through the mesh sidecar.
+    if ! (iptables -t nat -C OUTPUT -o thunderbolt0 -s "$node_ip/32" -d "$peer_ip/32" -j ACCEPT 2>/dev/null ||
+          iptables -t nat -I OUTPUT 1 -o thunderbolt0 -s "$node_ip/32" -d "$peer_ip/32" -j ACCEPT) ||
+       ! (iptables -t nat -C PREROUTING -i thunderbolt0 -s "$peer_ip/32" -d "$node_ip/32" -j ACCEPT 2>/dev/null ||
+          iptables -t nat -I PREROUTING 1 -i thunderbolt0 -s "$peer_ip/32" -d "$node_ip/32" -j ACCEPT); then
+        log "Failed to configure Thunderbolt proxy bypass rules for role $role."
+        exit 1
+    fi
+
+    log "Thunderbolt role=$role local=$node_ip peer=$peer_ip."
+    ip -br link show dev thunderbolt0
+    ip -br -4 address show dev thunderbolt0
+    ip -4 route get "$peer_ip" from "$node_ip"
     export VLLM_HOST_IP="$node_ip"
 
     poll_ray() {
