@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mautic-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # Apache runs as uid 1000, which cannot bind port 80.
+  ports.conf: |
+    Listen 8080
+  000-default.conf: |
+    <VirtualHost *:8080>
+      ServerAdmin webmaster@localhost
+      DocumentRoot ${APACHE_DOCUMENT_ROOT}
+      ErrorLog ${APACHE_LOG_DIR}/error.log
+      CustomLog ${APACHE_LOG_DIR}/access.log combined
+    </VirtualHost>
+  # Mautic's TrustMiddleware ignores MAUTIC_CONFIG_PARAMETERS and only reads this file and local.php.
+  # The Olares entrance sidecar forwards from the pod's own address.
+  parameters_local.php: |
+    <?php
+    $parameters = [
+        'trusted_proxies' => array_values(array_filter([getenv('POD_IP'), '127.0.0.1'])),
+    ];
+  install.sh: |
+    set -e
+    cd /var/www/html
+    until php -r 'try { new PDO("mysql:host=".getenv("MAUTIC_DB_HOST").";port=".getenv("MAUTIC_DB_PORT").";dbname=".getenv("MAUTIC_DB_DATABASE"), getenv("MAUTIC_DB_USER"), getenv("MAUTIC_DB_PASSWORD")); } catch (Exception $e) { exit(1); }'; do
+      echo "Waiting for MySQL..."
+      sleep 3
+    done
+    if php -r '@include "config/local.php"; exit(!empty($parameters["db_driver"]) && !empty($parameters["site_url"]) ? 0 : 1);'; then
+      php bin/console doctrine:migrations:migrate -n --allow-no-migration
+    else
+      php bin/console mautic:install --force \
+        --db_host="$MAUTIC_DB_HOST" --db_port="$MAUTIC_DB_PORT" --db_name="$MAUTIC_DB_DATABASE" \
+        --db_user="$MAUTIC_DB_USER" --db_password="$MAUTIC_DB_PASSWORD" \
+        --admin_username=admin --admin_email="$MAUTIC_ADMIN_EMAIL" --admin_password="$MAUTIC_ADMIN_PASSWORD" \
+        "$MAUTIC_SITE_URL"
+    fi
+  # Replaces upstream's cron container, which needs root to install a crontab.
+  cron.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    run() { php bin/console "$@" & }
+    while true; do
+      sleep $(( 61 - $(date +%s) % 60 )) &
+      wait $!
+      m=$(( 10#$(date +%M) ))
+      case $(( m % 15 )) in
+        0) run mautic:segments:update ;;
+        5) run mautic:campaigns:update ;;
+        7) run mautic:reports:scheduler ;;
+        10) run mautic:campaigns:trigger ;;
+        12) run mautic:broadcasts:send ;;
+      esac
+      if (( m % 5 == 3 )); then run mautic:import; fi
+    done
+  worker.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    while true; do
+      php bin/console messenger:consume email hit --time-limit=3600 --memory-limit=256M &
+      wait $!
+      sleep 5 &
+      wait $!
+    done
