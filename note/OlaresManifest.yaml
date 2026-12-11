@@ -1,5 +1,5 @@
 apiVersion: v3
-olaresManifest.version: '0.12.0'
+olaresManifest.version: '0.16.0'
 olaresManifest.type: app
 metadata:
   name: note
@@ -7,17 +7,19 @@ metadata:
   title: Note
   description: Local meeting transcripts with speaker identities, glossary and AI minutes, with its own accounts
   icon: https://app.cdn.olares.com/appstore/note/icon.png
-  version: 0.6.21
+  version: 0.7.0
   categories:
   - workspace  
 
 spec:
-  versionName: "0.6.21"
+  versionName: "0.7.0"
   runAsUser: true
   upgradeDescription: |
-    - Note 0.6.21: On the setup page you can change the speech recognition and speaker separation models and check the ones you chose. Settings no longer shows an uninstalled model as ready, a new install is no longer locked to leftover Router models, and uploads no longer warn about Files when this installation does not use it.
+    - Note 0.7.0: Speech recognition with speaker separation (MOSS-Transcribe-Diarize), forced alignment, voice activity detection and speaker embeddings now run inside Note, so the separate audio model applications are no longer needed. You choose the GPU for them at install. Note now needs Olares 1.12.9 or later, amd64, and an NVIDIA GPU with 16Gi of free GPU memory or an Intel Arc discrete GPU; arm64 is no longer supported.
   fullDescription: |
     Note turns recordings into local, verifiable transcripts: who spoke, when each word was said, and which source passage supports an action item. Personal and project glossaries keep important names consistent.
+
+    Speech recognition with diarization (MOSS-Transcribe-Diarize), forced alignment, voice activity detection and speaker embeddings run inside Note. Translation and minutes go through Olares Router to models installed on this Olares — nothing is sent to a third party.
 
     **Key features**
 
@@ -31,7 +33,7 @@ spec:
     - Keep Note's own accounts: the owner adds admins and members, each with their own password and optional two-factor sign-in.
     - Create personal API keys for restricted external audio uploads and progress checks.
 
-    This app uses Router and the model applications installed on this Olares. Router must be running, with local speech recognition, diarization, speaker embedding, and forced alignment models available for a complete transcript. Chat and translation models are optional. Each Olares user installs their own copy, and people without an Olares account can use it with an account from its owner. Importing from Files and the in-cluster agent API are not available.
+    This app needs Olares 1.12.9 or later on amd64, Router running, and an NVIDIA GPU with 16Gi of free GPU memory or an Intel Arc discrete GPU. Translation needs a dedicated translation model and minutes need a chat model; both are optional. Each Olares user installs their own copy, and people without an Olares account can use it with an account from its owner. Importing from Files and the in-cluster agent API are not available.
   developer: Olares
   submitter: Olares
   locale:
@@ -42,17 +44,12 @@ spec:
     - ja-JP
     - it-IT
     - es-ES
-  requiredCpu: 500m
-  limitedCpu: "4"
-  requiredMemory: 512Mi
-  limitedMemory: 4Gi
-  requiredDisk: 2Gi
-  limitedDisk: 100Gi
   supportArch:
     - amd64
-    - arm64
 permission:
   appData: true
+  # The Hugging Face cache and each Model Console's run directory.
+  appCommon: true
 entrances:
   - name: note
     host: note-svc
@@ -76,32 +73,13 @@ options:
   apiTimeout: 0
   dependencies:
     - name: olares
-      version: '>=1.12.8-0'
+      version: '>=1.12.9-0'
       type: system
+    # The transcription models run inside Note (workloadOptions below).
     - name: router
       version: '>=1.0.0-0'
       type: application
       mandatory: true
-    - name: audioqwen3asrv3
-      version: '>=1.0.21-0'
-      type: application
-      mandatory: false
-    - name: audionemotrondiarv3
-      version: '>=1.0.0-0'
-      type: application
-      mandatory: false
-    - name: audiopyannoteembedv3
-      version: '>=1.0.0-0'
-      type: application
-      mandatory: false
-    - name: audioqwenalignerv3
-      version: '>=1.0.0-0'
-      type: application
-      mandatory: false
-    - name: audiosilerovadv3
-      version: '>=1.0.0-0'
-      type: application
-      mandatory: false
     - name: llamacpphymt218bggufv3
       version: '>=1.0.0-0'
       type: application
@@ -113,5 +91,83 @@ middleware:
     databases:
       - name: note
         distributed: false
-workloadReplicas:
-  note: 1
+# Every workload of the chart. moss and aligner are the GPU consumers, their
+# engine containers given a GPU in the mode chosen at install. A consumer's
+# modes carry the resources of the whole application, as spec carries none:
+# moss's those of note, vad and embed too, each workload's engine plus its
+# Model Console (llm-init, 200m/256Mi requested, 1/4Gi limited).
+workloadOptions:
+  note:
+    replicas: 1
+    allow:
+      - type: device.bluetooth
+        containers: [note]
+  moss:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 2000m
+          limitedCpu: "17"
+          requiredMemory: 7424Mi
+          limitedMemory: 46Gi
+          requiredDisk: 2Gi
+          limitedDisk: 300Gi
+          requiredGPUMemory: 16Gi
+          limitedGPUMemory: 16Gi
+        # Intel Arc only: integrated graphics cannot run MOSS.
+        - mode: intel-gpu
+          requiredCpu: 2000m
+          limitedCpu: "17"
+          requiredMemory: 7424Mi
+          limitedMemory: 46Gi
+          requiredDisk: 2Gi
+          limitedDisk: 300Gi
+          requiredGPUMemory: 16Gi
+          limitedGPUMemory: 16Gi
+  aligner:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
+        - mode: intel-gpu
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
+        - mode: intel
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+  vad:
+    replicas: 1
+  embed:
+    replicas: 1
+envs:
+  - envName: HF_ENDPOINT
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_SERVICE
+  - envName: HF_TOKEN
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_TOKEN
