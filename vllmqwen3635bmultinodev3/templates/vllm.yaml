@@ -44,7 +44,7 @@
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
 {{- end -}}
 {{- /* Must match llm-init.yaml: per-release run-state hostPath. */ -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appData .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" (.Values.userspace.appData | default "") .Release.Name -}}
 ---
 # vLLM engine Deployment. wrappers/vllm.sh waits on llm-init's sentinel in
 # the shared run-state dir, then serves --model "$MODEL_NAME" on :8000. llm-init
@@ -65,7 +65,7 @@ metadata:
     applications.app.bytetrade.io/gpu-inject: "vllm"
     vllmllmbasev3.io/engine-image: {{ $engineImage | quote }}
 spec:
-  replicas: {{ .Values.workloads.vllmllmbasev3.replicaCount }}
+  replicas: {{ .Values.workloads.vllmqwen3635bmultinodev3.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: vllm
@@ -88,6 +88,14 @@ spec:
     spec:
       restartPolicy: Always
       affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    io.kompose.service: llm-init
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
           - topologyKey: kubernetes.io/hostname
@@ -146,17 +154,8 @@ spec:
             capabilities:
               add:
               - NET_ADMIN
-{{- if $isIntelGpu }}
           command: ["/bin/bash", "/llm-init/wrappers/vllm.sh"]
-{{- else }}
-          command: ["/bin/bash", "/llm-init/wrappers/vllm.sh"]
-{{- end }}
           env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  apiVersion: v1
-                  fieldPath: spec.nodeName
             - name: ENGINE_KIND
               value: vllm
             - name: WRAPPER_COMMON
@@ -216,10 +215,14 @@ spec:
           ports:
             - name: vllm
               containerPort: 8000
-          # No readiness/liveness probe (intentional): serving readiness is owned
-          # by llm-init (polls /v1/models, flips its own /readyz). A probe here
-          # would keep the Pod NotReady during the long model load and couple the
-          # app status back to it. restartPolicy: Always still recovers crashes.
+          # Serving readiness is owned by llm-init. This probe only checks
+          # whether llm-init moved to the other engine pod's node.
+          livenessProbe:
+            exec:
+              command: ["python3", "/llm-init/wrappers/llm-init-role.py", "--check"]
+            periodSeconds: 15
+            timeoutSeconds: 8
+            failureThreshold: 3
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
@@ -249,14 +252,11 @@ spec:
             - name: dshm
               mountPath: /dev/shm
           resources:
-            # nvidia.com/gpumem: nvidia only in chart; gb10 via pod memory +
-            # gpu-inject; amd-gpu / intel-gpu via the pod annotation above.
+            # Olares reads the NVIDIA quota from limits and injects the actual
+            # allocation. Kubernetes derives the request from the final limit.
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if $needNvidiaGpumem }}
-              nvidia.com/gpumem: {{ $gpuMiB }}
-{{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
@@ -274,7 +274,7 @@ metadata:
   labels:
     io.kompose.service: vllm
 spec:
-  internalTrafficPolicy: Local 
+  internalTrafficPolicy: Local
   selector:
     io.kompose.service: vllm
   ports:

@@ -46,8 +46,75 @@ data:
         file=sys.stderr,
     )
     print(args)
+  llm-init-role.py: |
+    import http.client
+    import os
+    from pathlib import Path
+    import socket
+    import sys
+    import time
+
+    ROLE_FILE = Path("/tmp/vllm-role")
+
+
+    def is_live(service):
+        connection = http.client.HTTPConnection(service, 8090, timeout=2)
+        try:
+            connection.request("GET", "/livez")
+            return connection.getresponse().status == 200
+        except socket.gaierror:
+            raise
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+
+    def detect_role():
+        try:
+            if is_live("llminit-local"):
+                return "master"
+            if is_live("download-svc"):
+                return "worker"
+        except socket.gaierror:
+            pass
+        return None
+
+
+    def wait_for_role():
+        deadline = time.monotonic() + int(os.environ.get("WAIT_TIMEOUT", "3600"))
+        previous = None
+        while time.monotonic() < deadline:
+            role = detect_role()
+            # Confirm a remote result twice to allow local endpoints to settle.
+            if role == "master" or (role == "worker" and previous == "worker"):
+                ROLE_FILE.write_text(role)
+                print(role)
+                return 0
+            previous = role
+            time.sleep(2)
+        print("Timed out waiting to determine llm-init placement.", file=sys.stderr)
+        return 1
+
+
+    def check_role():
+        try:
+            running_role = ROLE_FILE.read_text()
+        except FileNotFoundError:
+            return 0
+        if running_role not in ("master", "worker"):
+            return 0
+        current_role = detect_role()
+        if current_role and current_role != running_role:
+            print(f"llm-init placement changed: role is now {current_role}.", file=sys.stderr)
+            return 1
+        return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(check_role() if sys.argv[1:] == ["--check"] else wait_for_role())
   vllm.sh: |
-    #!/bin/sh
+    #!/bin/bash
     # Waits for llm-init's sentinel, then starts vLLM's OpenAI server with
     # --model "$MODEL_NAME" (HF owner/repo). ENGINE_ARGS is word-split and
     # appended after the baseline flags, e.g. "--max-model-len 8192 --gpu-memory-utilization 0.9".
@@ -206,59 +273,43 @@ data:
     patch_spark_mem_utils
     patch_rdna4_aiter_arch
     source_oneapi
+
+    role=$(python3 /llm-init/wrappers/llm-init-role.py)
     MASTER_IP=${MASTER_IP:-192.168.100.1}
     WORKER_IP=${WORKER_IP:-192.168.100.2}
-
-    tb_ip() {
-        # shellcheck disable=SC2154  # $HOSTNAME is set by Kubernetes
-        local _tb_ip=$(ip addr show dev thunderbolt0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1)
-        if [[ -z "$_tb_ip" || "$_tb_ip" != "192.168."* ]]; then
-            if [[ "$NODE_NAME" == *"-worker" ]]; then
-                _tb_ip="${WORKER_IP}"
-            else
-                _tb_ip="${MASTER_IP}"
-            fi
-
-            if ip addr add $_tb_ip/24 dev thunderbolt0 2>/dev/null; then
-                printf '%s' "$_tb_ip"
-                return
-            else
-                log "WARN: failed to assign $_tb_ip to thunderbolt0"
-                exit 1
-            fi
-        fi
-
-        printf '%s' "$_tb_ip"
-    }
-
-    is_master_node() {
-        # shellcheck disable=SC2154  
-        local master_ip=$(tb_ip)
-        
-        # for test, if master ip is end of 1, then return true, else return false
-        if [ "$master_ip" == "$MASTER_IP" ]; then
-            return 0
-        else
-            return 1
-        fi
-    }
+    if [ "$MASTER_IP" = "$WORKER_IP" ]; then
+        log "MASTER_IP and WORKER_IP must be different."
+        exit 1
+    fi
+    case "$role" in
+        master) node_ip=$MASTER_IP; peer_ip=$WORKER_IP ;;
+        worker) node_ip=$WORKER_IP; peer_ip=$MASTER_IP ;;
+        *) log "Invalid vLLM role: $role"; exit 1 ;;
+    esac
+    if ! ip -4 address flush dev thunderbolt0 to "$peer_ip/32" ||
+       ! ip -4 address replace "$node_ip/24" dev thunderbolt0; then
+        log "Failed to configure $node_ip on thunderbolt0 for role $role."
+        exit 1
+    fi
+    export VLLM_HOST_IP="$node_ip"
 
     poll_ray() {
-        local ray_init_timeout=${RAY_INIT_TIMEOUT:-300}       # Seconds to wait before timing out.
-        local ray_cluster_size=${RAY_CLUSTER_SIZE:-2}         # Expected number of nodes in the Ray cluster.
-        # Poll Ray until every worker node is active.
-        for i in $(seq 0 5 "$ray_init_timeout"); do
-            local active_nodes=$(python3 -c 'import ray; ray.init(); print(sum(node["Alive"] for node in ray.nodes()))')
-            if [ "$active_nodes" -eq "$ray_cluster_size" ]; then
-                echo "All ray workers are active and the ray cluster is initialized successfully."
+        local ray_address=$1
+        local ray_init_timeout=${RAY_INIT_TIMEOUT:-300}
+        local ray_cluster_size=${RAY_CLUSTER_SIZE:-2}
+        local elapsed active_nodes
+        for ((elapsed = 0; elapsed <= ray_init_timeout; elapsed += 5)); do
+            if active_nodes=$(python3 -c 'import sys; import ray; ray.init(address=sys.argv[1]); print(sum(node["Alive"] for node in ray.nodes()))' "$ray_address") &&
+               [ "$active_nodes" = "$ray_cluster_size" ]; then
+                log "All $ray_cluster_size Ray nodes are active."
                 return 0
             fi
-            echo "Wait for all ray workers to be active. $active_nodes/$ray_cluster_size is active"
-            sleep 5s;
+            log "Waiting for Ray nodes. Active nodes: ${active_nodes:-unknown}/$ray_cluster_size."
+            sleep 5
         done
 
-        echo "Waiting for all ray workers to be active timed out."
-        return 1    
+        log "Timed out waiting for Ray nodes."
+        return 1
     }
 
     run_vllm() {
@@ -279,16 +330,16 @@ data:
         export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=1800
 
         local ray_port="${RAY_PORT:-6379}"
-        if is_master_node; then
-            log "This node is the master node, starting ray head first."
-            ray start --head --port="$ray_port" --node-ip-address="$MASTER_IP"
-            if ! poll_ray; then
+        if [ "$role" = master ]; then
+            log "Starting Ray head on the llm-init node at $VLLM_HOST_IP:$ray_port."
+            ray start --head --port="$ray_port" --node-ip-address="$VLLM_HOST_IP" || return 1
+            if ! poll_ray "$MASTER_IP:$ray_port"; then
                 log "Ray cluster initialization failed, stopping vLLM start."
                 return 1
             fi
         else
-            log "This node is not the master node, starting ray worker connect to $MASTER_IP."
-            ray start --address="$MASTER_IP":"$ray_port" --block
+            log "Starting Ray worker at $VLLM_HOST_IP, connecting to $MASTER_IP:$ray_port."
+            ray start --address="$MASTER_IP:$ray_port" --node-ip-address="$VLLM_HOST_IP" --block || return 1
             log "Ray worker exited, stopping vLLM start."
             return 1
         fi
