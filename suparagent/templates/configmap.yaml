@@ -1,0 +1,153 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: suparagent-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # The server image ships neither file, so the update check falls back to an old
+  # hardcoded version and reports the running release as an update.
+  compose.yaml: ""
+  CHANGELOG.md: |
+    ## {{ .Chart.AppVersion }}
+  install_claude.py: |
+    # Installs the Claude Code CLI, once per version. The server image ships no engine CLI,
+    # and team delegation and tool approvals need Claude or Codex.
+    import base64
+    import hashlib
+    import io
+    import json
+    import os
+    import shutil
+    import sys
+    import tarfile
+    import urllib.request
+    from pathlib import Path
+
+    VERSION = os.environ["CLAUDE_CODE_VERSION"]
+    LINK = Path(os.environ["LOCAL_CLAUDE_CLI_PATH"])
+    ROOT = LINK.parent.parent
+    TARGET = ROOT / f"claude-{VERSION}" / "claude"
+    PACKAGE = "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/"
+
+
+    def fetch(url: str):
+        return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=900)
+
+
+    def download() -> None:
+        dist = json.load(fetch(PACKAGE + VERSION))["dist"]
+        data = fetch(dist["tarball"]).read()
+        algorithm, digest = dist["integrity"].split("-", 1)
+        if hashlib.new(algorithm, data).digest() != base64.b64decode(digest):
+            sys.exit("Claude Code download failed its checksum.")
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            binary = tar.extractfile("package/claude").read()
+        TARGET.parent.mkdir(parents=True, exist_ok=True)
+        part = TARGET.with_suffix(".part")
+        part.write_bytes(binary)
+        part.chmod(0o755)
+        part.replace(TARGET)
+
+
+    def main() -> None:
+        if not TARGET.is_file():
+            print(f"Installing Claude Code {VERSION}.")
+            download()
+        LINK.parent.mkdir(parents=True, exist_ok=True)
+        new_link = LINK.with_suffix(".new")
+        new_link.unlink(missing_ok=True)
+        new_link.symlink_to(TARGET)
+        new_link.replace(LINK)
+        for old in ROOT.glob("claude-*"):
+            if old != TARGET.parent:
+                shutil.rmtree(old, ignore_errors=True)
+
+
+    main()
+  init_owner.py: |
+    # Sets the owner passphrase on first start only. Upstream expects it to be set from
+    # the server's shell, which an Olares user does not have.
+    import asyncio
+    import os
+
+    from app.auth import store
+    from app.db.session import AsyncSessionLocal, engine
+
+
+    async def main() -> None:
+        passphrase = os.environ.get("SUPARAGENT_OWNER_PASSPHRASE", "")
+        if not passphrase:
+            return
+        try:
+            async with AsyncSessionLocal() as db:
+                if await store.owner_configured(db):
+                    return
+                await store.set_passphrase(db, passphrase, first_time_only=True)
+                print("Owner passphrase set from the install settings.")
+        finally:
+            await engine.dispose()
+
+
+    asyncio.run(main())
+  olares_defaults.py: |
+    # Runs once per data folder. When Olares Router answers, connects the OpenAI-compatible
+    # engine to its default-chat model, makes Claude (also on Router) the default engine when
+    # its CLI is installed, and skips the first-run guide, as "Set up later" does.
+    # Without Router nothing changes and the guide runs as upstream ships it.
+    import asyncio
+    import os
+    import urllib.request
+    from pathlib import Path
+
+    from app.db.session import AsyncSessionLocal, engine
+    from app.services import engine_config, engine_preference
+    from app.services import onboarding as onboarding_state
+    from app.services.openai_chat_adapter import OpenAIChatAdapter
+    from app.services.thread_runtime import LOCAL_OWNER_ID
+
+    MARKER = Path("/data/.olares-defaults-applied")
+    MODEL = "default-chat"
+
+
+    def router_answers(base_url: str) -> bool:
+        try:
+            with urllib.request.urlopen(base_url + "/models", timeout=10) as response:
+                return response.status == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+
+    async def apply(base_url: str) -> None:
+        try:
+            async with AsyncSessionLocal() as db:
+                if await engine_config.load(db, LOCAL_OWNER_ID, "openai_compat") is None:
+                    config = OpenAIChatAdapter().validate_config({"base_url": base_url, "model": MODEL}, None)
+                    await engine_config.save(db, LOCAL_OWNER_ID, "openai_compat", config)
+                    print(f"Connected the OpenAI-compatible engine to Olares Router ({MODEL}).")
+                if not engine_preference.preference_file_path().exists():
+                    if Path(os.environ.get("LOCAL_CLAUDE_CLI_PATH", "")).is_file():
+                        engine_preference.write_preference("claude")
+                    else:
+                        engine_preference.write_preference("openai_compat", MODEL)
+            async with AsyncSessionLocal() as db:
+                state, has_agents = await onboarding_state.load(db, LOCAL_OWNER_ID)
+                state = state or onboarding_state.fresh_state(existing_agents=has_agents)
+                if not has_agents and state["status"] == "pending":
+                    await onboarding_state.skip(db, LOCAL_OWNER_ID, state["version"])
+                    print("First-run guide skipped; reopen it from Settings at any time.")
+        finally:
+            await engine.dispose()
+
+
+    def main() -> None:
+        base_url = os.environ.get("OLARES_ROUTER_BASE_URL", "").rstrip("/")
+        if MARKER.exists() or not base_url:
+            return
+        if router_answers(base_url):
+            asyncio.run(apply(base_url))
+        else:
+            print("Olares Router did not answer; leaving engine setup to the first-run guide.")
+        MARKER.touch()
+
+
+    main()
