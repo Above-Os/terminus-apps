@@ -2,16 +2,11 @@
 docker.io/beclab/mautic-mautic:7.2.4-apache
 {{- end -}}
 
-{{/* Generated once and reused on upgrade. */}}
-{{- define "mautic.dbSecret" -}}
-{{- $root := index . 0 -}}
-{{- $key := index . 1 -}}
-{{- $existing := lookup "v1" "Secret" $root.Release.Namespace "mautic-db" -}}
-{{- if and $existing $existing.data (index $existing.data $key) -}}
-{{- index $existing.data $key | b64dec -}}
-{{- else -}}
-{{- randAlphaNum 32 -}}
-{{- end -}}
+{{- define "mautic.security" -}}
+runAsNonRoot: true
+allowPrivilegeEscalation: false
+capabilities:
+  drop: ["ALL"]
 {{- end -}}
 
 {{- define "mautic.env" -}}
@@ -23,11 +18,6 @@ docker.io/beclab/mautic-mautic:7.2.4-apache
   value: mautic
 - name: MAUTIC_DB_USER
   value: mautic
-- name: MAUTIC_DB_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: mautic-db
-      key: MYSQL_PASSWORD
 - name: MAUTIC_SITE_URL
   value: "https://{{ .Values.domain.mautic }}"
 - name: MAUTIC_MESSENGER_DSN_EMAIL
@@ -45,6 +35,9 @@ docker.io/beclab/mautic-mautic:7.2.4-apache
 {{- end -}}
 
 {{- define "mautic.mounts" -}}
+- name: db-auth
+  mountPath: /run/mautic-db
+  readOnly: true
 - name: var
   mountPath: /var/www/html/var
 - name: data

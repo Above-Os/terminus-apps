@@ -25,6 +25,15 @@ spec:
       initContainers:
         # The image's var/ belongs to www-data; uid 1000 needs a writable copy of its caches.
         - name: prepare
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           image: {{ include "mautic.image" . }}
           command:
             - sh
@@ -33,8 +42,24 @@ spec:
               set -e
               mkdir -p /data/config /data/logs /data/media/files /data/media/images
               cp -R /var/www/html/var/* /var-rw/
-              cp /bootstrap/parameters_local.php /data/config/parameters_local.php
+              if [ ! -e /data/config/parameters_local.php ]; then
+                cp /bootstrap/parameters_local.php /data/config/.parameters.tmp
+                mv /data/config/.parameters.tmp /data/config/parameters_local.php
+              fi
+              # Only the application password goes into the shared in-memory volume.
+              umask 077
+              for i in $(seq 1 60); do
+                if [ -s /data/credentials/current/user ]; then
+                  cp /data/credentials/current/user /db-auth/password
+                  exit 0
+                fi
+                sleep 3
+              done
+              echo "Missing database credentials. Check the MySQL prepare-db logs." >&2
+              exit 1
           volumeMounts:
+            - name: db-auth
+              mountPath: /db-auth
             - name: data
               mountPath: /data
             - name: var
@@ -42,8 +67,17 @@ spec:
             - name: bootstrap
               mountPath: /bootstrap
         - name: install
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           image: {{ include "mautic.image" . }}
-          command: ["bash", "/bootstrap/install.sh"]
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/install.sh"]
           env:
             {{- include "mautic.env" . | nindent 12 }}
             - name: MAUTIC_ADMIN_EMAIL
@@ -59,8 +93,10 @@ spec:
               mountPath: /bootstrap
       containers:
         - name: mautic
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           image: {{ include "mautic.image" . }}
-          command: ["apache2-foreground"]
+          command: ["bash", "/bootstrap/with-db.sh", "apache2-foreground"]
           env:
             {{- include "mautic.env" . | nindent 12 }}
           ports:
@@ -90,14 +126,18 @@ spec:
           volumeMounts:
             {{- include "mautic.mounts" . | nindent 12 }}
             - name: bootstrap
+              mountPath: /bootstrap
+            - name: bootstrap
               mountPath: /etc/apache2/ports.conf
               subPath: ports.conf
             - name: bootstrap
               mountPath: /etc/apache2/sites-available/000-default.conf
               subPath: 000-default.conf
         - name: cron
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           image: {{ include "mautic.image" . }}
-          command: ["bash", "/bootstrap/cron.sh"]
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/cron.sh"]
           env:
             {{- include "mautic.env" . | nindent 12 }}
           resources:
@@ -112,8 +152,10 @@ spec:
             - name: bootstrap
               mountPath: /bootstrap
         - name: worker
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           image: {{ include "mautic.image" . }}
-          command: ["bash", "/bootstrap/worker.sh"]
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/worker.sh"]
           env:
             {{- include "mautic.env" . | nindent 12 }}
           resources:
@@ -128,6 +170,9 @@ spec:
             - name: bootstrap
               mountPath: /bootstrap
       volumes:
+        - name: db-auth
+          emptyDir:
+            medium: Memory
         - name: data
           hostPath:
             path: {{ .Values.userspace.appData }}

@@ -22,15 +22,31 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-        - name: init-dirs
-          image: docker.io/beclab/library-mysql:8.4.13
-          command: ["mkdir", "-p", "/data/mysql"]
+        - name: prepare-db
+          image: {{ include "mautic.image" . }}
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          command: ["php", "/bootstrap/credentials.php"]
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: bootstrap
+              mountPath: /bootstrap
+            - name: legacy
+              mountPath: /legacy
+              readOnly: true
       containers:
         - name: mysql
           image: docker.io/beclab/library-mysql:8.4.13
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
           args:
             - --character-set-server=utf8mb4
             - --collation-server=utf8mb4_unicode_ci
@@ -39,16 +55,10 @@ spec:
               value: mautic
             - name: MYSQL_USER
               value: mautic
-            - name: MYSQL_ROOT_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: mautic-db
-                  key: MYSQL_ROOT_PASSWORD
-            - name: MYSQL_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: mautic-db
-                  key: MYSQL_PASSWORD
+            - name: MYSQL_ROOT_PASSWORD_FILE
+              value: /credentials/current/root
+            - name: MYSQL_PASSWORD_FILE
+              value: /credentials/current/user
           ports:
             - containerPort: 3306
           readinessProbe:
@@ -73,7 +83,18 @@ spec:
             - name: data
               mountPath: /var/lib/mysql
               subPath: mysql
+            - name: data
+              mountPath: /credentials
+              subPath: credentials
+              readOnly: true
       volumes:
+        - name: legacy
+          secret:
+            secretName: mautic-db
+            optional: true
+        - name: bootstrap
+          configMap:
+            name: mautic-bootstrap
         - name: data
           hostPath:
             path: {{ .Values.userspace.appData }}
