@@ -14,6 +14,8 @@ spec:
       app: mautic
   template:
     metadata:
+      annotations:
+        checksum/mcp: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
       labels:
         app: mautic
     spec:
@@ -49,6 +51,7 @@ spec:
               fi
               # Only the application password goes into the shared in-memory volume.
               umask 077
+              mkdir -p /data/config/.mcp
               for i in $(seq 1 60); do
                 if [ -s /data/credentials/current/user ]; then
                   cp /data/credentials/current/user /db-auth/password
@@ -102,6 +105,7 @@ spec:
             {{- include "mautic.env" . | nindent 12 }}
           ports:
             - containerPort: 8080
+            - containerPort: 8081
           # With an https site_url Mautic redirects plain-HTTP requests unless they come from a trusted proxy.
           readinessProbe:
             exec:
@@ -128,6 +132,9 @@ spec:
             {{- include "mautic.mounts" . | nindent 12 }}
             - name: bootstrap
               mountPath: /bootstrap
+            - name: bootstrap
+              mountPath: /opt/mautic-mcp/mcp.php
+              subPath: mcp.php
             - name: bootstrap
               mountPath: /etc/apache2/ports.conf
               subPath: ports.conf

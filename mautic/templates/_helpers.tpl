@@ -18,6 +18,8 @@ capabilities:
   value: mautic
 - name: MAUTIC_DB_USER
   value: mautic
+- name: MCP_OWNER
+  value: "{{ .Values.bfl.username }}"
 - name: MAUTIC_SITE_URL
   value: "https://{{ .Values.domain.mautic }}"
 - name: MAUTIC_MESSENGER_DSN_EMAIL
