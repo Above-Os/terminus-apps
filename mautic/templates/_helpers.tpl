@@ -35,6 +35,9 @@ capabilities:
 {{- end -}}
 
 {{- define "mautic.mounts" -}}
+- name: smtp
+  mountPath: /run/mautic-smtp
+  readOnly: true
 - name: db-auth
   mountPath: /run/mautic-db
   readOnly: true
