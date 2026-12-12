@@ -1,0 +1,153 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mautic-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # Apache runs as uid 1000, which cannot bind port 80.
+  ports.conf: |
+    Listen 8080
+  000-default.conf: |
+    <VirtualHost *:8080>
+      ServerAdmin webmaster@localhost
+      DocumentRoot ${APACHE_DOCUMENT_ROOT}
+      ErrorLog ${APACHE_LOG_DIR}/error.log
+      CustomLog ${APACHE_LOG_DIR}/access.log combined
+    </VirtualHost>
+  # Mautic's TrustMiddleware ignores MAUTIC_CONFIG_PARAMETERS and only reads this file and local.php.
+  # The Olares entrance sidecar forwards from the pod's own address.
+  parameters_local.php: |
+    <?php
+    $parameters = [
+        'trusted_proxies' => array_values(array_filter([getenv('POD_IP'), '127.0.0.1'])),
+    ];
+  credentials.php: |
+    <?php
+    // Publish both passwords together, before mysqld can initialize the data directory.
+    umask(0077);
+    function abortSetup($message) {
+        fwrite(STDERR, $message.PHP_EOL);
+        exit(1);
+    }
+    function passwordFrom($path) {
+        $value = file_get_contents($path);
+        if ($value === false || !preg_match('/^[a-zA-Z0-9]{32}$/D', $value)) {
+            abortSetup("Missing or invalid database credential. Restore the original pair.");
+        }
+        return $value;
+    }
+    $dir = '/data/credentials';
+    foreach (['/data/mysql', $dir] as $path) {
+        if (!is_dir($path) && !mkdir($path, 0700) && !is_dir($path)) {
+            abortSetup("Cannot create database directories.");
+        }
+    }
+    if (!chmod($dir, 0700)) abortSetup("Cannot protect database credentials.");
+    $current = "$dir/current";
+    if (is_dir($current)) {
+        passwordFrom("$current/root");
+        passwordFrom("$current/user");
+        exit(0);
+    }
+    $files = scandir('/data/mysql');
+    if ($files === false) abortSetup("Cannot inspect the MySQL data directory.");
+    if (file_exists('/legacy/MYSQL_PASSWORD') || file_exists('/legacy/MYSQL_ROOT_PASSWORD')) {
+        $root = passwordFrom('/legacy/MYSQL_ROOT_PASSWORD');
+        $user = passwordFrom('/legacy/MYSQL_PASSWORD');
+    } elseif (count($files) > 2 || file_exists('/data/config/local.php')) {
+        abortSetup("Existing data without credentials. Restore credentials/current or the original mautic-db Secret.");
+    } else {
+        $root = bin2hex(random_bytes(16));
+        $user = bin2hex(random_bytes(16));
+    }
+    $stage = "$dir/.pending";
+    if (!is_dir($stage) && !mkdir($stage, 0700)) abortSetup("Cannot stage credentials.");
+    if (file_put_contents("$stage/root", $root) !== strlen($root)
+        || file_put_contents("$stage/user", $user) !== strlen($user)
+        || !rename($stage, $current)) {
+        abortSetup("Could not persist database credentials.");
+    }
+  with-db.sh: |
+    set -eu
+    MAUTIC_DB_PASSWORD=$(cat /run/mautic-db/password)
+    export MAUTIC_DB_PASSWORD
+    : "${MAUTIC_DB_PASSWORD:?Missing Mautic database password}"
+    exec "$@"
+  check-db.php: |
+    <?php
+    $dsn = 'mysql:host='.getenv('MAUTIC_DB_HOST').';port='.getenv('MAUTIC_DB_PORT').';dbname='.getenv('MAUTIC_DB_DATABASE');
+    for ($attempt = 0; ; ++$attempt) {
+        try {
+            $db = new PDO($dsn, getenv('MAUTIC_DB_USER'), getenv('MAUTIC_DB_PASSWORD'), [PDO::ATTR_TIMEOUT => 5]);
+            break;
+        } catch (PDOException $e) {
+            $code = $e->errorInfo[1] ?? 0;
+            if (in_array($code, [1044, 1045], true)) {
+                fwrite(STDERR, "MySQL authentication failed. Check the original database credentials.".PHP_EOL);
+                exit(1);
+            }
+            if ($attempt >= 59) {
+                fwrite(STDERR, "MySQL did not become available (error $code).".PHP_EOL);
+                exit(1);
+            }
+            sleep(3);
+        }
+    }
+    $tables = $db->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+    if (is_file('config/local.php')) {
+        require 'config/local.php';
+        $users = ($parameters['db_table_prefix'] ?? '').'users';
+        if (!empty($parameters['db_driver']) && !empty($parameters['site_url']) && in_array($users, $tables, true)) {
+            echo 'migrate';
+            exit(0);
+        }
+    } elseif (!$tables && !file_exists('config/local.php')) {
+        echo 'install';
+        exit(0);
+    }
+    fwrite(STDERR, "Database and config/local.php disagree. Restore the matching configuration and database.".PHP_EOL);
+    exit(1);
+  install.sh: |
+    set -e
+    cd /var/www/html
+    mode=$(php /bootstrap/check-db.php)
+    if [ "$mode" = migrate ]; then
+      php bin/console doctrine:migrations:migrate -n --allow-no-migration
+    elif [ "$mode" = install ]; then
+      php bin/console mautic:install --force \
+        --db_host="$MAUTIC_DB_HOST" --db_port="$MAUTIC_DB_PORT" --db_name="$MAUTIC_DB_DATABASE" \
+        --db_user="$MAUTIC_DB_USER" --db_password="$MAUTIC_DB_PASSWORD" \
+        --admin_username=admin --admin_email="$MAUTIC_ADMIN_EMAIL" --admin_password="$MAUTIC_ADMIN_PASSWORD" \
+        "$MAUTIC_SITE_URL"
+    else
+      exit 1
+    fi
+    # Avoid concurrent first-use mkdir calls by scheduled commands.
+    mkdir -p var/cache/run
+  # Replaces upstream's cron container, which needs root to install a crontab.
+  cron.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    run() { php bin/console "$@" & }
+    while true; do
+      sleep $(( 61 - $(date +%s) % 60 )) &
+      wait $!
+      m=$(( 10#$(date +%M) ))
+      case $(( m % 15 )) in
+        0) run mautic:segments:update ;;
+        5) run mautic:campaigns:update ;;
+        7) run mautic:reports:scheduler ;;
+        10) run mautic:campaigns:trigger ;;
+        12) run mautic:broadcasts:send ;;
+      esac
+      if (( m % 5 == 3 )); then run mautic:import; fi
+    done
+  worker.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    while true; do
+      php bin/console messenger:consume email hit --time-limit=3600 --memory-limit=256M &
+      wait $! || exit $?
+      sleep 5 &
+      wait $!
+    done
