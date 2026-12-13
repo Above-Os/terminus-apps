@@ -12,7 +12,9 @@ data:
     const Database = require('/db_migrations/node_modules/better-sqlite3');
     const root = '/var/lib/karakeep';
     const data = path.join(root, 'data');
-    const backup = path.join(root, '.upgrade-backups', '0.35.0');
+    // The previous root init wrote a private 0600 journal. Leave that backup untouched.
+    const previous = path.join(root, '.upgrade-backups', '0.35.0');
+    const backup = path.join(root, '.upgrade-backups', '0.35.0-uid1000');
     const archive = path.join(backup, 'data.tar.gz');
     const staging = path.join(backup, 'restored-data');
     const original = path.join(backup, 'original-data');
@@ -25,7 +27,6 @@ data:
     }
     function directory(p, mode = 0o700) {
       fs.mkdirSync(p, { recursive: true, mode });
-      fs.chownSync(p, 1000, 1000);
       fs.chmodSync(p, mode);
     }
     function inventory(p, relative = '', result = []) {
@@ -74,6 +75,10 @@ data:
       directory(root, 0o750);
       directory(path.join(root, 'meili_data'), 0o750);
       directory(path.join(root, '.upgrade-backups'));
+      if (fs.existsSync(path.join(previous, 'restored-data')) ||
+          (fs.existsSync(previous) && !fs.existsSync(data))) {
+        throw new Error('Previous migration incomplete. Recover the old data before starting.');
+      }
       directory(backup);
       // Recreate stops all SQLite writers before this init container starts.
       // Recover the two atomic renames after an interrupted permission migration.
@@ -94,13 +99,13 @@ data:
         if (space.bavail * space.bsize < bytes * 3 + 64 * 1024 * 1024) throw new Error('Insufficient free space for backup and verified data copy');
         if (fs.existsSync(archive) || fs.existsSync(staging) || fs.existsSync(original)) throw new Error('Unfinished previous backup; preserved for manual recovery');
         run('tar', ['-czf', archive, '-C', data, '.']);
-        fs.chownSync(archive, 1000, 1000); fs.chmodSync(archive, 0o600);
+        fs.chmodSync(archive, 0o600);
         if (!fs.statSync(archive).size) throw new Error('Empty backup');
         // The listing can exceed Node's output buffer on large libraries.
         run('tar', ['-tzf', archive], { stdio: ['ignore', 'ignore', 'pipe'] });
         directory(staging);
         // Extract as the final app user; never recursively chown existing data.
-        run('tar', ['-xzf', archive, '-C', staging, '--no-same-owner', '--no-same-permissions', '--mode=u+rwX,go-rwx'], { uid: 1000, gid: 1000 });
+        run('tar', ['-xzf', archive, '-C', staging, '--no-same-owner', '--no-same-permissions', '--mode=u+rwX,go-rwx']);
         const restored = inventory(staging);
         const content = entries => JSON.stringify(entries.map(({ uid, gid, ...entry }) => entry));
         if (content(before) !== content(restored)) throw new Error('Restored file inventory/hash mismatch');
