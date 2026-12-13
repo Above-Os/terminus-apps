@@ -71,6 +71,8 @@ s = json.loads(p.read_text()) if p.is_file() else {}
 s["models"] = e["MODELS"]
 s["audio"] = e["OUT"]
 s["music_drafter_target"] = e["DRAFTER_TARGET"] or None
+# The image pins the ACE commit; a newer GitHub release is not an update here.
+s["check_updates"] = False
 if e["SHEETSAGE2"]:
     s["sheetsage2"] = e["SHEETSAGE2"]
 else:
