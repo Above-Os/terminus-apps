@@ -26,7 +26,7 @@
 
 {{- define "bgererankerv2m3.rerankTag" -}}v0.0.4{{- end -}}
 {{- /* Temporary CUDA 13 tag for rerank PR #6 validation; replace with the stable release before merge. */ -}}
-{{- define "bgererankerv2m3.rerankCuda13Tag" -}}pr6-cuda-memory-limit{{- end -}}
+{{- define "bgererankerv2m3.rerankCuda13Tag" -}}pr6-hami-memory-limit{{- end -}}
 {{- define "bgererankerv2m3.llmInitTag" -}}v1.7.21{{- end -}}
 {{- /* RuntimeQueue serializes scoring through exactly one active permit. */ -}}
 {{- define "bgererankerv2m3.maxConcurrency" -}}1{{- end -}}
