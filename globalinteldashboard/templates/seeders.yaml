@@ -1,0 +1,53 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seeders
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: seeders
+spec:
+  replicas: {{ .Values.workloads.seeders.replicaCount }}
+  selector:
+    matchLabels:
+      app: seeders
+  template:
+    metadata:
+      labels:
+        app: seeders
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+      - name: seeders
+        image: {{ .Values.images.seeders }}
+        env:
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: REDIS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: WORLDMONITOR_RELAY_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_RELAY_KEY
+        - name: SEED_INTERVAL_SECONDS
+          value: {{ .Values.seeders.intervalSeconds | quote }}
+        - name: SEED_TIMEOUT
+          value: {{ .Values.seeders.timeoutSeconds | quote }}
+        envFrom:
+        - secretRef:
+            name: worldmonitor-env
+        resources:
+          requests:
+            cpu: 50m
+            memory: 256Mi
+          limits:
+            cpu: "1"
+            memory: 2Gi
