@@ -37,15 +37,10 @@
     secretKeyRef:
       name: suparagent-app
       key: POSTGRES_PASSWORD
-- name: TOKEN_ENCRYPTION_KEYS
-  valueFrom:
-    secretKeyRef:
-      name: suparagent-keys
-      key: TOKEN_ENCRYPTION_KEYS
 - name: LOCAL_EXECUTION_ENABLED
   value: "true"
 - name: LOCAL_TOOLS_ENABLED
-  value: "{{ .Values.olaresEnv.LOCAL_TOOLS_ENABLED | default "false" }}"
+  value: "{{ get (default dict .Values.olaresEnv) "LOCAL_TOOLS_ENABLED" | toString | default "true" }}"
 - name: LOCAL_WORKSPACE_ROOT
   value: /data/workspace
 - name: ATTACHMENTS_DIR
@@ -78,14 +73,4 @@
   value: default-chat
 - name: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
   value: "1"
-{{- end -}}
-
-{{/* A Fernet key: 32 bytes, url-safe base64. Generated once and reused on upgrade. */}}
-{{- define "suparagent.encryptionKey" -}}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace "suparagent-keys" -}}
-{{- if and $existing $existing.data (index $existing.data "TOKEN_ENCRYPTION_KEYS") -}}
-{{- index $existing.data "TOKEN_ENCRYPTION_KEYS" | b64dec -}}
-{{- else -}}
-{{- randAlphaNum 32 | b64enc | replace "+" "-" | replace "/" "_" -}}
-{{- end -}}
 {{- end -}}
