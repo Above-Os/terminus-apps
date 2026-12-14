@@ -41,8 +41,6 @@ spec:
               valueFrom: {secretKeyRef: {name: rerun-installer, key: INSTALLATION_SECRET}}
             - name: SHARED_SERVICE_KEY
               valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_SECRET_KEY}}
-            - name: SHARED_ANON_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_PUBLISHABLE_KEY}}
             - {name: SHARED_SUPABASE_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
             - name: POOL_HOST
               valueFrom: {fieldRef: {fieldPath: status.hostIP}}
@@ -125,26 +123,19 @@ spec:
             capabilities: {drop: ["ALL"]}
           image: {{ .Values.images.web | quote }}
           command: ["node","/opt/rerun/bridge.mjs"]
-          env:
-            - {name: SHARED_SUPABASE_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
-            - name: SHARED_SERVICE_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_SECRET_KEY}}
-            - name: SHARED_ANON_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_PUBLISHABLE_KEY}}
-          resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 250m, memory: 256Mi}}
+          resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 500m, memory: 512Mi}}
           volumeMounts:
+            - {name: files, mountPath: /var/lib/rerun-files}
             - {name: private-config, mountPath: /run/rerun/bridge.json, subPath: bridge.json, readOnly: true}
         - name: router-client
           image: {{ .Values.images.web | quote }}
-          command: ["node", "/opt/olares/router.mjs"]
+          command: ["node", "/opt/rerun/router.mjs"]
           env:
             - {name: OLARES_ROUTER_URL, value: "https://router.{{ .Values.user.zone }}"}
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
-          volumeMounts:
-            - {name: gateway, mountPath: /opt/olares, readOnly: true}
           resources: {requests: {cpu: 10m, memory: 48Mi}, limits: {cpu: 500m, memory: 512Mi}}
         - name: gateway
           securityContext:
@@ -161,15 +152,7 @@ spec:
             - {name: gateway, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf}
         - name: rerun
           image: {{ .Values.images.web | quote }}
-          command:
-            - sh
-            - -ec
-            - |
-              set -a
-              . /run/rerun/web.env
-              node -e "async function ready(){for(let i=0;i<90;i++){try{if((await fetch('http://127.0.0.1:9999/health')).ok)return}catch{} await new Promise(r=>setTimeout(r,1000))}throw Error('Workspace Auth did not start')}ready()"
-              node configure.mjs
-              exec node server.js
+          command: ["/opt/rerun/web-start.sh"]
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -185,16 +168,16 @@ spec:
             - {name: NEXT_PUBLIC_APP_URL, value: "https://{{ .Values.domain.rerun }}"}
             - name: NEXT_PUBLIC_SUPABASE_URL
               value: "https://{{ .Values.domain.rerun }}"
-            - {name: NODE_OPTIONS, value: "--require=/opt/olares/server-fetch.cjs"}
             - {name: SUPABASE_INTERNAL_URL, value: "http://127.0.0.1:8080"}
             - {name: FOREMAN_HUB_TOKEN_REQUIRED, value: "1"}
             - {name: RERUN_ENGINE_URL, value: "http://engine:3000"}
             - {name: RERUN_ENGINE_BROWSER_URL, value: "https://{{ .Values.domain.engine }}"}
           resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {cpu: "1", memory: 2Gi}}
           volumeMounts:
-            - {name: gateway, mountPath: /opt/olares, readOnly: true}
             - {name: private-config, mountPath: /run/rerun/web.env, subPath: web.env, readOnly: true}
       volumes:
+        - name: files
+          persistentVolumeClaim: {claimName: rerun-files}
         - name: private-config
           emptyDir: {medium: Memory}
         - name: gateway
