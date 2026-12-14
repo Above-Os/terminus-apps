@@ -21,6 +21,8 @@ data:
 
     from datetime import UTC, datetime
     import ctypes
+    import errno
+    from ipaddress import ip_network
     import json
     import os
     from pathlib import Path
@@ -85,11 +87,18 @@ data:
                 else:
                     # Linux RENAME_NOREPLACE publishes a single name atomically.
                     # A crash cannot leave two links to the same private file.
-                    rename = ctypes.CDLL(None, use_errno=True).renameat2
+                    try:
+                        rename = ctypes.CDLL(None, use_errno=True).renameat2
+                    except AttributeError as error:
+                        raise SystemExit("[http-bootstrap] libc lacks renameat2. Cannot safely create "
+                                         f"{name} without overwriting an existing file.") from error
                     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
                                        ctypes.c_char_p, ctypes.c_uint)
                     if rename(directory, os.fsencode(tmp), directory, os.fsencode(name), 1):
                         err = ctypes.get_errno()
+                        if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                            raise SystemExit(f"[http-bootstrap] Cannot create {name}. Kernel or filesystem "
+                                             "does not support renameat2 with RENAME_NOREPLACE.")
                         raise OSError(err, os.strerror(err), name)
                     moved = True
             os.fsync(directory)
@@ -125,9 +134,28 @@ data:
                              "Original preserved. Restore a known-good HTTP file before restarting.") from error
 
 
+    def recovery_proxies(payload: dict) -> list[str]:
+        """Merge active proxy networks only. Never grant trust from a trial."""
+        data = payload["data"]
+        active = data if payload["version"] == 1 else data.get("stable")
+        proxies = {ip_network(net): net for net in TRUSTED_PROXIES}
+        if isinstance(active, dict) and active.get("use_x_forwarded_for") is True:
+            entries = active.get("trusted_proxies")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, str):
+                        continue
+                    try:
+                        network = ip_network(entry, strict=True)
+                    except ValueError:
+                        continue
+                    proxies.setdefault(network, entry)
+        return list(proxies.values())
+
+
     def recover_stable(payload: dict) -> dict:
         """Validate legacy settings, then restore the chart's HTTP transport."""
-        from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA, _migrate_ssl_profile
+        proxies = recovery_proxies(payload)
 
         data = payload["data"]
         candidate = data.get("pending")
@@ -136,22 +164,30 @@ data:
         recovered = desired_stable()
         if candidate is not None:
             try:
+                from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA
+
                 settings = {key: value for key, value in candidate.items()
                             if key not in ("created_at", "error", "error_message")}
                 # Discard trial listener and TLS settings before validation.
                 for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
                     settings.pop(key, None)
                 settings.update(server_port=8123, use_x_forwarded_for=True,
-                                ssl_peer_certificate_remote=False, trusted_proxies=TRUSTED_PROXIES)
+                                ssl_peer_certificate_remote=False, trusted_proxies=proxies)
                 if payload["version"] < 3:
+                    from homeassistant.components.http.config import _migrate_ssl_profile
+
                     _migrate_ssl_profile(settings)
                 recovered.update(HTTP_STORAGE_SCHEMA(settings))
+            except ImportError:
+                print("[http-bootstrap] WARNING: HTTP migration helper unavailable. "
+                      "Using Olares defaults with previously active proxies.")
+                recovered = desired_stable()
             except Exception as error:
                 print(f"[http-bootstrap] unusable recovery candidate: {error}")
                 recovered = desired_stable()
         # nginx connects to HTTP on port 8123; preserve other validated settings.
         recovered.update(server_port=8123, use_x_forwarded_for=True)
-        recovered["trusted_proxies"] = TRUSTED_PROXIES
+        recovered["trusted_proxies"] = proxies
         recovered["ssl_peer_certificate_remote"] = False
         for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
             recovered.pop(key, None)
