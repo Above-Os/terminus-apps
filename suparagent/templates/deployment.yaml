@@ -32,17 +32,28 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-          image: docker.io/beclab/anil-matcha-suparagent:v0.8.14
+          image: docker.io/beclab/anil-matcha-suparagent:v{{ .Chart.AppVersion }}
           command:
             - sh
             - -c
             - |
               set -e
               mkdir -p /data/workspace /data/attachments /data/decisions /data/engines /data/auth-limits /data/cli
+              python /bootstrap/init_key.py
+              unset LEGACY_TOKEN_KEY
+              TOKEN_ENCRYPTION_KEYS="$(cat /data/.suparagent/token.key)"
+              test -n "$TOKEN_ENCRYPTION_KEYS"
+              export TOKEN_ENCRYPTION_KEYS
               python -m app.server migrate
               PYTHONPATH=/app/backend python /bootstrap/init_owner.py
           env:
             {{- include "suparagent.env" . | nindent 12 }}
+            - name: LEGACY_TOKEN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: suparagent-keys
+                  key: TOKEN_ENCRYPTION_KEYS
+                  optional: true
             - name: SUPARAGENT_OWNER_PASSPHRASE
               valueFrom:
                 secretKeyRef:
@@ -56,7 +67,7 @@ spec:
               readOnly: true
       containers:
         - name: suparagent
-          image: docker.io/beclab/anil-matcha-suparagent:v0.8.14
+          image: docker.io/beclab/anil-matcha-suparagent:v{{ .Chart.AppVersion }}
           # Olares defaults run here rather than in an initContainer: they call Router,
           # which needs the network sidecar that only runs beside this container.
           command:
@@ -66,8 +77,13 @@ spec:
             - -c
             - |
               set -e
-              python -m app.server migrate
-              python /bootstrap/install_claude.py || echo "Claude Code was not installed; only chat engines are available."
+              TOKEN_ENCRYPTION_KEYS="$(cat /data/.suparagent/token.key)"
+              test -n "$TOKEN_ENCRYPTION_KEYS"
+              export TOKEN_ENCRYPTION_KEYS
+              if ! python /bootstrap/install_claude.py; then
+                echo "Claude Code unavailable. Chat remains available. Restart to retry." >&2
+                export LOCAL_CLAUDE_CLI_PATH=""
+              fi
               PYTHONPATH=/app/backend python /bootstrap/olares_defaults.py || echo "Olares defaults were not applied."
               exec python -m app.server
           ports:
@@ -77,6 +93,8 @@ spec:
             {{- include "suparagent.env" . | nindent 12 }}
             - name: CLAUDE_CODE_VERSION
               value: "{{ .Values.claudeCode.version }}"
+            - name: CLAUDE_CODE_SHA256
+              value: "{{ .Values.claudeCode.sha256 }}"
           resources:
             requests:
               cpu: 200m
