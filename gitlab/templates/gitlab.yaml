@@ -1,5 +1,11 @@
 {{- $gitlabDomainENV := split  ","  .Values.domain.gitlab -}}
 {{- $gitlabDomain := index $gitlabDomainENV "_0" -}}
+{{- $bflUsername := "" -}}
+{{- if .Values.bfl -}}
+{{- with .Values.bfl.username -}}
+{{- $bflUsername = . -}}
+{{- end -}}
+{{- end -}}
 
 {{- $minioDomainENV := split  ","  .Values.domain.minio -}}
 {{- $minioDomain := index $minioDomainENV "_0" -}}
@@ -43,6 +49,16 @@
 {{- /* Per-install IngressClass: Namespace is the primary uniqueness boundary; Name included for Olares allowMultipleInstall lint. */ -}}
 {{- $ingressClassName := printf "gitlab-nginx-%s-%s" .Release.Namespace .Release.Name -}}
 {{- $workhorseTrusted := concat $trustedProxies (list "127.0.0.1/32") -}}
+{{- /* ApplicationSetting is database-backed. Apply this values-driven list after migrations. */ -}}
+{{- $outboundLocalRequestsWhitelist := list -}}
+{{- if .Values.gitlab -}}
+{{- with .Values.gitlab.outboundLocalRequestsWhitelist -}}
+{{- $outboundLocalRequestsWhitelist = . -}}
+{{- end -}}
+{{- end -}}
+{{- if $bflUsername -}}
+{{- $outboundLocalRequestsWhitelist = append $outboundLocalRequestsWhitelist (printf "36cd38f42.%s" $domainBase) -}}
+{{- end -}}
 ---
 # Source: gitlab/charts/gitlab/charts/gitaly/templates/pdb.yaml
 apiVersion: policy/v1
@@ -7224,6 +7240,7 @@ spec:
               set -e;
               /scripts/wait-for-deps;
               /scripts/db-migrate;
+              gitlab-rails runner 'settings = ApplicationSetting.current; desired = JSON.parse(ENV.fetch("GITLAB_OUTBOUND_LOCAL_REQUESTS_WHITELIST")); current = settings.outbound_local_requests_whitelist || []; merged = (current + desired).uniq; settings.update!(outbound_local_requests_whitelist: merged) if merged != current';
                                   
           securityContext:
             allowPrivilegeEscalation: false
@@ -7241,6 +7258,8 @@ spec:
               value: 'true'
             - name: ENABLE_BOOTSNAP
               value: '1'
+            - name: GITLAB_OUTBOUND_LOCAL_REQUESTS_WHITELIST
+              value: {{ $outboundLocalRequestsWhitelist | toJson | quote }}
             
             
             
