@@ -20,6 +20,7 @@ data:
     from __future__ import annotations
 
     from datetime import UTC, datetime
+    import ctypes
     import json
     import os
     from pathlib import Path
@@ -54,7 +55,8 @@ data:
             "cors_allowed_origins": ["https://cast.home-assistant.io"],
             "login_attempts_threshold": -1,
             "ip_ban_enabled": False,
-            "ssl_profile": "modern",
+            "ssl_profile": "intermediate_v6",
+            "ssl_peer_certificate_remote": False,
             "use_x_frame_options": False,
             "created_at": datetime.now(UTC).isoformat(),
             "error": None,
@@ -81,7 +83,15 @@ data:
                     os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
                     moved = True
                 else:
-                    os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                    # Linux RENAME_NOREPLACE publishes a single name atomically.
+                    # A crash cannot leave two links to the same private file.
+                    rename = ctypes.CDLL(None, use_errno=True).renameat2
+                    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                       ctypes.c_char_p, ctypes.c_uint)
+                    if rename(directory, os.fsencode(tmp), directory, os.fsencode(name), 1):
+                        err = ctypes.get_errno()
+                        raise OSError(err, os.strerror(err), name)
+                    moved = True
             os.fsync(directory)
         finally:
             if not moved:
@@ -97,8 +107,11 @@ data:
             version = payload.get("version")
             if type(version) is not int or version < 1:
                 raise ValueError("invalid HTTP storage version")
-            if version > 2:
-                print(f"[http-bootstrap] WARNING: HTTP store v{version} is newer than v2. "
+            minor = payload.get("minor_version", 1)
+            if type(minor) is not int or minor < 0:
+                raise ValueError("invalid HTTP storage minor version")
+            if version > 3 or (version in (2, 3) and minor > 2):
+                print(f"[http-bootstrap] WARNING: HTTP store v{version}.{minor} is not managed by this bootstrap. "
                       "Skipping repair and leaving compatibility checks to Core.")
                 return None
             if not isinstance(payload.get("data"), dict):
@@ -114,7 +127,7 @@ data:
 
     def recover_stable(payload: dict) -> dict:
         """Validate legacy settings, then restore the chart's HTTP transport."""
-        from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA
+        from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA, _migrate_ssl_profile
 
         data = payload["data"]
         candidate = data.get("pending")
@@ -125,15 +138,21 @@ data:
             try:
                 settings = {key: value for key, value in candidate.items()
                             if key not in ("created_at", "error", "error_message")}
+                # Discard trial listener and TLS settings before validation.
+                for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
+                    settings.pop(key, None)
+                settings.update(server_port=8123, use_x_forwarded_for=True,
+                                ssl_peer_certificate_remote=False, trusted_proxies=TRUSTED_PROXIES)
+                if payload["version"] < 3:
+                    _migrate_ssl_profile(settings)
                 recovered.update(HTTP_STORAGE_SCHEMA(settings))
             except Exception as error:
                 print(f"[http-bootstrap] unusable recovery candidate: {error}")
                 recovered = desired_stable()
         # nginx connects to HTTP on port 8123; preserve other validated settings.
         recovered.update(server_port=8123, use_x_forwarded_for=True)
-        recovered["trusted_proxies"] = list(dict.fromkeys(
-            recovered.get("trusted_proxies", []) + TRUSTED_PROXIES
-        ))
+        recovered["trusted_proxies"] = TRUSTED_PROXIES
+        recovered["ssl_peer_certificate_remote"] = False
         for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
             recovered.pop(key, None)
         return recovered
@@ -146,31 +165,24 @@ data:
         except FileNotFoundError:
             publish(directory, BACKUP, raw, replace=False)
             return
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise SystemExit("[http-bootstrap] refusing unsafe HTTP backup path")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+            raise SystemExit("[http-bootstrap] refusing empty or unsafe HTTP backup path")
 
 
     def set_stable(payload: dict, stable: dict) -> None:
         """Persist a successful stable configuration without a pending trial."""
         stable = dict(stable, created_at=datetime.now(UTC).isoformat(),
                       error=None, error_message=None)
-        payload.update(version=2, minor_version=2)
+        payload.update(version=3, minor_version=2)
         payload["data"] = {"stable": stable, "pending": None, "yaml_migration_done": True}
 
 
-    def promote_failed_trial(payload: dict) -> bool:
-        """Promote only the legacy failed reverse-proxy migration."""
-        data = payload["data"]
+    def failed_proxy_trial(data: dict) -> bool:
+        """Recover only the old proxy migration, never a normal rejected UI trial."""
         stable, pending = data["stable"], data.get("pending")
-        if stable.get("use_x_forwarded_for") and stable.get("trusted_proxies"):
-            return False
-        if not (isinstance(pending, dict) and pending.get("error") == "not_promoted"
-                and pending.get("use_x_forwarded_for") and pending.get("trusted_proxies")):
-            return False
-        repaired = dict(pending, created_at=datetime.now(UTC).isoformat(),
-                        error=None, error_message=None)
-        data.update(stable=repaired, pending=None, yaml_migration_done=True)
-        return True
+        return bool(not (stable.get("use_x_forwarded_for") and stable.get("trusted_proxies"))
+                    and isinstance(pending, dict) and pending.get("error") == "not_promoted"
+                    and pending.get("use_x_forwarded_for") and pending.get("trusted_proxies"))
 
 
     def bootstrap(directory: int) -> None:
@@ -180,7 +192,7 @@ data:
         except FileNotFoundError:
             payload = {"key": "http"}
             set_stable(payload, desired_stable())
-            publish(directory, name, json.dumps(payload).encode(), replace=False)
+            publish(directory, name, json.dumps(payload, indent=2).encode(), replace=False)
             print("[http-bootstrap] initialized stable reverse-proxy configuration")
             return
 
@@ -196,8 +208,9 @@ data:
             if payload["data"].get("stable") is None:
                 set_stable(payload, recover_stable(payload))
                 action = "recovered missing stable HTTP configuration"
-            elif promote_failed_trial(payload):
-                action = "promoted failed proxy migration to stable"
+            elif failed_proxy_trial(payload["data"]):
+                set_stable(payload, recover_stable(payload))
+                action = "recovered failed proxy migration with the Olares listener"
             else:
                 print("[http-bootstrap] existing HTTP configuration left unchanged")
                 return
