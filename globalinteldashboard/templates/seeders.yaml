@@ -60,3 +60,60 @@ spec:
           limits:
             cpu: "1"
             memory: 2Gi
+      # The stock sweep runs hundreds of scripts serially. Start these feeds
+      # immediately and keep their own cadence. Upstream Redis locks protect
+      # against overlapping runs with the full sweep.
+      - name: priority-feeds
+        image: {{ .Values.images.seeders }}
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          cd /app
+          # runSeed exits successfully if Redis is unavailable at startup.
+          # Wait for a real response before starting the refresh timers.
+          until node -e '
+            fetch(process.env.UPSTASH_REDIS_REST_URL, {
+              method: "POST",
+              headers: {Authorization: "Bearer " + process.env.UPSTASH_REDIS_REST_TOKEN},
+              body: JSON.stringify(["PING"]),
+              signal: AbortSignal.timeout(30000)
+            }).then(r => r.json()).then(r => process.exit(r.result === "PONG" ? 0 : 1))
+              .catch(() => process.exit(1))'; do
+            sleep 5
+          done
+          refresh() {
+            while :; do
+              if timeout -k 15 420 node "scripts/seed-$1.mjs"; then
+                sleep "$2"
+              else
+                echo "Retrying $1 in 5 minutes" >&2
+                sleep 300
+              fi
+            done
+          }
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            refresh internet-outages 900 &
+          fi
+          refresh earthquakes 1800 &
+          refresh ioda-connectivity 1800
+        env:
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: UPSTASH_REDIS_REST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: CLOUDFLARE_API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: CLOUDFLARE_API_TOKEN
+        resources:
+          requests:
+            cpu: 25m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
