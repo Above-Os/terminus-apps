@@ -41,8 +41,6 @@ spec:
               valueFrom: {secretKeyRef: {name: rerun-installer, key: INSTALLATION_SECRET}}
             - name: SHARED_SERVICE_KEY
               valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_SECRET_KEY}}
-            - name: SHARED_ANON_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_PUBLISHABLE_KEY}}
             - {name: SHARED_SUPABASE_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
             - name: POOL_HOST
               valueFrom: {fieldRef: {fieldPath: status.hostIP}}
@@ -50,6 +48,7 @@ spec:
           resources: {requests: {cpu: 50m, memory: 96Mi}, limits: {cpu: 500m, memory: 256Mi}}
           volumeMounts:
             - {name: private-config, mountPath: /run/rerun}
+            - {name: gateway, mountPath: /opt/rerun/install.mjs, subPath: install.mjs, readOnly: true}
         - name: migrate-auth
           securityContext:
             runAsUser: 1000
@@ -125,14 +124,11 @@ spec:
             capabilities: {drop: ["ALL"]}
           image: {{ .Values.images.web | quote }}
           command: ["node","/opt/rerun/bridge.mjs"]
-          env:
-            - {name: SHARED_SUPABASE_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
-            - name: SHARED_SERVICE_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_SECRET_KEY}}
-            - name: SHARED_ANON_KEY
-              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_PUBLISHABLE_KEY}}
-          resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 250m, memory: 256Mi}}
+          resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 500m, memory: 512Mi}}
           volumeMounts:
+            - {name: files, mountPath: /var/lib/rerun-files}
+            - {name: gateway, mountPath: /opt/rerun/bridge.mjs, subPath: bridge.mjs, readOnly: true}
+            - {name: gateway, mountPath: /opt/rerun/storage.mjs, subPath: storage.mjs, readOnly: true}
             - {name: private-config, mountPath: /run/rerun/bridge.json, subPath: bridge.json, readOnly: true}
         - name: router-client
           image: {{ .Values.images.web | quote }}
@@ -195,6 +191,8 @@ spec:
             - {name: gateway, mountPath: /opt/olares, readOnly: true}
             - {name: private-config, mountPath: /run/rerun/web.env, subPath: web.env, readOnly: true}
       volumes:
+        - name: files
+          persistentVolumeClaim: {claimName: rerun-files}
         - name: private-config
           emptyDir: {medium: Memory}
         - name: gateway

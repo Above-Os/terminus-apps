@@ -26,7 +26,6 @@
 
 {{- define "rerun.clientKeys" -}}
 {{- $env := .Values.olaresEnv | default dict -}}
-SUPABASE_PUBLISHABLE_KEY: {{ get $env "SUPABASE_PUBLISHABLE_KEY" | b64enc | quote }}
 SUPABASE_SECRET_KEY: {{ get $env "SUPABASE_SECRET_KEY" | b64enc | quote }}
 {{- end -}}
 
