@@ -1,0 +1,190 @@
+{{- /*
+The audio models Note runs itself (values builtinModels). Each runs in a pod of
+its own: an init container that clears what the last run derived, llm-init
+(Model Console, ENGINE_KIND=audio), which downloads the model and serves /v1
+on :8090, and the engine. llm-init always proxies to http://audio-engine:8000,
+so the pod resolves that name to itself and four engines can share the
+namespace. The server reaches each at <name>-svc:8090 (note.builtinModels).
+The GPU of a consumer (moss, aligner), Intel device nodes included, is added
+to the engine container by the platform (HAMi) at admission, from the mode
+chosen at install: nothing here requests or mounts one.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: note-model-wrappers
+  namespace: {{ .Release.Namespace }}
+data:
+  # Wait for the helpers llm-init publishes into the run directory and for
+  # the model to be downloaded, then run the engine under supervise_engine
+  # so Model Console can relaunch it without restarting the pod.
+  engine.sh: |
+    #!/bin/sh
+    set -eu
+    _wc=0
+    _copy=$(mktemp "${TMPDIR:-/tmp}/llm-common.XXXXXX")
+    while ! cp "$WRAPPER_COMMON" "$_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    . "$_copy"
+    rm -f "$_copy"
+    unset _wc _copy
+
+    wait_for_sentinel
+
+    export HF_HUB_OFFLINE=1
+    export PYTHONUNBUFFERED=1
+
+    run_audio() {
+        log "starting engine offline (audio-python -m wrapper.app)"
+        exec audio-python -m wrapper.app "$@"
+    }
+
+    supervise_engine run_audio "$@"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: moss
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: moss
+spec:
+  replicas: {{ .Values.workloads.moss.replicaCount }}
+  selector:
+    matchLabels:
+      note.model: moss
+  # The run directory and the engine's GPU are not shared with a second pod.
+  strategy:
+    type: Recreate
+  template:
+    {{- include "note.modelPod" (dict "root" $ "name" "moss") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: moss-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: moss
+spec:
+  selector:
+    note.model: moss
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aligner
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: aligner
+spec:
+  replicas: {{ .Values.workloads.aligner.replicaCount }}
+  selector:
+    matchLabels:
+      note.model: aligner
+  # The run directory and the engine's GPU are not shared with a second pod.
+  strategy:
+    type: Recreate
+  template:
+    {{- include "note.modelPod" (dict "root" $ "name" "aligner") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aligner-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: aligner
+spec:
+  selector:
+    note.model: aligner
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vad
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: vad
+spec:
+  replicas: {{ .Values.workloads.vad.replicaCount }}
+  selector:
+    matchLabels:
+      note.model: vad
+  # The run directory and the engine's GPU are not shared with a second pod.
+  strategy:
+    type: Recreate
+  template:
+    {{- include "note.modelPod" (dict "root" $ "name" "vad") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vad-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: vad
+spec:
+  selector:
+    note.model: vad
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: embed
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: embed
+spec:
+  replicas: {{ .Values.workloads.embed.replicaCount }}
+  selector:
+    matchLabels:
+      note.model: embed
+  # The run directory and the engine's GPU are not shared with a second pod.
+  strategy:
+    type: Recreate
+  template:
+    {{- include "note.modelPod" (dict "root" $ "name" "embed") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: embed-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: embed
+spec:
+  selector:
+    note.model: embed
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090

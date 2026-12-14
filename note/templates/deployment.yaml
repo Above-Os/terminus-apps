@@ -35,27 +35,6 @@ spec:
         supplementalGroups:
           - {{ .Values.capture.usb.audioGroup }}
         {{- end }}
-      initContainers:
-        # Olares grants the appData mount but does not hand over ownership of
-        # it, and kubelet creates a missing subPath as root. Each directory is
-        # chowned on its own: recursing has been observed to fail on
-        # subdirectories the app already created as uid 1000, which leaves the
-        # pod stuck initializing on upgrade.
-        - name: init-permissions
-          image: beclab/aboveos-busybox:1.37.0
-          securityContext:
-            runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -eu
-              for d in /data /data/meetings; do
-                mkdir -p "$d" && chown 1000:1000 "$d"
-              done
-          volumeMounts:
-            - name: app-data
-              mountPath: /data
       containers:
         - name: note
           image: {{ .Values.image }}
@@ -85,10 +64,6 @@ spec:
             # are no sound cards to look for.
             - name: NOTE_CAPTURE_USB
               value: {{ .Values.capture.usb.enabled | quote }}
-            {{- end }}
-            {{- if .Values.capture.bluetooth.enabled }}
-            - name: NOTE_CAPTURE_PULSE_SERVER
-              value: unix:/run/host-pulse/native
             {{- end }}
             {{- if .Values.devTools.perf.enabled }}
             # Development performance records: on only in a preview
@@ -133,6 +108,10 @@ spec:
               value: "http://3a77b15d.shared.olares.com/v1"
             - name: OLARES_APP_ID
               value: {{ .Values.appId | quote }}
+            # The transcription models this chart runs (templates/models.yaml),
+            # called directly rather than through Router.
+            - name: NOTE_BUILTIN_MODELS
+              value: {{ include "note.builtinModels" . | quote }}
             - name: NOTE_CATALOG_EVENTS_NATS_URL
               value: {{ printf "nats://nats.user-system-%s:4222" .Values.bfl.username | quote }}
             - name: NOTE_CATALOG_EVENTS_NATS_USER
@@ -202,69 +181,6 @@ spec:
             - name: sound
               mountPath: /dev/snd
             {{- end }}
-            {{- if .Values.capture.bluetooth.enabled }}
-            # The relay's socket, not the host's: see pulse-relay below.
-            - name: pulse-relay
-              mountPath: /run/host-pulse
-              readOnly: true
-            {{- end }}
-        {{- if .Values.capture.bluetooth.enabled }}
-        # Carries Note's pulse connections to the host's sound server. Note
-        # has to run as 1000, the uid Olares fixes for apps and owns the
-        # userspace volumes with; the sound server runs as the user the box
-        # was installed with (1000 on some boxes, 1001 on the Ubuntu images
-        # with a desktop) and listens in /run/user/<uid>/pulse, which libpulse
-        # sets back to 0700 whenever that user starts a client, so opening it
-        # from the host does not hold. Root with DAC_OVERRIDE enters it
-        # whatever its mode. This is how the platform's own Bluetooth sidecar
-        # re-exposes the system bus (app-service injectBluetooth). It is Note's
-        # own binary, so the image is the one already trusted to run as root.
-        # The relay finds the socket again for every connection, so a sound
-        # server that starts after Note, or restarts, needs no restart here.
-        - name: pulse-relay
-          image: {{ .Values.image }}
-          imagePullPolicy: {{ .Values.imagePullPolicy }}
-          args:
-            - pulse-relay
-            - -listen
-            - /run/pulse-relay/native
-            - -root
-            - /host
-          securityContext:
-            runAsUser: 0
-            privileged: false
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            # DAC_OVERRIDE alone: entering the 0700 directory and connecting
-            # to the socket are permission checks it covers. The relay's own
-            # socket is created 0666 in a directory kubelet makes 0777, so
-            # neither CHOWN nor FOWNER is needed.
-            capabilities:
-              drop:
-                - ALL
-              add:
-                - DAC_OVERRIDE
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: pulse-relay
-              mountPath: /run/pulse-relay
-            - name: host-olares-audio
-              mountPath: /host/run/olares-audio
-              readOnly: true
-            # HostToContainer: /run/user/<uid> is a tmpfs of its own, mounted
-            # when the user's session starts; a session that starts after Note,
-            # or comes back, shows up here only if host mounts propagate.
-            - name: host-run-user
-              mountPath: /host/run/user
-              readOnly: true
-              mountPropagation: HostToContainer
-        {{- end }}
       volumes:
         - name: app-data
           hostPath:
@@ -281,27 +197,6 @@ spec:
         - name: sound
           hostPath:
             path: /dev/snd
-            type: DirectoryOrCreate
-        {{- end }}
-        {{- if .Values.capture.bluetooth.enabled }}
-        # Where the relay listens and Note connects.
-        - name: pulse-relay
-          emptyDir: {}
-        # A host can link /run/olares-audio/pulse to the pulse directory of
-        # whichever user runs the sound server, so one package fits every box;
-        # the relay reads the link and connects under /run/user. Without the
-        # link it takes the one pulse socket under /run/user. The directories,
-        # not the socket: the server recreates the socket when the user's
-        # session restarts, and a mounted file would go stale. OrCreate, so a
-        # box without a sound server still starts Note; it just lists no
-        # Bluetooth devices.
-        - name: host-olares-audio
-          hostPath:
-            path: /run/olares-audio
-            type: DirectoryOrCreate
-        - name: host-run-user
-          hostPath:
-            path: /run/user
             type: DirectoryOrCreate
         {{- end }}
 ---

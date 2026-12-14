@@ -1,4 +1,4 @@
-image: docker.io/beclab/note:0.6.21
+image: docker.io/beclab/note:0.7.0
 imagePullPolicy: IfNotPresent
 
 # What Router's usage names this app by; the manifest's appid.
@@ -28,6 +28,7 @@ postgres:
 
 userspace:
   appData: /tmp/note
+  appCommon: /tmp/note-common
 
 # Recording from devices plugged into or paired with the box: two switches,
 # side by side. USB is off by default, Bluetooth on. With neither, Note
@@ -41,20 +42,11 @@ capture:
   usb:
     enabled: false
     audioGroup: 29
-  # Bluetooth headsets and speakerphones that can take calls. Pairing from the
-  # record dialog talks to BlueZ through the proxy Olares injects into a
-  # workload whose manifest allows the bluetooth capability, read from
-  # DBUS_SYSTEM_BUS_ADDRESS. Audio goes through the host's sound server
-  # (PipeWire, or PulseAudio on older hosts), not /dev/snd, so Note itself
-  # needs no privilege: a root sidecar, pulse-relay, reaches it through
-  # /run/olares-audio/pulse and /run/user. PipeWire takes the relay's
-  # connections; PulseAudio itself refuses them, since it authenticates a
-  # client by credentials or cookie and the relay passes neither. Which user
-  # runs the sound server is the host's business, not this chart's.
-  # On by default: a package installed from the market cannot have its values
-  # changed, so off would leave every such install without Bluetooth for
-  # good, while a host without the proxy or a sound server only lists no
-  # devices (the mounts are DirectoryOrCreate).
+  # Bluetooth headsets and speakerphones that can take calls. The device
+  # comes from the device.bluetooth option of the note workload in
+  # OlaresManifest.yaml: Olares injects the BlueZ proxy, read from
+  # DBUS_SYSTEM_BUS_ADDRESS. On by default: a package installed from the
+  # market cannot have its values changed.
   bluetooth:
     enabled: true
 
@@ -86,6 +78,88 @@ workloads:
   note:
     # Must stay 1; the chart refuses anything else (templates/deployment.yaml).
     replicaCount: 1
+  moss:
+    replicaCount: 1
+  aligner:
+    replicaCount: 1
+  vad:
+    replicaCount: 1
+  embed:
+    replicaCount: 1
+
+# The audio models Note runs itself (templates/models.yaml), each in a pod of
+# its own with a Model Console (llm-init) in front of its engine. Keys are
+# workload names: moss and aligner are the GPU consumers of OlaresManifest's
+# workloadOptions, and images is keyed by the mode chosen for each at install;
+# a model with only a cpu image is not a consumer. Translation and the chat
+# model are not here: they are applications of their own, reached through
+# Router.
+modelConsole:
+  image: docker.io/beclab/llm-init:v1.7.21
+builtinModels:
+  moss:
+    id: Note/OpenMOSS-Team/MOSS-Transcribe-Diarize
+    name: MOSS-Transcribe-Diarize
+    model: OpenMOSS-Team/MOSS-Transcribe-Diarize
+    # The model, then the DFlash2 draft NVIDIA decodes speculatively with
+    # (Intel Arc ignores it).
+    source: "hf://OpenMOSS-Team/MOSS-Transcribe-Diarize,hf://wilsonzheng0327/MOSS-Transcribe-Diarize-dflash2 --revision 201410d4b9c89e86d97af160658766206959ad40"
+    supports: [stt, diar]
+    images:
+      nvidia: docker.io/beclab/audio-diarasr-sgl:v1.1.47
+      intel-gpu: docker.io/beclab/audio-diarasr-sgl-xpu:v1.1.47
+    # Sizes the KV cache for the longest recording the engine accepts; a
+    # larger value needs more than requiredGPUMemory.
+    engineArgs: "--max-audio-seconds 1800"
+    maxConcurrency: 1
+    requiredGPUMemory: 16Gi
+    shm: 1Gi
+    # Under HAMi time slicing the driver can move the whole GPU quota into
+    # host memory charged to this container: the limit covers the quota plus
+    # the ~6Gi the processes use.
+    resources:
+      requests: {cpu: 500m, memory: 5Gi}
+      limits: {cpu: "6", memory: 24Gi}
+  aligner:
+    id: Note/Qwen/Qwen3-ForcedAligner-0.6B
+    name: Qwen3 Forced Aligner
+    model: Qwen/Qwen3-ForcedAligner-0.6B
+    source: hf://Qwen/Qwen3-ForcedAligner-0.6B
+    supports: [align]
+    images:
+      nvidia: docker.io/beclab/audio-qwen:v1.1.46
+      intel: docker.io/beclab/audio-qwen-ov:v1.1.29
+      intel-gpu: docker.io/beclab/audio-qwen-ov:v1.1.29
+    engineArgs: ""
+    requiredGPUMemory: 4Gi
+    shm: 2Gi
+    resources:
+      requests: {cpu: 500m, memory: 2Gi}
+      limits: {cpu: "4", memory: 16Gi}
+  vad:
+    id: Note/onnx-community/silero-vad
+    name: Silero VAD V5
+    model: onnx-community/silero-vad
+    source: hf://onnx-community/silero-vad
+    supports: [vad]
+    images:
+      cpu: docker.io/beclab/audio-pyannote:v1.1.24
+    engineArgs: ""
+    resources:
+      requests: {cpu: 200m, memory: 512Mi}
+      limits: {cpu: "2", memory: 2Gi}
+  embed:
+    id: Note/pyannote/embedding
+    name: Pyannote Embedding
+    model: pyannote/embedding
+    source: hf://beclab/embedding
+    supports: [speaker_embed]
+    images:
+      cpu: docker.io/beclab/audio-pyannote:v1.1.24
+    engineArgs: ""
+    resources:
+      requests: {cpu: 200m, memory: 512Mi}
+      limits: {cpu: "2", memory: 4Gi}
 
 # One GPU consumer, because Olares time-slices the accelerator across the
 # audio model applications: a second concurrent stage would contend for VRAM
