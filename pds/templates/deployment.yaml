@@ -25,53 +25,16 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-      - name: migrate-appcache-to-appdata
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 1000
-        command: ["sh", "-c"]
-        args:
-          - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_done"
-            IN_PROGRESS="${DEST}/.migration_from_appcache_in_progress"
-
-            if [ -f "$MARKER" ]; then
-              echo "[migrate] marker present, skip."
-              exit 0
-            fi
-
-            if [ ! -f "$IN_PROGRESS" ] && [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/pds -> appData/pds..."
-              : > "$IN_PROGRESS"
-              cp -RP "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              rm -f "$IN_PROGRESS"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
-        volumeMounts:
-          - name: pdsdata-legacy
-            mountPath: /old-data
-            readOnly: true
-          - name: pdsdata
-            mountPath: /new-data
       - name: create-data-directories
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         imagePullPolicy: IfNotPresent
         securityContext:
           runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
           - sh
           - '-c'
@@ -168,10 +131,6 @@ spec:
           path: '{{ .Values.userspace.appData }}/pds'
           type: DirectoryOrCreate
         name: pdsdata
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}/pds'
-          type: DirectoryOrCreate
-        name: pdsdata-legacy
 ---
 apiVersion: v1
 kind: Service
