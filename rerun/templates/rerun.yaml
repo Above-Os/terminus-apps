@@ -152,15 +152,7 @@ spec:
             - {name: gateway, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf}
         - name: rerun
           image: {{ .Values.images.web | quote }}
-          command:
-            - sh
-            - -ec
-            - |
-              set -a
-              . /run/rerun/web.env
-              node -e "async function ready(){for(let i=0;i<90;i++){try{if((await fetch('http://127.0.0.1:9999/health')).ok)return}catch{} await new Promise(r=>setTimeout(r,1000))}throw Error('Workspace Auth did not start')}ready()"
-              node configure.mjs
-              exec node server.js
+          command: ["/opt/rerun/web-start.sh"]
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -176,14 +168,12 @@ spec:
             - {name: NEXT_PUBLIC_APP_URL, value: "https://{{ .Values.domain.rerun }}"}
             - name: NEXT_PUBLIC_SUPABASE_URL
               value: "https://{{ .Values.domain.rerun }}"
-            - {name: NODE_OPTIONS, value: "--require=/opt/olares/server-fetch.cjs"}
             - {name: SUPABASE_INTERNAL_URL, value: "http://127.0.0.1:8080"}
             - {name: FOREMAN_HUB_TOKEN_REQUIRED, value: "1"}
             - {name: RERUN_ENGINE_URL, value: "http://engine:3000"}
             - {name: RERUN_ENGINE_BROWSER_URL, value: "https://{{ .Values.domain.engine }}"}
           resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {cpu: "1", memory: 2Gi}}
           volumeMounts:
-            - {name: gateway, mountPath: /opt/olares/server-fetch.cjs, subPath: server-fetch.cjs, readOnly: true}
             - {name: private-config, mountPath: /run/rerun/web.env, subPath: web.env, readOnly: true}
       volumes:
         - name: files
