@@ -21,6 +21,18 @@ spec:
       annotations:
         config.linkerd.io/skip-outbound-ports: "4222"
     spec:
+      initContainers:
+        - name: init-speech-storage
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 0
+          command: ["sh", "-ec", "mkdir -p /data/speech-settlements && chmod 700 /data/speech-settlements && chown 1000:1000 /data/speech-settlements"]
+          volumeMounts:
+            - name: router-data
+              mountPath: /data/speech-settlements
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: router-frontend
           image: docker.io/beclab/router-frontend@sha256:6922f290a7d95ebfcbb5771da93dd676ee4f5efbe204172952c8458e9b854d70
@@ -64,7 +76,7 @@ spec:
           ports:
             - containerPort: 80
         - name: router-backend
-          image: docker.io/beclab/router@sha256:16142d19340577424d55d7c68e9c731e1a2e92c06b563ee4a08ff2cd436d18f7
+          image: docker.io/beclab/router@sha256:86495f85351819f97e10b26a8e4079b6f8556f881c6f17d7cb27df32616ddb9a
           imagePullPolicy: IfNotPresent
           env:
             - name: PGID
@@ -73,6 +85,8 @@ spec:
               value: "1000"
             - name: TZ
               value: Etc/UTC
+            - name: LLM_GATEWAY_SPEECH_JOURNAL
+              value: /data/speech-settlements
             - name: LLM_GATEWAY_CONFIG
               value: "/configs/config.yaml"
             - name: LLM_GATEWAY_CRYPTO_ENCRYPTION_KEY
@@ -97,10 +111,16 @@ spec:
               containerPort: 8080
               protocol: TCP
           volumeMounts:
+            - name: router-data
+              mountPath: /data/speech-settlements
             - name: init-config
               mountPath: /configs/config.yaml
               subPath: config.yaml
       volumes:
+        - name: router-data
+          hostPath:
+            path: {{ printf "%s/speech-settlements" .Values.userspace.appData | quote }}
+            type: DirectoryOrCreate
         - name: init-config
           configMap:
             name: config
