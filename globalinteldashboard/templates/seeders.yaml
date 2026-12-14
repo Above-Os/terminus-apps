@@ -15,6 +15,7 @@ spec:
       labels:
         app: seeders
       annotations:
+        checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
@@ -41,9 +42,17 @@ spec:
           value: {{ .Values.seeders.intervalSeconds | quote }}
         - name: SEED_TIMEOUT
           value: {{ .Values.seeders.timeoutSeconds | quote }}
-        envFrom:
-        - secretRef:
-            name: worldmonitor-env
+        {{- $keys := list "LLM_API_URL" "LLM_API_KEY" "LLM_MODEL" "OPENROUTER_API_KEY" "AISSTREAM_API_KEY" "FINNHUB_API_KEY" "FRED_API_KEY" "EIA_API_KEY" "NASA_FIRMS_API_KEY" "ACLED_EMAIL" "ACLED_PASSWORD" "CLOUDFLARE_API_TOKEN" }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        {{- $keys = concat $keys (list "OLLAMA_API_URL" "OLLAMA_MODEL" "OLLAMA_API_KEY") }}
+        {{- end }}
+        {{- range $keys }}
+        - name: {{ . }}
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: {{ . }}
+        {{- end }}
         resources:
           requests:
             cpu: 50m

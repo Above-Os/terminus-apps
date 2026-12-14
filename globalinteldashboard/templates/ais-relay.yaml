@@ -15,6 +15,7 @@ spec:
       labels:
         app: ais-relay
       annotations:
+        checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
@@ -52,9 +53,17 @@ spec:
           value: http://worldmonitor:8080
         - name: MARKET_YAHOO_REFRESH_INTERVAL_MS
           value: "900000"
-        envFrom:
-        - secretRef:
-            name: worldmonitor-env
+        {{- $keys := list "LLM_API_URL" "LLM_API_KEY" "LLM_MODEL" "OPENROUTER_API_KEY" "AISSTREAM_API_KEY" "FINNHUB_API_KEY" }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        {{- $keys = concat $keys (list "OLLAMA_API_URL" "OLLAMA_MODEL" "OLLAMA_API_KEY") }}
+        {{- end }}
+        {{- range $keys }}
+        - name: {{ . }}
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: {{ . }}
+        {{- end }}
         readinessProbe:
           httpGet:
             path: /health
