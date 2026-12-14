@@ -1,3 +1,4 @@
+import { onShutdown } from './shutdown.mjs'
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {storageHandler} from './storage.mjs';
@@ -15,4 +16,5 @@ const server=createServer((req,res)=>{
   });
 });
 await realtime(server,c);
+onShutdown(server);
 server.listen(3102,'127.0.0.1');

@@ -1,3 +1,4 @@
+import { onShutdown } from './shutdown.mjs'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -12,7 +13,7 @@ function error(res, status, message) {
   res.end(JSON.stringify({ error: { message } }))
 }
 
-createServer(async (req, res) => {
+const server = createServer(async (req, res) => {
   const cancel = new AbortController()
   res.on('close', () => cancel.abort())
   try {
@@ -57,4 +58,6 @@ createServer(async (req, res) => {
     if (res.headersSent) res.destroy()
     else error(res, 502, 'Rerun could not reach its engine authorization service or Olares Router')
   }
-}).listen(3103, '127.0.0.1')
+})
+onShutdown(server)
+server.listen(3103, '127.0.0.1')
