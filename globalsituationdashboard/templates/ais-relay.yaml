@@ -23,9 +23,43 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
+      {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+      volumes:
+      - name: adapted
+        emptyDir: {}
+      initContainers:
+      - name: prepare-router
+        image: {{ .Values.images.aisRelay }}
+        securityContext:
+          runAsUser: 1000
+          runAsNonRoot: true
+        command:
+        - node
+        - -e
+        - |
+{{ include "worldmonitor.prepareRouter" . | indent 10 }}
+        - "/app/scripts/ais-relay.cjs"
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        volumeMounts:
+        - name: adapted
+          mountPath: /adapted
+      {{- end }}
       containers:
       - name: ais-relay
         image: {{ .Values.images.aisRelay }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        volumeMounts:
+        - name: adapted
+          mountPath: "/app/scripts/ais-relay.cjs"
+          subPath: entry
+          readOnly: true
+        {{- end }}
         ports:
         - containerPort: 3004
         envFrom:

@@ -19,9 +19,43 @@ spec:
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
+      {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+      volumes:
+      - name: adapted
+        emptyDir: {}
+      initContainers:
+      - name: prepare-router
+        image: {{ .Values.images.worldmonitor }}
+        securityContext:
+          runAsUser: 101
+          runAsNonRoot: true
+        command:
+        - node
+        - -e
+        - |
+{{ include "worldmonitor.prepareRouter" . | indent 10 }}
+        - "/app/api/news/v1/[rpc].js"
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        volumeMounts:
+        - name: adapted
+          mountPath: /adapted
+      {{- end }}
       containers:
       - name: worldmonitor
         image: {{ .Values.images.worldmonitor }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        volumeMounts:
+        - name: adapted
+          mountPath: "/app/api/news/v1/[rpc].js"
+          subPath: entry
+          readOnly: true
+        {{- end }}
         ports:
         - containerPort: 8080
         env:
