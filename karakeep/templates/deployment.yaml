@@ -38,6 +38,109 @@ spec:
       labels:
         io.kompose.service: karakeep
     spec:
+      initContainers:
+      - name: migrate-legacy-data
+        image: "docker.io/beclab/karakeep-app-karakeep:0.35.0"
+        imagePullPolicy: IfNotPresent
+        command: ["node", "-e"]
+        args:
+          - |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const {createHash} = require('node:crypto');
+            const Database = require('/db_migrations/node_modules/better-sqlite3');
+            const root = '/var/lib/karakeep';
+            const data = path.join(root, 'data');
+            const work = path.join(root, '.karakeep-uid1000');
+            const original = path.join(work, 'original');
+            const stage = path.join(work, 'staging');
+            const stat = p => fs.lstatSync(p, {throwIfNoEntry: false});
+            function directory(p) {
+              const st = stat(p);
+              if (st && !st.isDirectory()) throw Error('Expected directory: ' + p);
+              return !!st;
+            }
+            function digest(file) {
+              const h = createHash('sha256');
+              const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+              try {
+                let n;
+                const buf = Buffer.allocUnsafe(256 * 1024);
+                while ((n = fs.readSync(fd, buf, 0, buf.length, null))) h.update(buf.subarray(0, n));
+                return h.digest('hex');
+              } finally { fs.closeSync(fd); }
+            }
+            function copy(src, dst) {
+              fs.mkdirSync(dst, {mode: 0o750});
+              for (const entry of fs.readdirSync(src, {withFileTypes:true})) {
+                const from = path.join(src, entry.name);
+                const to = path.join(dst, entry.name);
+                if (entry.isDirectory()) copy(from, to);
+                else if (entry.isFile()) {
+                  fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+                  fs.chmodSync(to, 0o600);
+                  if (digest(from) !== digest(to)) throw Error('Copy mismatch: ' + from);
+                } else throw Error('Unsupported legacy entry: ' + from);
+              }
+            }
+            function validate() {
+              for (const name of ['db.db','queue.db']) {
+                const file = path.join(stage, name);
+                if (!stat(file)) continue;
+                const db = new Database(file, {readonly:true, fileMustExist:true});
+                try {
+                  if (db.pragma('integrity_check',{simple:true}) !== 'ok') throw Error('Invalid database: ' + name);
+                  if (name === 'db.db' && db.pragma('table_info("user")').some(c => c.name === 'salt') &&
+                      db.prepare('SELECT 1 FROM user GROUP BY lower(email) HAVING count(*) > 1 LIMIT 1').get())
+                    throw Error('Resolve case-insensitive email conflicts on the previous version first');
+                } finally { db.close(); }
+              }
+            }
+            // Recreate stops the old writers. Never merge an incomplete copy into live data.
+            function prepare() {
+              const populated = directory(data) && fs.readdirSync(data).length > 0;
+              const saved = directory(work) && directory(original);
+              if (saved) {
+                if (populated && !stat(stage)) return;
+                if (populated || !directory(stage)) throw Error('Ambiguous migration state. Inspect the original and staging directories');
+                // Only the first rename succeeded. Finish publishing the verified copy.
+                validate();
+                fs.renameSync(stage, data);
+                return;
+              }
+              if (!populated) return;
+              const legacy = fs.readdirSync(data).some(name => {
+                const st = fs.lstatSync(path.join(data, name));
+                if (st.isSymbolicLink()) throw Error('Unexpected symlink in data');
+                return st.uid !== 1000;
+              });
+              if (!legacy) return;
+              if (!directory(work)) fs.mkdirSync(work, {mode:0o700});
+              if (directory(stage)) fs.rmSync(stage, {recursive:true});
+              copy(data, stage);
+              validate();
+              fs.renameSync(data, original);
+              fs.renameSync(stage, data);
+              console.log('Legacy data copied and verified. Original retained in .karakeep-uid1000/original');
+            }
+            prepare();
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+          - name: app-data
+            mountPath: /var/lib/karakeep
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 1000m
+            memory: 512Mi
       containers:
       - name: karakeep
         image: "docker.io/beclab/karakeep-app-karakeep:0.35.0"
