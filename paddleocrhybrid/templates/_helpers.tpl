@@ -36,9 +36,9 @@
 {{- else if eq $gpuType "intel-gpu" -}}
 {{- $images.intelGpu | default "docker.io/beclab/ggml-org-llama.cpp:server-intel-b10752" -}}
 {{- else if eq $gpuType "nvidia-gb10" -}}
-{{- $images.nvidiaGb10 | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10143" -}}
+{{- $images.nvidiaGb10 | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10752" -}}
 {{- else -}}
-{{- $images.nvidia | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10143" -}}
+{{- $images.nvidia | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10752" -}}
 {{- end -}}
 {{- end -}}
 {{- define "paddleocrhybrid.layoutImage" -}}docker.io/beclab/ocr-layout:v0.0.1-onnx-cpu{{- end -}}
