@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-rest
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: redis-rest
+spec:
+  replicas: {{ (index .Values.workloads "redis-rest").replicaCount }}
+  selector:
+    matchLabels:
+      app: redis-rest
+  template:
+    metadata:
+      labels:
+        app: redis-rest
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+      - name: redis-rest
+        image: {{ .Values.images.redisRest }}
+        ports:
+        - containerPort: 8079
+        env:
+        # The image defaults to port 80, which uid 1000 cannot bind here.
+        - name: PORT
+          value: "8079"
+        - name: SRH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: SRH_CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: SRH_CONNECTION_STRING
+        readinessProbe:
+          tcpSocket:
+            port: 8079
+          periodSeconds: 10
+        livenessProbe:
+          tcpSocket:
+            port: 8079
+          initialDelaySeconds: 15
+          periodSeconds: 30
+        # Request bodies are buffered off-heap; the container limit is the only bound.
+        resources:
+          requests:
+            cpu: 20m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-rest
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: redis-rest
+  ports:
+  - name: http
+    port: 8079
+    targetPort: 8079
