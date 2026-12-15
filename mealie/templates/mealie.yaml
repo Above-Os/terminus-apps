@@ -32,37 +32,59 @@ spec:
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["sh", "-c"]
           args:
             - |
-              set -e
+              set -eu
               SOURCE=/old-data
               DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
+              cd "$DEST"
+              marker=.migration_from_appcache_done
+              pending=.migration_from_appcache_pending
+              stage=.migration_from_appcache_staging
+              ready=.migration_from_appcache_ready
+              [ ! -f "$marker" ] || exit 0
+              if [ ! -f "$pending" ]; then
+                existing=$(ls -A .)
+                if [ -n "$existing" ]; then
+                  echo "[migrate] keeping existing appData"
+                  exit 0
+                fi
+                touch "$pending"
               fi
-
-              PENDING="${DEST}/.migration_from_appcache_pending"
-              if [ ! -f "$PENDING" ] && [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
+              # Publish only after a complete copy. Resume publication without recopying.
+              if [ ! -d "$ready" ]; then
+                entries=$(ls -A "$SOURCE")
+                rm -rf "$stage"
+                mkdir "$stage"
+                if [ -n "$entries" ]; then
+                  cp -R "$SOURCE"/. "$stage"/
+                fi
+                for reserved in "$marker" "$pending" "$stage" "$ready"; do
+                  if [ -e "$stage/$reserved" ] || [ -L "$stage/$reserved" ]; then
+                    echo "[migrate] reserved filename in source" >&2
+                    exit 1
+                  fi
+                done
+                mv "$stage" "$ready"
               fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                touch "$PENDING"
-                cp -R "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                rm -f "$PENDING"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              for item in "$ready"/* "$ready"/.[!.]* "$ready"/..?*; do
+                [ -e "$item" ] || [ -L "$item" ] || continue
+                name=${item##*/}
+                if [ -d "$name" ] || [ -L "$name" ]; then
+                  echo "[migrate] conflicting destination, inspect appData before retrying" >&2
+                  exit 1
+                fi
+                mv "$item" "./$name"
+              done
+              rmdir "$ready"
+              mv "$pending" "$marker"
+              echo "[migrate] complete, original appCache unchanged"
           volumeMounts:
             - name: mealie-data-legacy
               mountPath: /old-data
