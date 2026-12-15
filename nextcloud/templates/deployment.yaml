@@ -72,6 +72,15 @@ spec:
                   exit 1
                 fi
               done
+              # Recreate has stopped the previous entrypoint. Only discard an unwritable regular lock.
+              lock=/var/www/html/nextcloud-init-sync.lock
+              if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+                echo >&2 "Unexpected Nextcloud lock type at $lock"
+                exit 1
+              elif [ -f "$lock" ] && [ ! -w "$lock" ]; then
+                echo "Removing unwritable legacy Nextcloud initialization lock"
+                rm -f -- "$lock"
+              fi
               if [ ! -f /var/www/html/config/config.php ]; then
                 table_count="$(php -r '
                   $dsn = "pgsql:host=" . getenv("POSTGRES_HOST") . ";dbname=" . getenv("POSTGRES_DB");
@@ -292,10 +301,6 @@ spec:
         - name: data
           hostPath:
             path: "{{ .Values.userspace.appData }}/nextcloud/data"
-            type: DirectoryOrCreate
-        - name: config
-          hostPath:
-            path: "{{ .Values.userspace.appData }}/nextcloud/config"
             type: DirectoryOrCreate
         - name: external-storage
           hostPath:
