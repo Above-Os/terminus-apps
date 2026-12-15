@@ -20,8 +20,6 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        fsGroup: 1000
-        fsGroupChangePolicy: OnRootMismatch
       containers:
       - name: surrealdb
         image: "docker.io/surrealdb/surrealdb:v2"
@@ -95,31 +93,13 @@ spec:
         io.kompose.service: opennotebook
     spec:
       initContainers:
-      - name: migrate-legacy-dirs
+      - name: prepare-notebook
         image: "docker.io/lfnovo/open_notebook:1.14.0"
         command:
           - sh
           - '-c'
           - |
             set -e
-            for sub in uploads config; do
-              src="/mnt/legacy/$sub"
-              dst="/app-data-root/$sub"
-              [ -d "$src" ] || continue
-              entries=$(ls -A "$src")
-              [ -n "$entries" ] || continue
-              if [ -d "$dst" ]; then
-                existing=$(ls -A "$dst")
-                [ -z "$existing" ] || continue
-              fi
-              # Copy to a sibling first so a failed copy never looks like a finished migration.
-              stage=$(mktemp -d "/app-data-root/.migrate-$sub.XXXXXX")
-              trap 'rm -rf "$stage"' EXIT
-              cp -R "$src/." "$stage/"
-              [ ! -d "$dst" ] || rmdir "$dst"
-              mv "$stage" "$dst"
-              trap - EXIT
-            done
             cp /app/open_notebook/graphs/source.py /patched/source.py
             python3 << 'PATCH_EOF'
             import pathlib
@@ -182,6 +162,8 @@ spec:
 
             source = Path('/app-data-root/sqlite-db/checkpoints.sqlite')
             target = Path('/checkpoints/checkpoints.sqlite')
+            if source.parent.is_symlink() or any(p.is_symlink() for p in (source, target, Path(str(source)+'-wal'), Path(str(source)+'-journal'))):
+                raise RuntimeError('Unexpected checkpoint symlink')
             if not target.exists() and source.exists():
                 # Recreate stops the previous writer before this init runs. SQLite
                 # recovers the private copy, including any WAL or rollback journal.
@@ -207,13 +189,14 @@ spec:
             mountPath: /patched
           - name: appdata
             mountPath: /app-data-root
-          - name: legacy-uploads
-            mountPath: /mnt/legacy/uploads
-          - name: legacy-config
-            mountPath: /mnt/legacy/config
         imagePullPolicy: IfNotPresent
         securityContext:
           runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       containers:
       - name: opennotebook
         image: "docker.io/lfnovo/open_notebook:1.14.0"
@@ -257,6 +240,14 @@ spec:
           name: patched-module
           subPath: source.py
           readOnly: true
+        # 1.0.17 creates these as root after its last recursive ownership change.
+        # Declare each directory for non-recursive userspace preparation.
+        - mountPath: /app/data/uploads
+          name: appdata
+          subPath: uploads
+        - mountPath: /app/data/podcasts
+          name: appdata
+          subPath: podcasts
         - mountPath: /app/data/sqlite-db
           name: checkpoints
         - mountPath: /app/data
@@ -272,14 +263,6 @@ spec:
           path: '{{ .Values.userspace.appData }}/data'
           type: DirectoryOrCreate
         name: appdata
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}/uploads'
-          type: DirectoryOrCreate
-        name: legacy-uploads
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}/config'
-          type: DirectoryOrCreate
-        name: legacy-config
 ---
 apiVersion: v1
 kind: Service
