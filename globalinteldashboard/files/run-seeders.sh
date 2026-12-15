@@ -22,6 +22,7 @@ missing_input() {
     health-air-quality) test -n "${OPENAQ_API_KEY:-}" || echo OPENAQ_API_KEY ;;
     no2-activity) test -n "${CDSE_CLIENT_ID:-}" && test -n "${CDSE_CLIENT_SECRET:-}" || echo CDSE_CLIENT_ID/CDSE_CLIENT_SECRET ;;
     recovery-import-hhi|recovery-reexport-share) test -n "${COMTRADE_API_KEYS:-}" || echo COMTRADE_API_KEYS ;;
+    ucdp-events) test -n "${UCDP_ACCESS_TOKEN:-}" || echo UCDP_ACCESS_TOKEN ;;
     world-cpi-estat) test -n "${ESTAT_APPID:-}" || echo ESTAT_APPID ;;
   esac
 }
@@ -33,6 +34,9 @@ for file in /app/scripts/seed-*.mjs; do
   case "$name" in
     bundle-resilience-validation) continue ;; # separate weekly validation image
     consumer-prices) reason="manual fallback only" ;;
+    digest-notifications)
+      test -n "${CONVEX_SITE_URL:-${CONVEX_URL:-}}" && test -n "${CONVEX_NOTIFICATION_RELAY_SECRET:-}" &&
+        reason="" || reason="requires Convex notification service" ;;
     investigations) test -n "${CONVEX_SITE_URL:-}" && reason="" || reason="requires Convex worker" ;;
     earthquakes|internet-outages|ioda-connectivity) reason="scheduled by priority-feeds" ;;
     *) reason=$(missing_input "$name") ;;
@@ -53,6 +57,10 @@ for file in /app/scripts/seed-*.mjs; do
   esac
   # Do not print provider responses, request URLs or key values.
   summary=$("$@" 2>&1 | awk '
+    /^FATAL:/ {fatal=1}
+    /country history CII source unavailable/ {cii=1}
+    /country history resilience source unavailable/ {ranking=1}
+    /country history news source unavailable/ {news=1}
     /SKIPPED:|[Ss]kipping/ {skip=1}
     /HTTP 429|Too many requests|rate.limited/ {rate=1}
     /[Tt]imeout|timed out|HTTP [45][0-9][0-9]|fetch failed/ {remote=1}
@@ -60,6 +68,10 @@ for file in /app/scripts/seed-*.mjs; do
     /validation failed|[Mm]issing .*baseline/ {data=1}
     /seed_complete|Verified: data present/ {written=1}
     END {
+      if (fatal) printf " fatal"
+      if (cii) printf " cii-unavailable"
+      if (ranking) printf " ranking-unavailable"
+      if (news) printf " news-unavailable"
       if (rate) printf " rate-limit"
       if (remote) printf " upstream"
       if (config) printf " configuration"
@@ -67,6 +79,10 @@ for file in /app/scripts/seed-*.mjs; do
       if (skip && !written) printf " skipped-inputs"
     }')
   status=$?
+  # Some upstream jobs intentionally exit zero even after a fatal error.
+  case "$summary" in
+    *" fatal"*) if [ "$status" -eq 0 ]; then status=1; fi ;;
+  esac
   if [ "$status" -eq 0 ]; then
     echo "$script OK$summary"
     ok=$((ok+1))
