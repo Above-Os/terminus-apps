@@ -33,6 +33,12 @@ spec:
       containers:
       - name: seeders
         image: {{ .Values.images.seeders }}
+        command:
+        - /bin/sh
+        - -ec
+        - |
+{{ .Files.Get "files/wait-redis.sh" | indent 10 }}
+          exec /app/seeders-loop.sh
         volumeMounts:
         - name: runner
           mountPath: /app/scripts/run-seeders.sh
@@ -98,18 +104,7 @@ spec:
         - -ec
         - |
           cd /app
-          # runSeed exits successfully if Redis is unavailable at startup.
-          # Wait for a real response before starting the refresh timers.
-          until node -e '
-            fetch(process.env.UPSTASH_REDIS_REST_URL, {
-              method: "POST",
-              headers: {Authorization: "Bearer " + process.env.UPSTASH_REDIS_REST_TOKEN},
-              body: JSON.stringify(["PING"]),
-              signal: AbortSignal.timeout(30000)
-            }).then(r => r.json()).then(r => process.exit(r.result === "PONG" ? 0 : 1))
-              .catch(() => process.exit(1))'; do
-            sleep 5
-          done
+{{ .Files.Get "files/wait-redis.sh" | indent 10 }}
           refresh() {
             while :; do
               if timeout -k 15 420 node "scripts/seed-$1.mjs"; then
