@@ -19,12 +19,11 @@ spec:
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
-      {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
       volumes:
       - name: adapted
         emptyDir: {}
       initContainers:
-      - name: prepare-router
+      - name: prepare-web
         image: {{ .Values.images.worldmonitor }}
         securityContext:
           runAsUser: 101
@@ -33,8 +32,23 @@ spec:
         - node
         - -e
         - |
-{{ include "worldmonitor.prepareRouter" . | indent 10 }}
+          // The bundled Redis proxy blocks the Upstash sliding-window Lua
+          // script. Use the pinned server's Redis 7 fixed-window counter
+          // instead of silently losing the operator key limit on every call.
+          const fs = require('node:fs');
+          const mcp = fs.readFileSync('/app/api/mcp.js', 'utf8');
+          const original = 'await rl2.limit(`key:${hashKeySync(context.apiKey)}`)';
+          const counter = 'await fixedWindowLimit("rl:mcp:operator:" + hashKeySync(context.apiKey), MCP_DEFAULT_BURST_PER_MINUTE, 60)';
+          if (mcp.split(original).length !== 2 ||
+              !mcp.includes('async function fixedWindowLimit(key, limit, windowSeconds)'))
+            throw Error('Unexpected MCP rate limiter in upstream image');
+          fs.writeFileSync('/adapted/mcp.js', mcp.replace(original, counter));
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+          {
+{{ include "worldmonitor.prepareRouter" . | indent 12 }}
+          }
         - "/app/api/news/v1/[rpc].js"
+        {{- end }}
         resources:
           requests:
             cpu: 10m
@@ -45,12 +59,15 @@ spec:
         volumeMounts:
         - name: adapted
           mountPath: /adapted
-      {{- end }}
       containers:
       - name: worldmonitor
         image: {{ .Values.images.worldmonitor }}
-        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
         volumeMounts:
+        - name: adapted
+          mountPath: /app/api/mcp.js
+          subPath: mcp.js
+          readOnly: true
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
         - name: adapted
           mountPath: "/app/api/news/v1/[rpc].js"
           subPath: entry
