@@ -422,21 +422,6 @@ data:
     }
 
   # ============================================================================
-  # MIGRATION SCRIPT: sqlite -> postgres database backend
-  # ============================================================================
-  # Mounted at /init-config/migrate_database_to_postgres.py and invoked by the
-  # init-container in deployment.yaml. Idempotently rewrites the `database:`
-  # block in an existing /config/config.yaml (the operator's persisted copy
-  # on the appData hostPath) so chart upgrades flip the backend in place
-  # without losing user-edited fields like `models:`.
-  #
-  # Why python instead of sed/awk: top-level YAML block detection has to
-  # respect indentation, comment lines, and key order. A regex one-liner
-  # gets it wrong on configs that operators have hand-edited, and the
-  # failure mode (silently appending a duplicate `database:` block, then
-  # PyYAML picks one of the two non-deterministically) is hard to debug.
-  # The deer-flow image ships python3.12, so this is free.
-  # ============================================================================
   # MIGRATION SCRIPT: sandbox provider <-> ENABLE_SANDBOX
   # ============================================================================
   # Chart >= 1.0.12: ENABLE_SANDBOX=true (default) -> AioSandboxProvider;
@@ -534,81 +519,6 @@ data:
 
     if __name__ == "__main__":
         sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "/config/config.yaml"))
-  migrate_database_to_postgres.py: |
-    """Rewrite database:/checkpointer: blocks in config.yaml to use postgres.
-
-    Usage: python3 migrate_database_to_postgres.py /path/to/config.yaml
-    """
-    from __future__ import annotations
-
-    import re
-    import sys
-    from pathlib import Path
-
-    POSTGRES_BLOCK = (
-        "\n"
-        "# Auto-injected by init-container (chart >= 1.0.9). The Olares\n"
-        "# `middleware.postgres` provisioner exposes connection details via\n"
-        "# DATABASE_URL (SQLAlchemy + LangGraph checkpointer). To switch\n"
-        "# back to sqlite, remove the postgres middleware block from\n"
-        "# OlaresManifest.yaml and edit this section by hand.\n"
-        "database:\n"
-        "  backend: postgres\n"
-        "  postgres_url: $DATABASE_URL\n"
-    )
-
-
-    def strip_checkpointer_postgres_url(cfg: Path) -> None:
-        """Remove dual-URL leftover from chart < 1.0.7."""
-        text = cfg.read_text(encoding="utf-8")
-        if "checkpointer_postgres_url:" not in text:
-            return
-        lines = [
-            ln for ln in text.splitlines(keepends=True)
-            if "checkpointer_postgres_url:" not in ln
-        ]
-        cfg.write_text("".join(lines), encoding="utf-8")
-        print(f"migrate: removed checkpointer_postgres_url from {cfg}")
-
-    # Match a top-level YAML block whose key is `database` or the legacy
-    # upstream `checkpointer`. The body is any consecutive run of indented
-    # or blank lines following the key. Stops at the next top-level key
-    # (a non-whitespace character at column 0) or end-of-file.
-    BLOCK_RE = re.compile(
-        r"^(?:database|checkpointer):[ \t]*\n(?:[ \t]+[^\n]*\n|[ \t]*\n)*",
-        re.MULTILINE,
-    )
-
-
-    def main(path: str) -> int:
-        cfg = Path(path)
-        if not cfg.exists():
-            print(f"migrate: {cfg} does not exist; nothing to do")
-            return 0
-
-        original = cfg.read_text(encoding="utf-8")
-        # Drop ALL existing database:/checkpointer: blocks. There may be
-        # more than one if a previous chart bug appended duplicates.
-        stripped = BLOCK_RE.sub("", original)
-        # Trim trailing whitespace before re-appending so the final file
-        # is not padded with blank lines after repeated runs.
-        new = stripped.rstrip() + "\n" + POSTGRES_BLOCK
-
-        if new == original:
-            print(f"migrate: {cfg} already on postgres backend; no change")
-            strip_checkpointer_postgres_url(cfg)
-            return 0
-
-        cfg.write_text(new, encoding="utf-8")
-        print(f"migrate: rewrote {cfg} database block -> postgres")
-        strip_checkpointer_postgres_url(cfg)
-        return 0
-
-
-    if __name__ == "__main__":
-        sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "/config/config.yaml"))
-
-  # ============================================================================
   # MIGRATION SCRIPT: legacy ephemeral SQLite -> postgres conversation history
   # ============================================================================
   # Mounted into the *gateway* container at /migrate (see deployment.yaml).

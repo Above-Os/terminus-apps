@@ -73,52 +73,53 @@ spec:
             - |
               set -e
 
-              # Earlier versions ran this init as root, so files written after
-              # its last chown may still be root-owned. Each root-owned file is
-              # replaced by a copy owned by the app user; a root-owned directory
-              # is replaced by a copy and the original, which cannot be emptied,
-              # is kept beside it as *.root-owned-backup. skills_view is a
-              # projection the gateway rebuilds on start, so when it cannot be
-              # copied it is only moved aside.
-              uid=$(id -u)
-              list=/tmp/foreign
-              find /config /data/deer-flow /skills -mindepth 1 -name '*.root-owned-backup*' -prune -o \
-                \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null > "$list" || true
-              while IFS= read -r p; do
-                [ -e "$p" ] || continue
-                [ "$(stat -c %u "$p")" = "$uid" ] && continue
-                tmp="$p.migrating.$$"
-                rm -rf "$tmp"
-                if ! cp -r "$p" "$tmp"; then
-                  rm -rf "$tmp"
-                  if [ "$p" = /data/deer-flow/skills_view ]; then
-                    bak="$p.root-owned-backup"
-                    [ -e "$bak" ] && bak="$bak.$(date +%s)"
-                    if mv "$p" "$bak"; then
-                      echo "migrate-ownership: $p moved to $bak, rebuilt on start"
-                      continue
-                    fi
-                  fi
-                  echo "migrate-ownership: cannot read $p, left as is" >&2
-                  continue
-                fi
-                if [ -d "$p" ]; then
-                  bak="$p.root-owned-backup"
-                  [ -e "$bak" ] && bak="$bak.$(date +%s)"
-                  if mv "$p" "$bak"; then
-                    if mv "$tmp" "$p"; then
-                      echo "migrate-ownership: $p (original kept as $bak)"
-                      continue
-                    fi
-                    mv "$bak" "$p"
-                  fi
-                elif mv -f "$tmp" "$p"; then
-                  echo "migrate-ownership: $p"
-                  continue
-                fi
-                rm -rf "$tmp"
-                echo "migrate-ownership: cannot replace $p, left as is" >&2
-              done < "$list"
+              # 1.0.13 can still leave root-owned files after its last chown.
+              # Never expose partially copied files or leave a gap between directory renames.
+              python3 - <<'PY'
+              import ctypes, os, shutil, stat, tempfile
+              from pathlib import Path
+
+              def prepare(root):
+                  for p in list(root.iterdir()):
+                      if '.root-owned-backup.' in p.name or p.name.endswith('.root-owned-backup'):
+                          continue
+                      info = p.lstat()
+                      if stat.S_ISLNK(info.st_mode):
+                          continue
+                      if info.st_uid == os.getuid():
+                          if stat.S_ISDIR(info.st_mode):
+                              prepare(p)
+                          continue
+                      if stat.S_ISREG(info.st_mode):
+                          with tempfile.TemporaryDirectory(dir=root) as tmp:
+                              dest = Path(tmp) / 'copy'
+                              shutil.copy(p, dest)
+                              dest.chmod((info.st_mode & 0o700) | 0o600)
+                              os.replace(dest, p)
+                      elif stat.S_ISDIR(info.st_mode):
+                          # Keep the original in a unique sibling after an atomic swap.
+                          # Both names must share a parent: moving a root-owned
+                          # directory across parents requires write access to '..'.
+                          dest = Path(tempfile.mkdtemp(prefix='.root-owned-backup.', dir=root))
+                          if p == Path('/data/deer-flow/skills_view'):
+                              # A generated projection, rebuilt on every gateway start.
+                              os.replace(p, dest)
+                              continue
+                          try:
+                              shutil.copytree(p, dest, symlinks=True, copy_function=shutil.copy, dirs_exist_ok=True)
+                              swap = ctypes.CDLL(None, use_errno=True).renameat2
+                              if swap(-100, os.fsencode(dest), -100, os.fsencode(p), 2):
+                                  err = ctypes.get_errno()
+                                  raise OSError(err, os.strerror(err), p)
+                          except OSError:
+                              # Never remove the original after a successful exchange.
+                              if dest.stat().st_uid == os.getuid():
+                                  shutil.rmtree(dest, ignore_errors=True)
+                              raise
+
+              for path in ('/config', '/data/deer-flow', '/skills'):
+                  prepare(Path(path))
+              PY
 
               echo "Initializing DeerFlow 2.0 config..."
 
@@ -127,79 +128,6 @@ spec:
                 cp /init-config/config.yaml /config/config.yaml
               else
                 echo "config.yaml already exists, skipping copy."
-                # Chart 1.0.9: switch the persistence backend on existing
-                # installs from sqlite to postgres. The python migration
-                # script (mounted from the same configmap) surgically
-                # rewrites the `database:` block in place while preserving
-                # every other field (custom `models:` etc.). Done in
-                # python -- not sed/awk -- because top-level YAML block
-                # replacement is fragile w.r.t. indentation, comments,
-                # and key order. Idempotent: re-running on an already
-                # migrated config.yaml is a no-op. The deer-flow image
-                # already ships python3.12, no extra deps needed.
-                python3 /init-config/migrate_database_to_postgres.py /config/config.yaml
-
-                # Chart 1.0.8 additions -- aligns existing config.yaml with
-                # upstream's config.example.yaml v8. Each top-level key is
-                # checked + appended individually so a partial migration
-                # (operator hand-edited some sections, not others) still
-                # gets the missing pieces. All appends are idempotent: if
-                # the key is already present we leave it alone, even if its
-                # value differs from our preferred default.
-                if ! grep -qE '^log_level:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: appending log_level"
-                  printf '\n%s\n' 'log_level: info  # chart 1.0.8: see deerflowv2-init-config' >> /config/config.yaml
-                fi
-                if ! grep -qE '^token_usage:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: appending token_usage"
-                  printf '\n%s\n%s\n' \
-                    '# chart 1.0.8: surface token counts in the workspace UI' \
-                    'token_usage:' \
-                    '  enabled: true' >> /config/config.yaml
-                fi
-                if ! grep -qE '^uploads:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: appending uploads (sourced from env vars)"
-                  printf '\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-                    '# chart 1.0.8: upload limits from deerflowv2-env-config UPLOADS_*' \
-                    'uploads:' \
-                    '  max_files: $UPLOADS_MAX_FILES' \
-                    '  max_file_size: $UPLOADS_MAX_FILE_SIZE' \
-                    '  max_total_size: $UPLOADS_MAX_TOTAL_SIZE' \
-                    '  auto_convert_documents: false' \
-                    '  pdf_converter: auto' >> /config/config.yaml
-                fi
-                if ! grep -qE '^run_events:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: appending run_events (persist traces to sqlite)"
-                  printf '\n%s\n%s\n%s\n%s\n%s\n' \
-                    '# chart 1.0.8: persist message + tool-call traces to sqlite so' \
-                    '# token-usage history and run audit logs survive pod restarts.' \
-                    'run_events:' \
-                    '  backend: db' \
-                    '  max_trace_content: 10240' >> /config/config.yaml
-                fi
-                if ! grep -qE '^circuit_breaker:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: appending circuit_breaker"
-                  printf '\n%s\n%s\n%s\n%s\n' \
-                    '# chart 1.0.8: stop hammering a dying provider after 5 failures' \
-                    'circuit_breaker:' \
-                    '  failure_threshold: 5' \
-                    '  recovery_timeout_sec: 60' >> /config/config.yaml
-                fi
-                # Pin config_version to match upstream config.example.yaml
-                # so deer-flow stops logging the outdated-config warning.
-                if grep -qE '^config_version:' /config/config.yaml; then
-                  sed -i 's/^config_version:.*/config_version: 31/' /config/config.yaml
-                else
-                  printf '\n%s\n' 'config_version: 31  # chart 1.0.7: matches upstream config.example.yaml' >> /config/config.yaml
-                fi
-
-                # Chart 1.0.7 / deer-flow v2.1.1: drop dual checkpointer URL;
-                # gateway embeds LangGraph and uses database.postgres_url only.
-                if grep -qE 'checkpointer_postgres_url:' /config/config.yaml; then
-                  echo "Migrating /config/config.yaml: removing checkpointer_postgres_url"
-                  sed -i '/checkpointer_postgres_url:/d' /config/config.yaml
-                fi
-
               fi
 
               # Chart >= 1.0.12: always apply ENABLE_SANDBOX (default true) so a
@@ -247,12 +175,21 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
         {{- if $enableSandbox }}
         # Copy docker CLI so the gateway can wait on DinD (`docker info`).
         - name: init-docker-cli
           image: docker.io/beclab/docker:29.3.0-dind
           imagePullPolicy: IfNotPresent
           command: ["cp", "/usr/local/bin/docker", "/docker-cli/docker"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources: {}
           volumeMounts:
             - name: docker-cli-bin
