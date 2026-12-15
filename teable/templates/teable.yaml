@@ -37,7 +37,7 @@ spec:
               # directories. uid 1000 cannot chown them, so each top-most
               # foreign directory is replaced by a uid 1000 copy and the
               # original is kept next to it as *.root-owned-backup.
-              find "$assets" -mindepth 1 -xdev -type d -name '*.uid1000-staging' > /tmp/staging
+              find "$assets" -mindepth 1 -xdev -name '*.root-owned-backup' -prune -o -type d -name '*.uid1000-staging' -print -prune > /tmp/staging
               while IFS= read -r staging; do
                 [ -n "$staging" ] || continue
                 directory="${staging%.uid1000-staging}"
@@ -52,23 +52,25 @@ spec:
                 [ -n "$directory" ] || continue
                 backup="$directory.root-owned-backup"
                 staging="$directory.uid1000-staging"
-                if [ -e "$backup" ]; then
-                  echo "Backup already exists, skipping: $directory" >&2
-                  continue
+                if [ -e "$backup" ] || [ -L "$backup" ]; then
+                  echo "Backup already exists, refusing to overwrite: $directory" >&2
+                  exit 1
                 fi
-                need=$(du -sk "$directory" | cut -f1)
+                usage=$(du -sk "$directory")
+                need=${usage%%[[:space:]]*}
                 free=$(df -Pk "$assets" | awk 'NR==2 {print $4}')
                 if [ "$need" -ge "$free" ]; then
                   echo "Not enough free space to migrate $directory (${need}K needed, ${free}K free)" >&2
-                  continue
+                  exit 1
                 fi
                 rm -rf "$staging"
                 mkdir "$staging"
                 if ! cp -dR "$directory/." "$staging/"; then
                   rm -rf "$staging"
                   echo "Could not copy $directory; left unchanged" >&2
-                  continue
+                  exit 1
                 fi
+                chmod u+rwx "$staging"
                 mv "$directory" "$backup"
                 mv "$staging" "$directory"
                 echo "Migrated $directory; original kept at $backup"
@@ -96,6 +98,8 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - mountPath: /app/.assets
               name: teable-data
@@ -104,6 +108,13 @@ spec:
               name: swagger-write
           imagePullPolicy: IfNotPresent
         - name: check-ready
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
