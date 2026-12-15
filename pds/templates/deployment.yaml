@@ -40,10 +40,32 @@ spec:
           - '-c'
           - |
             set -e
-            mkdir -p /app-data-root /app-data-root/blocks
+            cd /app-data-root
+            # Never let an upgrade initialize a blank account store.
+            # A fresh deployment may also render as an upgrade. Check the stores directly.
+            current=$(ls -A .)
+            if [ -z "$current" ]; then
+              legacy=$(ls -A /legacy-cache)
+              if [ -n "$legacy" ]; then
+                echo "Legacy PDS data found without an active database. Keep both directories and ask an administrator to recover the original data." >&2
+                exit 1
+              fi
+            else
+              for db in account.sqlite sequencer.sqlite; do
+                if [ -L "$db" ] || [ ! -f "$db" ] || [ ! -s "$db" ] || [ ! -r "$db" ] || [ ! -w "$db" ] || [ "$(head -c 15 "$db")" != "SQLite format 3" ]; then
+                  echo "PDS data check failed for $db. Keep appData and legacy appCache intact. Ask an administrator to restore the original PDS databases and permissions before restarting." >&2
+                  exit 1
+                fi
+              done
+              echo "PDS existing databases checked"
+            fi
+            mkdir -p blocks
         volumeMounts:
           - name: pdsdata
             mountPath: /app-data-root
+          - name: legacy-cache
+            mountPath: /legacy-cache
+            readOnly: true
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
       containers:
@@ -131,6 +153,10 @@ spec:
           path: '{{ .Values.userspace.appData }}/pds'
           type: DirectoryOrCreate
         name: pdsdata
+      - hostPath:
+          path: '{{ .Values.userspace.appCache }}/pds'
+          type: DirectoryOrCreate
+        name: legacy-cache
 ---
 apiVersion: v1
 kind: Service
