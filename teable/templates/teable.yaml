@@ -29,52 +29,6 @@ spec:
             - |
               set -eu
               assets=/app/.assets
-              if [ "$(stat -c '%u' "$assets")" != 1000 ] || [ ! -w "$assets" ]; then
-                echo "$assets is not writable by uid 1000" >&2
-                exit 1
-              fi
-              # Images before 1.0.23 ran as root and left root-owned upload
-              # directories. uid 1000 cannot chown them, so each top-most
-              # foreign directory is replaced by a uid 1000 copy and the
-              # original is kept next to it as *.root-owned-backup.
-              find "$assets" -mindepth 1 -xdev -name '*.root-owned-backup' -prune -o -type d -name '*.uid1000-staging' -print -prune > /tmp/staging
-              while IFS= read -r staging; do
-                [ -n "$staging" ] || continue
-                directory="${staging%.uid1000-staging}"
-                if [ ! -e "$directory" ] && [ -e "$directory.root-owned-backup" ]; then
-                  mv "$staging" "$directory"
-                  echo "Finished interrupted migration of $directory"
-                fi
-              done < /tmp/staging
-              find "$assets" -mindepth 1 -xdev -name '*.root-owned-backup' -prune -o \
-                -type d ! -user 1000 -print -prune > /tmp/foreign
-              while IFS= read -r directory; do
-                [ -n "$directory" ] || continue
-                backup="$directory.root-owned-backup"
-                staging="$directory.uid1000-staging"
-                if [ -e "$backup" ] || [ -L "$backup" ]; then
-                  echo "Backup already exists, refusing to overwrite: $directory" >&2
-                  exit 1
-                fi
-                usage=$(du -sk "$directory")
-                need=${usage%%[[:space:]]*}
-                free=$(df -Pk "$assets" | awk 'NR==2 {print $4}')
-                if [ "$need" -ge "$free" ]; then
-                  echo "Not enough free space to migrate $directory (${need}K needed, ${free}K free)" >&2
-                  exit 1
-                fi
-                rm -rf "$staging"
-                mkdir "$staging"
-                if ! cp -dR "$directory/." "$staging/"; then
-                  rm -rf "$staging"
-                  echo "Could not copy $directory; left unchanged" >&2
-                  exit 1
-                fi
-                chmod u+rwx "$staging"
-                mv "$directory" "$backup"
-                mv "$staging" "$directory"
-                echo "Migrated $directory; original kept at $backup"
-              done < /tmp/foreign
               for relative in uploads uploads/public uploads/private \
                 uploads/public/plugin uploads/public/avatar uploads/public/form \
                 uploads/public/oauth uploads/public/logo uploads/public/template \
@@ -90,7 +44,10 @@ spec:
                   exit 1
                 fi
                 mkdir -p "$directory"
-                [ -w "$directory" ] || chmod u+rwx "$directory"
+                if [ ! -w "$directory" ] || [ ! -x "$directory" ]; then
+                  echo "Upload directory is not writable by UID 1000: $directory" >&2
+                  exit 1
+                fi
               done
               touch /swagger/openapi.json
           securityContext:
