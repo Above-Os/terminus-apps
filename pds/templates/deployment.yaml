@@ -41,11 +41,14 @@ spec:
           - |
             set -e
             cd /app-data-root
-            # Never let an upgrade initialize a blank account store.
-            # A fresh deployment may also render as an upgrade. Check the stores directly.
-            current=$(ls -A .)
+            # A failed first boot may leave only the empty directory created below.
+            # Never ignore a marker, a symlink, hidden files or legacy data.
+            current=$(find . -mindepth 1 -maxdepth 1 -print)
+            if [ "$current" = "./blocks" ] && [ ! -L blocks ] && [ -d blocks ] && [ -w blocks ] && [ -x blocks ]; then
+              current=$(find ./blocks -mindepth 1 -maxdepth 1 -print)
+            fi
             if [ -z "$current" ]; then
-              legacy=$(ls -A /legacy-cache)
+              legacy=$(find /legacy-cache -mindepth 1 -maxdepth 1 -print)
               if [ -n "$legacy" ]; then
                 echo "Legacy PDS data found without an active database. Keep both directories and ask an administrator to recover the original data." >&2
                 exit 1
