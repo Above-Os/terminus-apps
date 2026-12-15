@@ -415,6 +415,62 @@ data:
       failure_threshold: 5
       recovery_timeout_sec: 60
 
+  migrate_legacy_config.py: |
+    """Keep the legacy chart defaults. This changes configuration, not SQLite history."""
+    import os
+    from pathlib import Path
+    import sys
+    import tempfile
+
+    import yaml
+
+
+    def migrate(path):
+        if path.is_symlink() or not path.is_file():
+            raise SystemExit("Expected a regular config.yaml")
+        original = path.read_bytes()
+        cfg = yaml.safe_load(original)
+        if not isinstance(cfg, dict):
+            raise SystemExit("Expected a mapping in config.yaml")
+        if int(cfg.get("config_version", 0)) > 31:
+            print("Skipping legacy settings for a newer config version")
+            return
+        db = cfg.get("database") or {}
+        if db.get("backend") in (None, "sqlite"):
+            cfg["database"] = {"backend": "postgres", "postgres_url": "$DATABASE_URL"}
+        elif db.get("backend") != "postgres":
+            raise SystemExit("Unsupported database backend. Review config.yaml before upgrading.")
+        cfg.pop("checkpointer", None)
+        cfg.pop("checkpointer_postgres_url", None)
+        cfg["database"].pop("checkpointer_postgres_url", None)
+        cfg["config_version"] = 31
+        cfg.setdefault("log_level", "info")
+        cfg.setdefault("token_usage", {"enabled": True})
+        cfg.setdefault("uploads", {
+            "max_files": "$UPLOADS_MAX_FILES",
+            "max_file_size": "$UPLOADS_MAX_FILE_SIZE",
+            "max_total_size": "$UPLOADS_MAX_TOTAL_SIZE",
+            "auto_convert_documents": False,
+            "pdf_converter": "auto",
+        })
+        cfg.setdefault("run_events", {"backend": "db", "max_trace_content": 10240})
+        cfg.setdefault("circuit_breaker", {"failure_threshold": 5, "recovery_timeout_sec": 60})
+        if cfg == yaml.safe_load(original):
+            return
+        updated = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=4096)
+        if yaml.safe_load(updated) != cfg:
+            raise SystemExit("Could not verify migrated configuration")
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            copy = Path(tmp) / "config.yaml"
+            copy.write_text(updated, encoding="utf-8")
+            copy.chmod(0o600)
+            os.replace(copy, path)
+        print("Applied legacy configuration defaults")
+
+
+    if __name__ == "__main__":
+        migrate(Path(sys.argv[1]))
+
   extensions_config.json: |
     {
       "mcpServers": {},
