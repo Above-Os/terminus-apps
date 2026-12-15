@@ -67,6 +67,8 @@ spec:
           runAsGroup: 1000
           runAsNonRoot: true
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: init-install-dev
         image: "{{ $brewBaseImage }}"
         imagePullPolicy: IfNotPresent
@@ -75,6 +77,8 @@ spec:
           runAsGroup: 1000
           runAsNonRoot: true
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
           - /bin/bash
           - -c
@@ -93,12 +97,24 @@ spec:
             fi
             export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:$PATH"
             export HOMEBREW_PREFIX=/home/linuxbrew/.linuxbrew HOMEBREW_NO_AUTO_UPDATE=1
-            brew trust steipete/tap 2>/dev/null || true
+            export HOME=/paperclip XDG_CONFIG_HOME=/paperclip/.config
+            if ! brew trust --tap steipete/tap; then
+              echo "[init-install-dev] Could not trust steipete/tap. Check Homebrew settings before using this tap." >&2
+            fi
             echo "[init-install-dev] done"
         volumeMounts:
+          - name: data
+            mountPath: /paperclip
           - name: brew-volume
             mountPath: /home/linuxbrew
       - name: wait-for-postgres
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
