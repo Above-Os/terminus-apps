@@ -1,0 +1,78 @@
+#!/bin/sh
+# Invoked by the image's seeders-loop.sh. Keep each full sweep sequential.
+set -u
+set -o pipefail
+cd /app || exit 1
+export UPSTASH_REDIS_REST_TOKEN="${REDIS_TOKEN:?missing Redis token}"
+ok=0 failed=0 skipped=0
+
+# Only gate jobs with a hard requirement. Multi-source jobs and bundles can
+# still publish partial data, so let them run even without every provider.
+missing_input() {
+  case "$1" in
+    bigmac) test -n "${EXA_API_KEY:-}" || echo EXA_API_KEY ;;
+    bls-series|fred-rates|us-cpi|us-interest-rates) test -n "${FRED_API_KEY:-}" || echo FRED_API_KEY ;;
+    cyber-incidents|media-framing) test -n "${OPENROUTER_API_KEY:-}" || echo OPENROUTER_API_KEY ;;
+    defense-patents) test -n "${USPTO_API_KEY:-}" || echo USPTO_API_KEY ;;
+    dtm-displacement) test -n "${DTM_API_KEY:-}" || echo DTM_API_KEY ;;
+    earnings-calendar) test -n "${FINNHUB_API_KEY:-}" || echo FINNHUB_API_KEY ;;
+    eia-petroleum) test -n "${EIA_API_KEY:-}" || echo EIA_API_KEY ;;
+    fire-detections) test -n "${NASA_FIRMS_API_KEY:-}" || echo NASA_FIRMS_API_KEY ;;
+    food-stocks) test -n "${USDA_FAS_PSD_API_KEY:-}" || echo USDA_FAS_PSD_API_KEY ;;
+    health-air-quality) test -n "${OPENAQ_API_KEY:-}" || echo OPENAQ_API_KEY ;;
+    no2-activity) test -n "${CDSE_CLIENT_ID:-}" && test -n "${CDSE_CLIENT_SECRET:-}" || echo CDSE_CLIENT_ID/CDSE_CLIENT_SECRET ;;
+    recovery-import-hhi|recovery-reexport-share) test -n "${COMTRADE_API_KEYS:-}" || echo COMTRADE_API_KEYS ;;
+    world-cpi-estat) test -n "${ESTAT_APPID:-}" || echo ESTAT_APPID ;;
+  esac
+}
+
+for file in /app/scripts/seed-*.mjs; do
+  script=${file##*/}
+  name=${script#seed-}
+  name=${name%.mjs}
+  case "$name" in
+    bundle-resilience-validation) continue ;; # separate weekly validation image
+    consumer-prices) reason="manual fallback only" ;;
+    investigations) test -n "${CONVEX_SITE_URL:-}" && reason="" || reason="requires Convex worker" ;;
+    earthquakes|internet-outages|ioda-connectivity) reason="scheduled by priority-feeds" ;;
+    *) reason=$(missing_input "$name") ;;
+  esac
+  if [ -n "$reason" ]; then
+    echo "$script SKIP ($reason)"
+    skipped=$((skipped+1))
+    continue
+  fi
+
+  # Bundles enforce their own per-section deadlines.
+  set -- node "/app/scripts/$script"
+  case "$name" in
+    bundle-*) ;;
+    *) if [ "${SEED_TIMEOUT:-1800}" -gt 0 ]; then
+         set -- timeout -k 30 "${SEED_TIMEOUT:-1800}" "$@"
+       fi ;;
+  esac
+  # Do not print provider responses, request URLs or key values.
+  summary=$("$@" 2>&1 | awk '
+    /SKIPPED:|[Ss]kipping/ {skip=1}
+    /HTTP 429|Too many requests|rate.limited/ {rate=1}
+    /[Tt]imeout|timed out|HTTP [45][0-9][0-9]|fetch failed/ {remote=1}
+    /not set|CONFIG_ERROR|[Mm]issing .*KEY|required .*key/ {config=1}
+    /validation failed|[Mm]issing .*baseline/ {data=1}
+    /seed_complete|Verified: data present/ {written=1}
+    END {
+      if (rate) printf " rate-limit"
+      if (remote) printf " upstream"
+      if (config) printf " configuration"
+      if (data) printf " inputs"
+      if (skip && !written) printf " skipped-inputs"
+    }')
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "$script OK$summary"
+    ok=$((ok+1))
+  else
+    echo "$script FAIL (exit $status)$summary"
+    failed=$((failed+1))
+  fi
+done
+echo "Done: $ok ok, $skipped skipped, $failed failed"

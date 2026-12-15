@@ -15,6 +15,8 @@ spec:
       labels:
         app: seeders
       annotations:
+        checksum/runner: {{ include (print $.Template.BasePath "/seeder-runner.yaml") . | sha256sum }}
+        checksum/inputs: {{ include (print $.Template.BasePath "/seeder-inputs.yaml") . | sha256sum }}
         checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
@@ -22,10 +24,25 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
+      volumes:
+      - name: runner
+        configMap:
+          name: worldmonitor-runner
+          defaultMode: 0555
       containers:
       - name: seeders
         image: {{ .Values.images.seeders }}
+        volumeMounts:
+        - name: runner
+          mountPath: /app/scripts/run-seeders.sh
+          subPath: run-seeders.sh
+          readOnly: true
+        envFrom:
+        - secretRef:
+            name: worldmonitor-seeder-inputs
         env:
+        - name: API_BASE_URL
+          value: http://worldmonitor:8080
         - name: UPSTASH_REDIS_REST_URL
           value: http://redis-rest:8079
         - name: REDIS_TOKEN
@@ -33,6 +50,11 @@ spec:
             secretKeyRef:
               name: worldmonitor-internal
               key: REDIS_TOKEN
+        - name: WORLDMONITOR_SEED_REFRESH_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_SEED_REFRESH_KEY
         - name: WORLDMONITOR_RELAY_KEY
           valueFrom:
             secretKeyRef:
