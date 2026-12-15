@@ -26,71 +26,6 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-      initContainers:
-        - name: migrate-appcache-to-appdata
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-          command: ["sh", "-c"]
-          args:
-            - |
-              set -eu
-              SOURCE=/old-data
-              DEST=/new-data
-              cd "$DEST"
-              marker=.migration_from_appcache_done
-              pending=.migration_from_appcache_pending
-              stage=.migration_from_appcache_staging
-              ready=.migration_from_appcache_ready
-              [ ! -f "$marker" ] || exit 0
-              if [ ! -f "$pending" ]; then
-                existing=$(ls -A .)
-                if [ -n "$existing" ]; then
-                  echo "[migrate] keeping existing appData"
-                  exit 0
-                fi
-                touch "$pending"
-              fi
-              # Publish only after a complete copy. Resume publication without recopying.
-              if [ ! -d "$ready" ]; then
-                entries=$(ls -A "$SOURCE")
-                rm -rf "$stage"
-                mkdir "$stage"
-                if [ -n "$entries" ]; then
-                  cp -R "$SOURCE"/. "$stage"/
-                fi
-                for reserved in "$marker" "$pending" "$stage" "$ready"; do
-                  if [ -e "$stage/$reserved" ] || [ -L "$stage/$reserved" ]; then
-                    echo "[migrate] reserved filename in source" >&2
-                    exit 1
-                  fi
-                done
-                mv "$stage" "$ready"
-              fi
-              for item in "$ready"/* "$ready"/.[!.]* "$ready"/..?*; do
-                [ -e "$item" ] || [ -L "$item" ] || continue
-                name=${item##*/}
-                if [ -d "$name" ] || [ -L "$name" ]; then
-                  echo "[migrate] conflicting destination, inspect appData before retrying" >&2
-                  exit 1
-                fi
-                mv "$item" "./$name"
-              done
-              rmdir "$ready"
-              mv "$pending" "$marker"
-              echo "[migrate] complete, original appCache unchanged"
-          volumeMounts:
-            - name: mealie-data-legacy
-              mountPath: /old-data
-              readOnly: true
-            - name: mealie-data
-              mountPath: /new-data
       containers:
         - name: mealie
           image: "docker.io/beclab/mealie-recipes-mealie:v3.30.0"
@@ -182,10 +117,6 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: '{{ .Values.userspace.appData }}'
-        - name: mealie-data-legacy
-          hostPath:
-            type: DirectoryOrCreate
-            path: '{{ .Values.userspace.appCache }}'
 
 ---
 apiVersion: v1
