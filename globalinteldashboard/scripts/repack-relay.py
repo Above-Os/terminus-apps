@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build the two-platform AIS relay OCI layout locally. No daemon or push."""
+"""Build the two-platform AIS relay OCI layout locally. No daemon or push.
+
+Run from the chart directory with Python 3.10+ and a new output directory:
+    python scripts/repack-relay.py ../relay-oci --cache ../relay-cache
+"""
 import argparse
 import gzip
 import hashlib
