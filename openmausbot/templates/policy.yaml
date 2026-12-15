@@ -46,7 +46,50 @@ data:
       if (!label) request.headers.delete("authorization");
       return send(request, {redirect: "error"});
     };
+    await import("./lease.mjs");
     await import("/app/dist-server/index.js");
+  lease.mjs: |
+    import {readFileSync,readlinkSync,renameSync} from "node:fs";
+    import {hostname} from "node:os";
+    import {DatabaseSync} from "node:sqlite";
+
+    // Keep one exclusive SQLite connection for the entire server lifetime.
+    // The kernel releases its lock even after SIGKILL. No subprocess is needed.
+    const dir = "/data/.openmausbot";
+    const guard = new DatabaseSync(dir + "/.olares-owner.sqlite");
+    guard.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+    guard.exec("CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)");
+    const previous = guard.prepare("SELECT identity FROM owner WHERE id=1").get();
+
+    // Match the process fields recorded by upstream, including the PID namespace
+    // and start ticks. Never infer death from a changed pod name or lease age.
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    const identity = {
+      pid: process.pid, host: hostname(),
+      boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+      ns: /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1],
+      start: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19])
+    };
+    if (!identity.boot || !identity.ns || !Number.isSafeInteger(identity.start)) {
+      throw Error("Cannot verify OpenMausBot process identity");
+    }
+    const path = dir + "/openmausbot-server.lease";
+    let raw;
+    try { raw = readFileSync(path, "utf8"); }
+    catch (err) { if (err.code !== "ENOENT") throw err; }
+    if (raw !== undefined) {
+      const lease = JSON.parse(raw);
+      const prior = previous && JSON.parse(previous.identity);
+      if (!prior || lease?.version !== 1 || !lease.token ||
+          !Object.keys(identity).every(key => prior[key] != null && prior[key] === lease[key])) {
+        throw Error("Unverified OpenMausBot lease left intact. Check the previous owner before restarting.");
+      }
+      renameSync(path, dir + "/.olares-last-stale.lease");
+      console.info("Recovered the previous OpenMausBot server lease");
+    }
+    guard.prepare("INSERT OR REPLACE INTO owner VALUES (1, ?)").run(JSON.stringify(identity));
+    guard.exec("COMMIT");
+    globalThis[Symbol.for("olares.openmausbot.guard")] = guard;
   config.json: |
     {
       "features": {"browser": false, "sharedComputers": false},
