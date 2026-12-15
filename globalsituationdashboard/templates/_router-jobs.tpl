@@ -1,14 +1,16 @@
 {{- define "worldmonitor.routerJobs" -}}
 const fs = require('node:fs');
 function adapt(job, changes) {
-  const file = 'seed-' + job + '.mjs';
+  const file = (job.startsWith('_') ? '' : 'seed-') + job + '.mjs';
   let source = fs.readFileSync('/app/scripts/' + file, 'utf8');
   for (const [before, after] of changes) {
     if (source.split(before).length !== 2) throw Error('Unexpected provider policy in ' + file);
-    source = source.replace(before, after);
+    source = source.replace(before, () => after);
   }
   fs.writeFileSync('/work/' + file, source);
 }
+{{ include "worldmonitor.publicJobs" . }}
+{{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
 // Use the existing Ollama transport for Router's OpenAI-compatible endpoint.
 // Preserve upstream parsing, evidence validation and cache policies.
 for (const [job, prefix, parallel] of [['cyber-incidents', 'EXTRACTION', 2], ['media-framing', 'FRAMING', 4]]) {
@@ -22,4 +24,5 @@ for (const [job, prefix, parallel] of [['cyber-incidents', 'EXTRACTION', 2], ['m
 adapt('bundle-derived-signals', [
   ["requiredEnv: ['OPENROUTER_API_KEY']", "requiredEnv: ['OLLAMA_API_URL']"],
 ]);
+{{- end }}
 {{- end -}}

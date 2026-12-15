@@ -1,5 +1,8 @@
 {{- $router := eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" -}}
-{{- $jobs := list "cyber-incidents" "media-framing" "bundle-derived-signals" -}}
+{{- $jobs := list "seed-economy" "seed-eia-petroleum" "seed-fuel-prices" "seed-us-cpi" "seed-bls-series" "seed-world-cpi-estat" "seed-bundle-macro" "_regional-energy-source" -}}
+{{- if $router -}}
+{{- $jobs = concat $jobs (list "seed-cyber-incidents" "seed-media-framing" "seed-bundle-derived-signals") -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,13 +35,12 @@ spec:
         configMap:
           name: worldmonitor-runner
           defaultMode: 0555
-      {{- if $router }}
-      - name: router-jobs
+      - name: adapted-jobs
         emptyDir: {}
       # Adapt only the pinned upstream jobs. Fail explicitly on source drift.
       # No model credentials or news data are needed by the init container.
       initContainers:
-      - name: prepare-router-jobs
+      - name: prepare-adapted-jobs
         image: {{ .Values.images.seeders }}
         command:
         - node
@@ -46,7 +48,7 @@ spec:
         - |
 {{ include "worldmonitor.routerJobs" . | indent 10 }}
         volumeMounts:
-        - name: router-jobs
+        - name: adapted-jobs
           mountPath: /work
         resources:
           requests:
@@ -55,7 +57,6 @@ spec:
           limits:
             cpu: 250m
             memory: 128Mi
-      {{- end }}
       containers:
       - name: seeders
         image: {{ .Values.images.seeders }}
@@ -70,13 +71,11 @@ spec:
           mountPath: /app/scripts/run-seeders.sh
           subPath: run-seeders.sh
           readOnly: true
-        {{- if $router }}
         {{- range $job := $jobs }}
-        - name: router-jobs
-          mountPath: /app/scripts/seed-{{ $job }}.mjs
-          subPath: seed-{{ $job }}.mjs
+        - name: adapted-jobs
+          mountPath: /app/scripts/{{ $job }}.mjs
+          subPath: {{ $job }}.mjs
           readOnly: true
-        {{- end }}
         {{- end }}
         envFrom:
         - secretRef:

@@ -1,0 +1,181 @@
+{{- define "worldmonitor.publicJobs" -}}
+// Inject these functions into the pinned seeders. The original validators,
+// content-age checks, activation markers and Redis writers remain in charge.
+async function publicJapan() {
+  const res = await fetch('https://www.stat.go.jp/data/cpi/2020/csv/zmi2020aa.csv', {signal: AbortSignal.timeout(45000)});
+  if (!res.ok) throw Error('Japan CPI HTTP ' + res.status);
+  const lines = (await res.text()).split(/\r?\n/);
+  if (!lines[1]?.startsWith('Group/Item,All items,') || lines[2]?.split(',')[1] !== '0001')
+    throw Error('Unexpected Japan CPI columns');
+  const JP = [];
+  for (const line of lines.slice(6)) {
+    if (!line.trim()) continue;
+    const [month, raw] = line.split(',', 2);
+    if (!/^20\d\d(0[1-9]|1[012])$/.test(month) || !Number.isFinite(+raw) || +raw <= 0)
+      throw Error('Invalid Japan CPI observation');
+    JP.push({date: month.slice(0, 4) + '-' + month.slice(4), value: +raw});
+  }
+  return buildNational({JP}, {JP: '2020=100'});
+}
+
+// BLS v1 accepts ten calendar years per request. Bound use of the shared
+// unregistered quota, even across pod replacements and failed upstream runs.
+async function publicBls(ids, first, last) {
+  const {getOptionalUpstashCreds, upstashCommand} = await import('./_upstash-rest.mjs');
+  const creds = getOptionalUpstashCreds();
+  const key = 'olares:bls:requests:v1';
+  await upstashCommand(creds, ['SET', key, '0', 'NX', 'EX', 86400]);
+  const count = Number((await upstashCommand(creds, ['INCR', key])).result);
+  if (!(count > 0 && count <= 22)) throw Error('BLS daily request budget reached');
+  const res = await fetch('https://api.bls.gov/publicAPI/v1/timeseries/data/', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({seriesid: ids, startyear: String(first), endyear: String(last)}),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!res.ok) throw Error('BLS HTTP ' + res.status);
+  const payload = await res.json();
+  if (payload.status !== 'REQUEST_SUCCEEDED') throw Error('BLS request failed');
+  return ids.map(id => {
+    const series = payload.Results.series.find(row => row.seriesID === id);
+    if (!series || !Array.isArray(series.data)) throw Error('Missing BLS series ' + id);
+    return series.data.filter(r => r.period !== 'M13' && r.period !== 'Q05' && r.value !== '-').map(r => {
+      const {year, period, value} = r;
+      if (!(year >= first && year <= last) || !/^(M(0[1-9]|1[012])|Q0[1-4])$/.test(period) || !(Number(value) > 0))
+        throw Error('Invalid BLS observation');
+      // FRED timestamps quarterly releases at the start of the quarter.
+      const mm = period[0] === 'Q' ? String(+period.slice(1)*3-2).padStart(2,'0') : period.slice(1);
+      return {date: year + '-' + mm + '-01', value};
+    }).sort((a,b) => a.date.localeCompare(b.date));
+  });
+}
+
+async function publicLabor() {
+  const end = new Date().getUTCFullYear();
+  const data = await publicBls(['CES0500000001', 'CIS1010000000000I'], end-5, end);
+  return {series: FRED_SERIES.map(({id,title,units},i) => ({
+    seriesId:id, title, units,
+    observations:data[i].map(r => ({...fredDateToBls(r.date), value:r.value}))
+  })), fetchedAt:new Date().toISOString()};
+}
+
+async function publicCpi() {
+  const ids = ['SA0','SA0L1E','SAF1','SA0E','SAH1','SAS'].map(id => 'CUSR0000'+id);
+  const end = new Date().getUTCFullYear();
+  const components = Object.fromEntries(CPI_COMPONENTS.map(c => [c.key, []]));
+  for (let first=1947; first<=end; first+=10) {
+    const rows = await publicBls(ids,first,Math.min(first+9,end));
+    if (rows[0].length === 0) throw Error('Missing US CPI history');
+    CPI_COMPONENTS.forEach(({key},i) => components[key].push(...fredObservations({observations:rows[i]})));
+  }
+  return {components};
+}
+
+async function freshPublicData(key, meta) {
+  if (process.env.FRED_API_KEY) return false;
+  const {readCanonicalValue} = await import('./_seed-utils.mjs');
+  const status = await readCanonicalValue('seed-meta:economic:' + meta);
+  const age = Date.now() - Number(status?.fetchedAt);
+  return age >= 0 && age < 24*3600000 && !!(await readCanonicalValue(key));
+}
+
+adapt('us-cpi', [
+  ['async function fetchUsCpi() {', [publicBls, publicCpi, freshPublicData].join('\n') + '\nasync function fetchUsCpi() {\n  if (!process.env.FRED_API_KEY) return publicCpi();'],
+  ["sourceVersion: 'fred-cpi-v1'", "sourceVersion: process.env.FRED_API_KEY ? 'fred-cpi-v1' : 'bls-cpi-v1'"],
+  ['  const extraKeys = [', "  if (await freshPublicData(CPI_CANONICAL_KEY, 'us-cpi')) process.exit(0);\n  const extraKeys = ["]
+]);
+adapt('bls-series', [
+  ['async function fetchAllSeries() {', [publicBls, publicLabor, freshPublicData].join('\n') + '\nasync function fetchAllSeries() {\n  if (!process.env.FRED_API_KEY) return publicLabor();'],
+  ["sourceVersion: 'fred-v1'", "sourceVersion: process.env.FRED_API_KEY ? 'fred-v1' : 'bls-public-v1'"],
+  ["  runSeed('economic', 'bls-series'", "  if (await freshPublicData(CANONICAL_KEY, 'bls-series')) process.exit(0);\n  runSeed('economic', 'bls-series'"]
+]);
+adapt('world-cpi-estat', [
+  ['async function fetchEstatCpi() {', publicJapan.toString() + '\nasync function fetchEstatCpi() {\n  if (!process.env.ESTAT_APPID) return publicJapan();'],
+  ["sourceVersion: 'estat-cpi-v1'", "sourceVersion: process.env.ESTAT_APPID ? 'estat-cpi-v1' : 'stat-jp-2020-csv'"]
+]);
+adapt('bundle-macro', [["requiredEnv: ['ESTAT_APPID'], ", '']]);
+
+// ONS sometimes omits a measurement. Drop only incomplete national hours;
+// never interpret missing production as zero or discard a whole annual file.
+function completeHours(csv) {
+  const [header,...lines] = csv.split(/\r?\n/);
+  const names = header.split(';');
+  const required = ['val_gerhidraulica','val_gertermica','val_gereolica','val_gersolar','val_carga','val_intercambio'].map(k => names.indexOf(k));
+  if (required.includes(-1)) throw Error('Unexpected ONS columns');
+  return [header,...lines.filter(line => {
+    const fields = line.split(';');
+    return fields[0] === 'SIN' && required.every(i => fields[i]?.trim());
+  })].join('\n');
+}
+adapt('_regional-energy-source', [
+  ['points = parseOns(await read(resources[0].url));', completeHours.toString() + '\n    points = parseOns(completeHours(await read(resources[0].url)));']
+]);
+// Weekly EIA workbooks use the same source keys as the API. Check both
+// the identifier and unit before reusing upstream conversions and validators.
+async function publicWeekly(series) {
+  const expected = {
+    RWTC: ['Dollars per Barrel', '$/BBL'], RBRTE: ['Dollars per Barrel', '$/BBL'],
+    WCRFPUS2: ['Thousand Barrels per Day', 'MBBL/D'], WCRRIUS2: ['Thousand Barrels per Day', 'MBBL/D'],
+    WCESTUS1: ['Thousand Barrels', 'MBBL'], WCSSTUS1: ['Thousand Barrels', 'MBBL'],
+    NW2_EPG0_SWO_R48_BCF: ['Billion Cubic Feet', 'BCF'],
+    EMM_EPMR_PTE_NUS_DPG: ['Dollars per Gallon', '$/GAL'],
+    EMD_EPD2DXL0_PTE_NUS_DPG: ['Dollars per Gallon', '$/GAL']
+  }[series];
+  if (!expected) throw Error('Unsupported EIA series');
+  const group = series.startsWith('NW2_') ? 'ng' : 'pet';
+  const url = 'https://www.eia.gov/dnav/' + group + '/hist_xls/' + series + 'w.xls';
+  const res = await fetch(url, {signal: AbortSignal.timeout(20000)});
+  if (!res.ok) throw Error('EIA weekly HTTP ' + res.status);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > 4 * 1024 * 1024) throw Error('Oversized EIA response');
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
+  if (bytes.subarray(0,8).toString('hex') !== 'd0cf11e0a1b11ae1') throw Error('Expected EIA workbook');
+  const x = await import('@e965/xlsx');
+  const sheet = x.read(bytes, {type: 'buffer', cellDates: true, sheets: ['Data 1']}).Sheets['Data 1'];
+  const rows = x.utils.sheet_to_json(sheet, {header: 1});
+  if (rows[1]?.[1] !== series || !rows[2]?.[1]?.endsWith('(' + expected[0] + ')'))
+    throw Error('Unexpected EIA series or unit');
+  const data = rows.slice(3).filter(([date,value]) => date instanceof Date && Number.isFinite(value))
+    .slice(-9).reverse().map(([date,value]) => ({series,period:date.toISOString().slice(0,10),value,units:expected[1]}));
+  const age = Date.now() - Date.parse(data[0]?.period);
+  if (data.length < 2 || !(age >= 0 && age < 21 * 86400000) ||
+      data.some((r,i) => i && r.period >= data[i-1].period)) throw Error('Stale or incomplete EIA data');
+  return data;
+}
+const weekly = publicWeekly.toString() + '\n';
+adapt('eia-petroleum', [
+  ['async function fetchOne(key, seriesId, apiKey) {', weekly +
+    'async function fetchOne(key, seriesId, apiKey) {\n  if (!apiKey) return parseSeries({response:{data:await publicWeekly(seriesId.split(".")[1])}});'],
+  ["if (!apiKey) throw new Error('EIA_API_KEY not set');", '']
+]);
+adapt('economy', [
+  ['async function eiaFetchJson(url, label, { timeoutMs = 20_000, attempts = 3 } = {}) {',
+    weekly + `async function eiaFetchJson(url, label, { timeoutMs = 20_000, attempts = 3 } = {}) {
+      if (!process.env.EIA_API_KEY) {
+        const params = new URL(url).searchParams;
+        return {response:{data:await publicWeekly(params.get('facets[series][]'))}};
+      }`],
+  ...['EnergyPrices','CrudeInventories','NatGasStorage','SprLevels','RefineryInputs'].map(name => {
+    const start = 'async function fetch' + name + '() {\n  const apiKey = process.env.EIA_API_KEY;';
+    return [start + "\n  if (!apiKey) throw new Error('Missing EIA_API_KEY');", start];
+  })
+]);
+adapt('fuel-prices', [
+  ['export async function fetchUS_EIA({ baseDelayMs } = {}) {', weekly + 'export async function fetchUS_EIA({ baseDelayMs } = {}) {'],
+  [`if (!apiKey) {
+      console.warn('  [US] EIA_API_KEY not set, skipping');
+      return [];
+    }`, `let rows;
+    if (!apiKey) {
+      const gasoline = await publicWeekly('EMM_EPMR_PTE_NUS_DPG');
+      const diesel = await publicWeekly('EMD_EPD2DXL0_PTE_NUS_DPG');
+      if (gasoline[0].period !== diesel[0].period) throw Error('EIA fuel reporting weeks differ');
+      rows = [gasoline[0], diesel[0]];
+    } else {`],
+  ['const rows = data?.response?.data;', 'rows = data?.response?.data;\n    }']
+]);
+{{- end -}}
