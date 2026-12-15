@@ -1,3 +1,4 @@
+{{- define "worldmonitor.waitRedis" -}}
 # runSeed exits successfully if Redis is unavailable at startup.
 # Wait for a real response before starting the refresh timers.
 until node -e '
@@ -10,3 +11,4 @@ until node -e '
     .catch(() => process.exit(1))'; do
   sleep 5
 done
+{{- end -}}
