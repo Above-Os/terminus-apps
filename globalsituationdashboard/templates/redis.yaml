@@ -26,9 +26,17 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
+        fsGroup: 1000
       initContainers:
       - name: init-permissions
-        image: beclab/aboveos-busybox:1.37.0
+        image: {{ .Values.images.busybox }}
+        resources:
+          requests:
+            cpu: 5m
+            memory: 4Mi
+          limits:
+            cpu: 100m
+            memory: 32Mi
         command:
         - sh
         - -c
@@ -44,8 +52,7 @@ spec:
         command:
         - redis-server
         args:
-        - --requirepass
-        - $(REDIS_PASSWORD)
+        - /etc/redis-auth/redis.conf
         # Keep working data between long sweeps. Leave room for RDB copy-on-write.
         - --maxmemory
         - 1024mb
@@ -55,12 +62,6 @@ spec:
         - /data
         - --save
         - "300 1"
-        env:
-        - name: REDIS_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: worldmonitor-internal
-              key: REDIS_PASSWORD
         ports:
         - containerPort: 6379
         readinessProbe:
@@ -83,7 +84,17 @@ spec:
         - name: cache
           mountPath: /data
           subPath: redis
+        - name: redis-auth
+          mountPath: /etc/redis-auth
+          readOnly: true
       volumes:
+      - name: redis-auth
+        secret:
+          secretName: worldmonitor-internal
+          defaultMode: 0440
+          items:
+          - key: redis.conf
+            path: redis.conf
       - name: cache
         hostPath:
           path: {{ .Values.userspace.appCache }}
