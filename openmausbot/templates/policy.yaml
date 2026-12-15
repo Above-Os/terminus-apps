@@ -49,7 +49,7 @@ data:
     await import("./lease.mjs");
     await import("/app/dist-server/index.js");
   lease.mjs: |
-    import {readFileSync,readlinkSync,renameSync} from "node:fs";
+    import {lstatSync,readFileSync,readlinkSync,renameSync} from "node:fs";
     import {hostname} from "node:os";
     import {DatabaseSync} from "node:sqlite";
 
@@ -74,18 +74,52 @@ data:
       throw Error("Cannot verify OpenMausBot process identity");
     }
     const path = dir + "/openmausbot-server.lease";
+    // 0.0.8 predates the guard. Only consider a previous pod of this
+    // single-replica Recreate deployment on the same boot of the local host.
+    function archiveLegacy(lease, raw) {
+      const pod = /^([a-z0-9-]+)-[a-z0-9]{8,10}-[a-z0-9]{5}$/;
+      const deployment = pod.exec(identity.host)?.[1];
+      if (!{{ .Release.IsUpgrade | toJson }} || !deployment || identity.pid !== 1 ||
+          lease.pid !== 1 || lease.host === identity.host ||
+          pod.exec(lease.host)?.[1] !== deployment || lease.boot !== identity.boot ||
+          !/^[1-9][0-9]{0,19}$/.test(lease.ns) || !Number.isSafeInteger(lease.start) ||
+          lease.start <= 0 || lease.start >= identity.start ||
+          !Number.isSafeInteger(lease.createdAt) || lease.createdAt <= 0 ||
+          !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(lease.token)) return false;
+
+      // The legacy server publishes its listener after opening messages.db.
+      // A live WAL connection prevents SQLite's exclusive locking mode.
+      const listener = dir + "/listen-url.json";
+      const dbPath = dir + "/messages.db";
+      const record = lstatSync(path);
+      if (![record, lstatSync(listener), lstatSync(dbPath)].every(s => s.isFile() && s.uid === process.getuid()) ||
+          lstatSync(listener).mtimeMs < lease.createdAt ||
+          JSON.parse(readFileSync(listener, "utf8")).pid !== lease.pid) return false;
+      const probe = new DatabaseSync(dbPath);
+      try {
+        probe.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+        if (probe.prepare("PRAGMA journal_mode").get().journal_mode !== "wal" ||
+            lstatSync(path).ino !== record.ino || readFileSync(path, "utf8") !== raw) return false;
+        renameSync(path, dir + "/.olares-legacy-" + lease.token + ".lease");
+        console.info("Archived verified legacy OpenMausBot lease");
+        return true;
+      } finally {
+        probe.close();
+      }
+    }
     let raw;
     try { raw = readFileSync(path, "utf8"); }
     catch (err) { if (err.code !== "ENOENT") throw err; }
     if (raw !== undefined) {
       const lease = JSON.parse(raw);
       const prior = previous && JSON.parse(previous.identity);
-      if (!prior || lease?.version !== 1 || !lease.token ||
-          !Object.keys(identity).every(key => prior[key] != null && prior[key] === lease[key])) {
+      if (lease?.version !== 1 || !lease.token) throw Error("Invalid OpenMausBot lease left intact");
+      if (prior && Object.keys(identity).every(key => prior[key] != null && prior[key] === lease[key])) {
+        renameSync(path, dir + "/.olares-last-stale.lease");
+        console.info("Recovered the previous OpenMausBot server lease");
+      } else if (previous || !archiveLegacy(lease, raw)) {
         throw Error("Unverified OpenMausBot lease left intact. Check the previous owner before restarting.");
       }
-      renameSync(path, dir + "/.olares-last-stale.lease");
-      console.info("Recovered the previous OpenMausBot server lease");
     }
     guard.prepare("INSERT OR REPLACE INTO owner VALUES (1, ?)").run(JSON.stringify(identity));
     guard.exec("COMMIT");
