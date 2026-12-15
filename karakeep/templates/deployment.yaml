@@ -96,31 +96,71 @@ spec:
                 } finally { db.close(); }
               }
             }
-            // Recreate stops the old writers. Never merge an incomplete copy into live data.
+            const marker = path.join(work, 'checked-v1');
+            const identity = () => String(fs.lstatSync(data, {bigint:true}).ino);
+            function complete() {
+              const tmp = path.join(work, 'checked-v1.tmp');
+              if (stat(tmp)) fs.unlinkSync(tmp);
+              fs.writeFileSync(tmp, identity(), {flag:'wx', mode:0o600});
+              fs.renameSync(tmp, marker);
+            }
+            function inspect(dir, plan) {
+              for (const name of fs.readdirSync(dir)) {
+                const file = path.join(dir, name);
+                const st = fs.lstatSync(file, {bigint:true});
+                if (!st.isDirectory() && !st.isFile()) throw Error('Unsupported data entry: ' + file);
+                try {
+                  fs.accessSync(file, fs.constants.R_OK | (st.isDirectory() ? fs.constants.X_OK : 0));
+                } catch {
+                  throw Error('UID 1000 cannot read ' + file + '. Ask an administrator to restore access before retrying.');
+                }
+                if (st.uid !== 1000n) plan.copy = true;
+                const block = plan.block;
+                plan.bytes += st.isDirectory() ? block : ((st.size + block - 1n) / block) * block;
+                if (st.isDirectory()) inspect(file, plan);
+              }
+            }
+            // Recreate stops the old writers. Keep the original until the user verifies the upgrade.
             function prepare() {
-              const populated = directory(data) && fs.readdirSync(data).length > 0;
-              const saved = directory(work) && directory(original);
-              if (saved) {
-                if (populated && !stat(stage)) return;
-                if (populated || !directory(stage)) throw Error('Ambiguous migration state. Inspect the original and staging directories');
-                // Only the first rename succeeded. Finish publishing the verified copy.
-                validate();
-                fs.renameSync(stage, data);
+              if (!directory(work)) fs.mkdirSync(work, {mode:0o700});
+              const saved = directory(original);
+              const staged = directory(stage);
+              if (saved && staged) {
+                // A crash between renames may leave a platform-created empty data directory.
+                if (directory(data) && fs.readdirSync(data).length) throw Error('Ambiguous migration state. Inspect data and backup');
+                fs.renameSync(original, data);
+              } else if (saved && (!directory(data) || !fs.readdirSync(data).length)) {
+                throw Error('Missing active data. Inspect the saved original before restoring');
+              }
+              if (!directory(data)) fs.mkdirSync(data, {mode:0o750});
+              if (!staged && stat(marker)?.isFile() && fs.readFileSync(marker, 'utf8') === identity()) {
+                console.log('Data already checked. Skipping scan.');
                 return;
               }
-              if (!populated) return;
-              const legacy = fs.readdirSync(data).some(name => {
-                const st = fs.lstatSync(path.join(data, name));
-                if (st.isSymbolicLink()) throw Error('Unexpected symlink in data');
-                return st.uid !== 1000;
-              });
-              if (!legacy) return;
-              if (!directory(work)) fs.mkdirSync(work, {mode:0o700});
-              if (directory(stage)) fs.rmSync(stage, {recursive:true});
-              copy(data, stage);
-              validate();
+              if (staged) fs.rmSync(stage, {recursive:true});
+              const plan = {copy:false, bytes:0n, block:fs.statfsSync(root, {bigint:true}).bsize};
+              inspect(data, plan);
+              if (!plan.copy) {
+                complete();
+                console.log('Data checked. No copy needed.');
+                return;
+              }
+              if (stat(original)) throw Error('Previous original already exists. Inspect backup before retrying');
+              const space = fs.statfsSync(root, {bigint:true});
+              const free = space.bavail * space.bsize;
+              const reserve = 64n * 1024n * 1024n;
+              const required = plan.bytes + (plan.bytes / 10n > reserve ? plan.bytes / 10n : reserve);
+              if (free < required) throw Error(`Not enough free space for migration: need ${required} bytes, available ${free} bytes`);
+              try {
+                copy(data, stage);
+                validate();
+              } catch (error) {
+                if (directory(stage)) fs.rmSync(stage, {recursive:true});
+                throw error;
+              }
               fs.renameSync(data, original);
               fs.renameSync(stage, data);
+              complete();
               console.log('Legacy data copied and verified. Original retained in .karakeep-uid1000/original');
             }
             prepare();
