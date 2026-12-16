@@ -151,6 +151,29 @@ spec:
           if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
             refresh internet-outages 900 &
           fi
+          # Country detail only reads the hourly score cache. Keep it populated
+          # for MCP clients even when nobody has the dashboard open.
+          refresh_scores() {
+            while :; do
+              if timeout -k 5 40 node --input-type=module -e '
+                const base = "http://worldmonitor:8080/api/";
+                const session = await fetch(base + "wm-session", { method: "POST" });
+                const { token } = await session.json();
+                if (!token) process.exit(1);
+                const scores = await fetch(base + "intelligence/v1/get-risk-scores", {
+                  headers: { "X-WorldMonitor-Key": token }
+                });
+                const data = await scores.json();
+                if (!data.ciiScores?.length || data.degraded || data.stale) process.exit(1);
+              ' 2>/dev/null; then
+                sleep 900
+              else
+                echo "Retrying country scores in 1 minute" >&2
+                sleep 60
+              fi
+            done
+          }
+          refresh_scores &
           refresh earthquakes 1800 &
           refresh ioda-connectivity 1800
         env:
