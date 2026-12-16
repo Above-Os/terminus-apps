@@ -1,4 +1,10 @@
 {{- define "worldmonitor.publicJobs" -}}
+// The mixed-case Latvian monthly table endpoint returns HTTP 400.
+// Keep the monthly measure code PCC010m and the upstream parser unchanged.
+adapt('lib/food-prices-adapters/csblv', [
+  ['/PCC/PCC010m', '/PCC/PCC010M']
+]);
+
 // Inject these functions into the pinned seeders. The original validators,
 // content-age checks, activation markers and Redis writers remain in charge.
 async function publicJapan() {

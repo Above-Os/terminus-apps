@@ -1,13 +1,13 @@
 {{- define "worldmonitor.routerJobs" -}}
 const fs = require('node:fs');
 function adapt(job, changes) {
-  const file = (job.startsWith('_') ? '' : 'seed-') + job + '.mjs';
+  const file = ((job.startsWith('_') || job.includes('/')) ? '' : 'seed-') + job + '.mjs';
   let source = fs.readFileSync('/app/scripts/' + file, 'utf8');
   for (const [before, after] of changes) {
     if (source.split(before).length !== 2) throw Error('Unexpected provider policy in ' + file);
     source = source.replace(before, () => after);
   }
-  fs.writeFileSync('/work/' + file, source);
+  fs.writeFileSync('/work/' + require('node:path').basename(file), source);
 }
 {{ include "worldmonitor.publicJobs" . }}
 {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
