@@ -76,7 +76,7 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   const requests = [];
   runInNewContext(readFileSync(join(chart, 'keypage/setup.js'), 'utf8'), {
     document: { getElementById: el, querySelectorAll: () => buttons, addEventListener() {} },
-    window: { addEventListener() {} },
+    window: { self: {}, top: {}, addEventListener() {} },
     navigator: { language: 'en', clipboard: { writeText: async value => clipboard.push(value) } },
     clearTimeout,
     fetch: async path => {
@@ -85,6 +85,9 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
     },
   });
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el('popout').hidden, false);
+  assert.match(readFileSync(join(chart, 'keypage/index.html'), 'utf8'),
+    /id="popout" href="\/" target="_blank" rel="noopener noreferrer" hidden/);
   assert.deepEqual(requests, ['/endpoint.json']);
   for (const button of buttons) {
     assert.equal(button.disabled, false);

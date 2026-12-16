@@ -8,6 +8,13 @@ const statusText = message => { el('status').textContent = message; };
 let timer;
 let revision = 0;
 
+// Some embedded browsers isolate the clipboard of a cross-origin frame.
+if (window.self !== window.top) {
+  const link = el('popout');
+  link.hidden = false;
+  if (zh) link.textContent = '无法粘贴？在独立窗口打开';
+}
+
 if (zh) {
   document.documentElement.lang = 'zh';
   el('title').textContent = '连接 Lares';
@@ -53,11 +60,12 @@ toggle.onclick = async () => {
 
 for (const button of copies) {
   button.onclick = async () => {
+    statusText('');
     const field = button.dataset.copy;
     try {
       const value = field === 'url' ? el('url').value : (await readKey())[field];
       await navigator.clipboard.writeText(value);
-      statusText(text('Copied', '已复制'));
+      statusText(text('Copied', '已复制') + ' · ' + { url: 'MCP URL', key: text('API key', '密钥'), headers: 'JSON' }[field]);
     } catch {
       statusText(text('Select and copy manually.', '请显示后手动复制。'));
     }
