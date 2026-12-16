@@ -74,9 +74,10 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   const mcp = 'https://api.example.invalid/api/mcp';
   const key = 'test-only';
   const requests = [];
+  let onPageHide;
   runInNewContext(readFileSync(join(chart, 'keypage/setup.js'), 'utf8'), {
     document: { getElementById: el, querySelectorAll: () => buttons, addEventListener() {} },
-    window: { self: {}, top: {}, addEventListener() {} },
+    window: { self: {}, top: {}, addEventListener(name, fn) { if (name === 'pagehide') onPageHide = fn; } },
     URLSearchParams, location: { search: '?lang=en' },
     navigator: { language: 'zh-CN', clipboard: { writeText: async value => clipboard.push(value) } },
     clearTimeout,
@@ -99,6 +100,16 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   assert.deepEqual(clipboard, [mcp, key, JSON.stringify({ 'X-WorldMonitor-Key': key })]);
   assert.equal(el('key').value, '');
   assert.equal(el('headers').value, '');
+
+  // A delayed secret response must never overwrite a more recent URL copy.
+  clipboard.length = 0;
+  await Promise.all([buttons[2].onclick(), buttons[0].onclick()]);
+  assert.deepEqual(clipboard, [mcp]);
+  assert.match(el('status').textContent, /MCP URL/);
+  const pending = buttons[1].onclick();
+  onPageHide();
+  await pending;
+  assert.deepEqual(clipboard, [mcp]);
 });
 
 test('toolbar follows the dashboard language and passes only supported locales to the frame', () => {

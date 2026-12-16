@@ -7,6 +7,7 @@ const copies = document.querySelectorAll('[data-copy]');
 const statusText = message => { el('status').textContent = message; };
 let timer;
 let revision = 0;
+let copyRevision = 0;
 
 // Some embedded browsers isolate the clipboard of a cross-origin frame.
 if (window.self !== window.top) {
@@ -28,6 +29,7 @@ if (zh) {
 
 function hide() {
   revision++;
+  copyRevision++;
   clearTimeout(timer);
   el('key').value = el('headers').value = '';
   toggle.textContent = text('Show key and JSON', '显示密钥和 JSON');
@@ -63,12 +65,17 @@ toggle.onclick = async () => {
 for (const button of copies) {
   button.onclick = async () => {
     statusText('');
+    // Secret reads can finish after a later click or after the page is hidden.
+    const current = ++copyRevision;
     const field = button.dataset.copy;
     try {
       const value = field === 'url' ? el('url').value : (await readKey())[field];
+      if (current !== copyRevision || document.hidden) return;
       await navigator.clipboard.writeText(value);
+      if (current !== copyRevision) return;
       statusText(text('Copied', '已复制') + ' · ' + { url: 'MCP URL', key: text('API key', '密钥'), headers: 'JSON' }[field]);
     } catch {
+      if (current !== copyRevision) return;
       statusText(text('Select and copy manually.', '请显示后手动复制。'));
     }
   };
