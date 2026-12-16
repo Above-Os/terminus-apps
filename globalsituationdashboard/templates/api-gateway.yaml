@@ -1,4 +1,3 @@
-{{- $keyed := .Values.olaresEnv.WORLDMONITOR_VALID_KEYS | default "" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,9 +15,6 @@ spec:
       labels:
         app: api-gateway
       annotations:
-        {{- if not $keyed }}
-        checksum/reader: {{ include "worldmonitor.internalSecret" (list . "MCP_READER_KEY") | sha256sum }}
-        {{- end }}
         checksum/config: {{ include (print $.Template.BasePath "/api-gateway-config.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
@@ -27,20 +23,10 @@ spec:
         runAsGroup: 1000
       containers:
       - name: api-gateway
-        {{- if $keyed }}
         image: {{ .Values.images.apiGateway }}
-        {{- else }}
-        image: {{ .Values.images.worldmonitor }}
-        command: ["node", "/etc/mcp/reader.cjs"]
-        env:
-        - name: MCP_READER_KEY
-          valueFrom:
-            secretKeyRef:
-              name: worldmonitor-internal
-              key: MCP_READER_KEY
-        {{- end }}
         ports:
         - containerPort: 8081
+        - containerPort: 8082
         readinessProbe:
           httpGet:
             path: /healthz
@@ -61,8 +47,11 @@ spec:
             memory: 128Mi
         volumeMounts:
         - name: config
-          mountPath: {{ ternary "/etc/nginx/conf.d/default.conf" "/etc/mcp/reader.cjs" (not (empty $keyed)) }}
-          subPath: {{ ternary "default.conf" "reader.cjs" (not (empty $keyed)) }}
+          mountPath: /etc/nginx/conf.d/default.conf
+          subPath: default.conf
+          readOnly: true
+        - name: config
+          mountPath: /srv/keypage
           readOnly: true
       volumes:
       - name: config
@@ -81,3 +70,16 @@ spec:
   - name: http
     port: 8081
     targetPort: 8081
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: worldmonitor-keys
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: api-gateway
+  ports:
+  - name: http
+    port: 8082
+    targetPort: 8082

@@ -17,3 +17,17 @@ with the old WM_SESSION_SECRET become invalid.
 {{- end -}}
 {{- get $keys $key | b64dec -}}
 {{- end -}}
+
+{{/* Share a single lookup-backed credential across web and both gateway ports. */}}
+{{- define "worldmonitor.operatorKeys" -}}
+{{- $raw := .Values.olaresEnv.WORLDMONITOR_VALID_KEYS | default "" -}}
+{{- if $raw -}}
+  {{- $keys := list -}}
+  {{- range $value := splitList "," $raw -}}
+    {{- if trim $value -}}{{- $keys = append $keys (trim $value) -}}{{- end -}}
+  {{- end -}}
+  {{- required "Set a non-empty operator key or clear the field" (join "," $keys) -}}
+{{- else -}}
+  {{- include "worldmonitor.internalSecret" (list . "MCP_OPERATOR_KEY") -}}
+{{- end -}}
+{{- end -}}
