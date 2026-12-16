@@ -1,3 +1,5 @@
+{{- $keysHost := trimSuffix "/" (trimPrefix "https://" (dig "keys" "" (.Values.domain | default dict))) -}}
+{{- if and $keysHost (not (regexMatch "^[a-zA-Z0-9.-]+$" $keysHost)) }}{{ fail "Invalid keys hostname" }}{{ end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,6 +38,18 @@ spec:
           // script. Use the pinned server's Redis 7 fixed-window counter
           // instead of silently losing the operator key limit on every call.
           const fs = require('node:fs');
+          // Keep the credential in a separate Olares origin. Only the
+          // dashboard may embed it, and only this host is added to frame-src.
+          const html = fs.readFileSync('/usr/share/nginx/html/dashboard.html', 'utf8');
+          const headers = fs.readFileSync('/etc/nginx/nginx.conf.template', 'utf8');
+          const frame = "frame-src 'self'";
+          if (html.split('</body>').length !== 2 || headers.split(frame).length !== 2)
+            throw Error('Unexpected dashboard markup or frame policy');
+          const host = {{ $keysHost | toJson }};
+          const script = '<script nonce="wm-static-bootstrap" data-keys="https://' + host + '">' +
+            {{ .Files.Get "keypage/button.js" | toJson }} + '</script>';
+          fs.writeFileSync('/adapted/dashboard.html', host ? html.replace('</body>', () => script + '</body>') : html);
+          fs.writeFileSync('/adapted/nginx.conf.template', host ? headers.replace(frame, frame + ' https://' + host) : headers);
           const mcp = fs.readFileSync('/app/api/mcp.js', 'utf8');
           const original = 'await rl2.limit(`key:${hashKeySync(context.apiKey)}`)';
           const counter = 'await fixedWindowLimit("rl:mcp:operator:" + hashKeySync(context.apiKey), MCP_DEFAULT_BURST_PER_MINUTE, 60)';
@@ -63,6 +77,14 @@ spec:
       - name: worldmonitor
         image: {{ .Values.images.worldmonitor }}
         volumeMounts:
+        - name: adapted
+          mountPath: /usr/share/nginx/html/dashboard.html
+          subPath: dashboard.html
+          readOnly: true
+        - name: adapted
+          mountPath: /etc/nginx/nginx.conf.template
+          subPath: nginx.conf.template
+          readOnly: true
         - name: adapted
           mountPath: /app/api/mcp.js
           subPath: mcp.js
