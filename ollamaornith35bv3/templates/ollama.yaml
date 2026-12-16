@@ -105,7 +105,10 @@ spec:
           image: docker.io/beclab/ollama-ollama:0.32.1
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["/bin/sh", "/llm-init/wrappers/ollama.sh"]
           env:
             - name: ENGINE_KIND
@@ -133,10 +136,10 @@ spec:
               value: "1"
             - name: OLLAMA_ORIGINS
               value: "*"
-            - name: PGID
-              value: "1000"
-            - name: PUID
-              value: "1000"
+            - name: HOME
+              value: /home/ubuntu
+            - name: OLLAMA_MODELS
+              value: /home/ubuntu/.ollama/models
             - name: TZ
               value: Etc/UTC
 {{- if $isCpuMode }}
@@ -147,6 +150,8 @@ spec:
             - name: CUDA_VISIBLE_DEVICES
               value: ""
 {{- else }}
+            - name: CUDA_CACHE_PATH
+              value: /cache/ollama/ComputeCache
             - name: GGML_CUDA_DISABLE_GRAPHS
               value: "1"
 {{- end }}
@@ -169,10 +174,47 @@ spec:
             failureThreshold: 10
           volumeMounts:
             - name: ollama-data
-              mountPath: /root/.ollama
+              mountPath: /home/ubuntu/.ollama
+            # Older daemons write root-only recommendation snapshots. Keep
+            # their files intact and rebuild the cache as the runtime user.
+            - name: ollama-data
+              mountPath: /home/ubuntu/.ollama/cache
+              subPath: cache-uid1000
+            - name: ollama-data
+              mountPath: /home/ubuntu/.ollama/models
+              subPath: models
+            - name: ollama-data
+              mountPath: /home/ubuntu/.ollama/models/blobs
+              subPath: models/blobs
+            # Prepare both layouts without putting mount points in the tag
+            # tree. Ollama can then prune empty directories after tag deletion.
+            - name: ollama-data
+              mountPath: /run/olares-prepared/manifests
+              subPath: models/manifests
+            - name: ollama-data
+              mountPath: /run/olares-prepared/registry
+              subPath: models/manifests/registry.ollama.ai
+            - name: ollama-data
+              mountPath: /run/olares-prepared/library
+              subPath: models/manifests/registry.ollama.ai/library
+            - name: ollama-data
+              mountPath: /run/olares-prepared/model
+              subPath: models/manifests/registry.ollama.ai/library/ornith
+            - name: ollama-data
+              mountPath: /run/olares-prepared/manifests-v2
+              subPath: models/manifests-v2
+            - name: ollama-data
+              mountPath: /run/olares-prepared/registry-v2
+              subPath: models/manifests-v2/ollama.com
+            - name: ollama-data
+              mountPath: /run/olares-prepared/library-v2
+              subPath: models/manifests-v2/ollama.com/library
+            - name: ollama-data
+              mountPath: /run/olares-prepared/model-v2
+              subPath: models/manifests-v2/ollama.com/library/ornith
 {{- if not $isCpuMode }}
             - name: cuda-compute-cache
-              mountPath: /root/.nv/ComputeCache
+              mountPath: /cache/ollama/ComputeCache
               subPath: ComputeCache
 {{- end }}
             - name: wrappers
