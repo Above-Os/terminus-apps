@@ -16,7 +16,6 @@
 {{- $gpuType := include "llamacppqwen3827bggufv3.gpuType" . -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
-{{- $needDri := $isIntelGpu -}}
 {{- $engineArgs = include "llamacppqwen3827bggufv3.engineArgs" (dict "Args" $engineArgs) -}}
 {{- $engineArgs = include "llamacppqwen3827bggufv3.platformArgs" (dict "Args" $engineArgs "Gpu" $gpuType) -}}
 {{- /* nvidia.com/gpumem needs a BARE MiB int; Spark unified memory reuses the
@@ -82,26 +81,22 @@ spec:
           configMap:
             name: llm-init-wrappers
             defaultMode: 0555
-{{- if $needDri }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 10Gi
-{{- end }}
       containers:
         - name: llamacpp
-{{- if $needDri }}
+          securityContext:
+{{- if $isIntelGpu }}
+            # B70 render nodes are owned by root and a host-specific render group.
+            runAsUser: 0
+{{- else }}
+            runAsNonRoot: true
+{{- end }}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+{{- if $isIntelGpu }}
           image: docker.io/beclab/ggml-org-llama.cpp:server-intel-b11718
 {{- else }}
-          image: docker.io/beclab/ggml-org-llama.cpp:server-cuda13-b11718
+          image: docker.io/beclab/ggml-org-llama.cpp:server-cuda13-b12352
 {{- end }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
@@ -156,15 +151,6 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
-{{- if $needDri }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-              readOnly: true
-            - name: dshm
-              mountPath: /dev/shm
-{{- end }}
           resources:
             # nvidia.com/gpumem is the per-instance GPU memory quota read by the
             # Olares gpu-inject webhook (accelerator is -1/auto, can't carry it).
