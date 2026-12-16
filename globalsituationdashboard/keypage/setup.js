@@ -1,6 +1,6 @@
 'use strict';
 const el = id => document.getElementById(id);
-const zh = navigator.language.startsWith('zh');
+const zh = new URLSearchParams(location.search).get('lang') === 'zh-CN';
 const text = (en, cn) => zh ? cn : en;
 const toggle = el('toggle');
 const copies = document.querySelectorAll('[data-copy]');
@@ -11,12 +11,13 @@ let revision = 0;
 // Some embedded browsers isolate the clipboard of a cross-origin frame.
 if (window.self !== window.top) {
   const link = el('popout');
+  link.href = zh ? '/?lang=zh-CN' : '/?lang=en';
   link.hidden = false;
   if (zh) link.textContent = '无法粘贴？在独立窗口打开';
 }
 
 if (zh) {
-  document.documentElement.lang = 'zh';
+  document.documentElement.lang = 'zh-CN';
   el('title').textContent = '连接 Lares';
   el('intro').textContent = '在 Lares 打开 Settings → MCP → Add server，选择 Streamable HTTP 并填写服务名称。';
   el('keyLabel').textContent = 'API 密钥';

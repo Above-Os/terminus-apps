@@ -1,15 +1,20 @@
 (() => {
   const origin = document.currentScript.dataset.keys;
-  const zh = navigator.language.startsWith('zh');
-  const label = zh ? 'API 密钥' : 'API key';
   const button = document.createElement('button');
   button.type = 'button';
   button.id = 'olares-api-key';
-  button.title = label;
-  button.setAttribute('aria-label', label);
   button.setAttribute('aria-haspopup', 'dialog');
   button.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="5"/><path d="M11.5 11.5 21 2m-4 4 3 3m-6 0 3 3"/></svg><span></span>';
-  button.lastChild.textContent = label;
+  // The dashboard sets <html lang> after its language resources load.
+  function syncLanguage() {
+    const lang = document.documentElement.lang.toLowerCase();
+    const zh = ['zh', 'zh-cn', 'zh-hans'].includes(lang);
+    button.lang = zh ? 'zh-CN' : 'en';
+    button.title = button.lastChild.textContent = zh ? 'API 密钥' : 'API key';
+    button.setAttribute('aria-label', button.title);
+  }
+  syncLanguage();
+  new MutationObserver(syncLanguage).observe(document.documentElement, { attributeFilter: ['lang'] });
   const css = document.createElement('style');
   css.textContent = `
     #olares-api-key { display:inline-flex; align-items:center; justify-content:center; gap:5px; flex:none;
@@ -26,6 +31,8 @@
   `;
   document.head.append(css);
   button.onclick = () => {
+    const label = button.title;
+    const zh = button.lang === 'zh-CN';
     const dialog = document.createElement('dialog');
     dialog.id = 'olares-key-dialog';
     dialog.setAttribute('aria-label', label);
@@ -36,7 +43,7 @@
     const frame = document.createElement('iframe');
     frame.title = label;
     frame.allow = 'clipboard-write';
-    frame.src = origin;
+    frame.src = origin + '/?lang=' + button.lang;
     dialog.append(close, frame);
     dialog.onclose = () => dialog.remove();
     dialog.onclick = event => { if (event.target === dialog) dialog.close(); };

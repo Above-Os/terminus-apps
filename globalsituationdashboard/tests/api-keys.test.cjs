@@ -77,7 +77,8 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   runInNewContext(readFileSync(join(chart, 'keypage/setup.js'), 'utf8'), {
     document: { getElementById: el, querySelectorAll: () => buttons, addEventListener() {} },
     window: { self: {}, top: {}, addEventListener() {} },
-    navigator: { language: 'en', clipboard: { writeText: async value => clipboard.push(value) } },
+    URLSearchParams, location: { search: '?lang=en' },
+    navigator: { language: 'zh-CN', clipboard: { writeText: async value => clipboard.push(value) } },
     clearTimeout,
     fetch: async path => {
       requests.push(path);
@@ -86,6 +87,8 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(el('popout').hidden, false);
+  assert.equal(el('popout').href, '/?lang=en');
+  assert.equal(el('toggle').textContent, 'Show key and JSON');
   assert.match(readFileSync(join(chart, 'keypage/index.html'), 'utf8'),
     /id="popout" href="\/" target="_blank" rel="noopener noreferrer" hidden/);
   assert.deepEqual(requests, ['/endpoint.json']);
@@ -96,4 +99,35 @@ test('copy actions write the MCP URL, key and Lares headers while masked', async
   assert.deepEqual(clipboard, [mcp, key, JSON.stringify({ 'X-WorldMonitor-Key': key })]);
   assert.equal(el('key').value, '');
   assert.equal(el('headers').value, '');
+});
+
+test('toolbar follows the dashboard language and passes only supported locales to the frame', () => {
+  const root = { lang: 'en' };
+  const elements = {};
+  let update;
+  const document = {
+    documentElement: root, currentScript: { dataset: { keys: 'https://keys.example.invalid' } },
+    body: { append() {} }, head: { append() {} }, querySelector() { return null; },
+    createElement(tag) {
+      return elements[tag] = { lastChild: {}, setAttribute() {}, append() {}, showModal() {} };
+    },
+  };
+  class MutationObserver {
+    constructor(fn) { this.fn = fn; }
+    observe(target) { if (target === root) update = this.fn; }
+  }
+  require('node:vm').runInNewContext(readFileSync(join(chart, 'keypage/button.js'), 'utf8'), {
+    document, MutationObserver, window: { addEventListener() {} }, navigator: { language: 'zh-CN' },
+  });
+  const toolbar = elements.button;
+  assert.equal(toolbar.title, 'API key');
+  for (const [lang, label, expected] of [
+    ['zh-CN', 'API 密钥', 'zh-CN'], ['en', 'API key', 'en'], ['de', 'API key', 'en'],
+  ]) {
+    root.lang = lang;
+    update();
+    assert.equal(toolbar.lastChild.textContent, label);
+    toolbar.onclick();
+    assert.equal(elements.iframe.src, 'https://keys.example.invalid/?lang=' + expected);
+  }
 });
