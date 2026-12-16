@@ -72,7 +72,7 @@ async function setup() {
   el('url').value = mcp;
   el('source').textContent = custom
     ? 'Showing the first configured operator key.'
-    : 'Auto-generated for MCP. Set WORLDMONITOR_VALID_KEYS to replace it and enable REST access.';
+    : 'Auto-generated for MCP.';
   for (const b of copies) b.disabled = false;
   toggle.disabled = false;
 }
