@@ -1,0 +1,64 @@
+# Backs the invisible "api" entrance (authLevel internal) so agents can reach
+# the MCP server and REST API without an Olares login. Only /api/ is
+# forwarded. Static paths can fall back to dashboard.html on the web server.
+{{/* IP-based limits can be shared behind the entrance. Authenticated MCP
+minute limits are per operator key. Give independent agents distinct keys. */ -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-gateway-config
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  default.conf: |
+    # The gateway has no Olares login. Match exact, case-sensitive key bytes.
+    # Hex escapes prevent operator input from becoming nginx directives.
+    map $http_x_worldmonitor_key $operator_allowed {
+      default 0;
+      {{- range $raw := splitList "," (.Values.olaresEnv.WORLDMONITOR_VALID_KEYS | default "") }}
+      {{- $key := trim $raw }}
+      {{- if $key }}
+      {{ printf "~^%s$" (regexReplaceAll "(..)" (printf "%x" $key) "\\x$1") | quote }} 1;
+      {{- end }}
+      {{- end }}
+    }
+
+    server {
+      listen 8081;
+      access_log off;
+      error_log /dev/stderr;
+
+      client_max_body_size 16m;
+      proxy_http_version 1.1;
+      proxy_buffering off;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;
+      proxy_set_header Cookie "";
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Host $http_host;
+      proxy_set_header X-Forwarded-Proto https;
+      # This entrance authenticates API keys, not client-supplied proxy chains.
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header Forwarded "";
+      proxy_set_header CF-Connecting-IP "";
+      proxy_set_header True-Client-IP "";
+
+      location = /healthz {
+        default_type text/plain;
+        return 200 'ok';
+      }
+
+      # Browser session minting and diagnostics belong to the private UI.
+      location = /api/wm-session { return 404; }
+      location = /api/sidecar-health { return 404; }
+
+      location /api/ {
+        if ($operator_allowed = 0) { return 401; }
+        proxy_pass http://worldmonitor:8080;
+      }
+
+      location / {
+        return 404;
+      }
+    }
