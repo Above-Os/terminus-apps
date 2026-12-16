@@ -4,13 +4,13 @@
   button.type = 'button';
   button.id = 'olares-api-key';
   button.setAttribute('aria-haspopup', 'dialog');
-  button.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="15" r="5"/><path d="M11.5 11.5 21 2m-4 4 3 3m-6 0 3 3"/></svg><span></span>';
+  button.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 3v5m6-5v5M5 8h14M6 8v4a6 6 0 0 0 12 0V8m-6 10v3"/></svg><span></span>';
   // The dashboard sets <html lang> after its language resources load.
   function syncLanguage() {
     const lang = document.documentElement.lang.toLowerCase();
     const zh = ['zh', 'zh-cn', 'zh-hans'].includes(lang);
     button.lang = zh ? 'zh-CN' : 'en';
-    button.title = button.lastChild.textContent = zh ? 'API 密钥' : 'API key';
+    button.title = button.lastChild.textContent = zh ? 'MCP 接入' : 'MCP Setup';
     button.setAttribute('aria-label', button.title);
   }
   syncLanguage();
@@ -31,8 +31,8 @@
   `;
   document.head.append(css);
   button.onclick = () => {
-    const label = button.title;
     const zh = button.lang === 'zh-CN';
+    const label = zh ? '连接 Lares 或其他 MCP 客户端' : 'Connect Lares or other MCP clients';
     const dialog = document.createElement('dialog');
     dialog.id = 'olares-key-dialog';
     dialog.setAttribute('aria-label', label);

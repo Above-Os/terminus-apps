@@ -120,14 +120,16 @@ test('toolbar follows the dashboard language and passes only supported locales t
     document, MutationObserver, window: { addEventListener() {} }, navigator: { language: 'zh-CN' },
   });
   const toolbar = elements.button;
-  assert.equal(toolbar.title, 'API key');
+  assert.equal(toolbar.title, 'MCP Setup');
   for (const [lang, label, expected] of [
-    ['zh-CN', 'API 密钥', 'zh-CN'], ['en', 'API key', 'en'], ['de', 'API key', 'en'],
+    ['zh-CN', 'MCP 接入', 'zh-CN'], ['en', 'MCP Setup', 'en'], ['de', 'MCP Setup', 'en'],
   ]) {
     root.lang = lang;
     update();
     assert.equal(toolbar.lastChild.textContent, label);
     toolbar.onclick();
+    assert.equal(elements.iframe.title, expected === 'zh-CN'
+      ? '连接 Lares 或其他 MCP 客户端' : 'Connect Lares or other MCP clients');
     assert.equal(elements.iframe.src, 'https://keys.example.invalid/?lang=' + expected);
   }
 });

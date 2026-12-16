@@ -18,7 +18,8 @@ if (window.self !== window.top) {
 
 if (zh) {
   document.documentElement.lang = 'zh-CN';
-  el('title').textContent = '连接 Lares';
+  document.title = '全球态势看板 · MCP 接入';
+  el('title').textContent = '连接 Lares 或其他 MCP 客户端';
   el('intro').textContent = '在 Lares 打开 Settings → MCP → Add server，选择 Streamable HTTP 并填写服务名称。';
   el('keyLabel').textContent = 'API 密钥';
   el('hint').textContent = '把地址和完整的 JSON 分别粘贴到 Lares 的 MCP URL 和 Headers 中。不要在对话或截图中分享密钥和 JSON。';
