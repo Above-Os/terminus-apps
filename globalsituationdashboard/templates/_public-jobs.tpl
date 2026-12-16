@@ -5,6 +5,128 @@ adapt('lib/food-prices-adapters/csblv', [
   ['/PCC/PCC010m', '/PCC/PCC010M']
 ]);
 
+// WTO World Tariff Profiles publishes the same simple MFN averages as
+// TP_A_0010/0160/0430. Only use complete, same-year observations.
+async function readProfiles(year) {
+  const r = await fetch('https://www.wto.org/english/res_e/statis_e/daily_update_e/tariff_profiles/TariffProfilesSummary_E.zip', {signal: AbortSignal.timeout(25000)});
+  if (!r.ok) throw Error('WTO profiles HTTP ' + r.status);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > 1048576) throw Error('Oversized WTO profiles');
+    chunks.push(chunk);
+  }
+  const x = await import('@e965/xlsx');
+  const zip = x.CFB.read(Buffer.concat(chunks), {type:'buffer'});
+  function table(kind, label) {
+    const index = zip.FullPaths.findIndex(path => path.includes('/Summ_' + kind + '_EN_WTP') && path.endsWith('.xlsx'));
+    const book = x.read(zip.FileIndex[index].content, {type:'buffer', sheetRows:350});
+    const rows = x.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], {header:1});
+    if (rows[1]?.[1] !== label || rows[2]?.[2] !== 'Year of MFN applied tariff' ||
+        rows[2]?.[4] !== 'Simple average' || rows[3]?.[5] !== 'MFN applied')
+      throw Error('Unexpected WTO columns');
+    const rates = new Map();
+    for (const [code, name, period, , , raw] of rows.slice(5)) {
+      if (!/^\d{3}$/.test(code) || !WTO_CODE_TO_ISO2[code] || !name?.trim() ||
+          !Number.isInteger(period) || period < year - 3 || period > year ||
+          !/^\d+(\.\d+)?$/.test(String(raw).trim()) || +raw > 100) continue;
+      if (rates.has(code)) throw Error('Duplicate WTO reporter');
+      rates.set(code, {ReportingEconomyCode:code, ReportingEconomy:name.trim(), Year:period, Value:+raw});
+    }
+    return rates;
+  }
+  const all = table('all', 'All products');
+  const ag = table('ag', 'Agricultural products');
+  const nonag = table('nonag', 'Non-agricultural products');
+  const codes = [...all.keys()].filter(c => ag.get(c)?.Year === all.get(c).Year && nonag.get(c)?.Year === all.get(c).Year);
+  if (codes.length < 100) throw Error('Insufficient WTO coverage');
+  return {
+    all: codes.map(c => ({...all.get(c), IndicatorCode:'TP_A_0010'})),
+    ag: codes.map(c => ag.get(c)), nonag: codes.map(c => nonag.get(c)),
+    reporters: codes.map(c => WTO_CODE_TO_ISO2[c])
+  };
+}
+adapt('supply-chain-trade', [
+  ['async function fetchTradeBarriers() {', 'let profileRequest;\n' + readProfiles.toString() + '\nasync function fetchTradeBarriers() {'],
+  ['const allNonAgri = [];', `const allNonAgri = [];
+  if (!process.env.WTO_API_KEY) {
+    const p = await (profileRequest ??= readProfiles(currentYear));
+    allAgri.push(p.ag);
+    allNonAgri.push(p.nonag);
+  }`],
+  ['const allResults = [];', `const allResults = [];
+  if (!process.env.WTO_API_KEY) {
+    const p = await (profileRequest ??= readProfiles(currentYear));
+    allResults.push(p.all);
+  }`],
+  ['const re = restrictions.status', `if (profileRequest && (barriers.status === 'rejected' || restrictions.status === 'rejected'))
+    console.warn('WTO public profiles unavailable');
+  const re = restrictions.status`],
+  ...[['barriers', 'dateDistributed'], ['restrictions', 'notifiedAt']].flatMap(([field, date]) => [
+    [date + ": year, sourceUrl: 'https://stats.wto.org'", date + ": year, sourceUrl: process.env.WTO_API_KEY ? 'https://stats.wto.org' : 'https://data.wto.org/dataset/wtp'"],
+    ['return { ' + field + ', _reporterCountries: getReporterIso2(),',
+     'return { ' + field + ', _reporterCountries: profileRequest ? (await profileRequest).reporters : getReporterIso2(),']
+  ])
+]);
+
+// Use USDA's public PSD country files when the API key is absent. Each
+// archive is downloaded once per run. Keep the upstream PSD parser and gates.
+async function psdArchive(group, year) {
+  const url = 'https://apps.fas.usda.gov/psdonline/downloads/psd_' + group + '_csv.zip';
+  const r = await fetch(url, {signal: AbortSignal.timeout(45000)});
+  if (!r.ok) throw Error('PSD archive HTTP ' + r.status);
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > 8 * 1024 * 1024) throw Error('Oversized PSD archive');
+    chunks.push(chunk);
+  }
+  const x = await import('@e965/xlsx');
+  const zip = x.CFB.read(Buffer.concat(chunks), {type:'buffer'});
+  const file = x.CFB.find(zip, 'psd_' + group + '.csv');
+  const lines = file.content.toString('utf8').split(/\r?\n/);
+  if (lines[0] !== 'Commodity_Code,Commodity_Description,Country_Code,Country_Name,Market_Year,Calendar_Year,Month,Attribute_ID,Attribute_Description,Unit_ID,Unit_Description,Value')
+    throw Error('Unexpected PSD columns');
+  // Discard historical rows before parsing, including quoted names with commas.
+  const recent = lines.filter(line => line.includes(',' + year + ',') || line.includes(',' + (year - 1) + ','));
+  const result = Papa.parse(recent.join('\n'), {delimiter:','});
+  if (result.errors.length) throw Error('Invalid PSD CSV');
+  return result.data;
+}
+async function publicPsd(code, year) {
+  const group = ['2222000','4243000'].includes(code) ? 'oilseeds' : 'grains_pulses';
+  const table = await (archives[group] ??= psdArchive(group, year));
+  const rows = [], sums = new Map(), seen = new Set(), reporters = new Set();
+  for (const [id, , country, , market, calendar, month, attr, , unit, , value] of table) {
+    if (id !== code || +market !== year || ![20,28,57,86,88,125,176,178].includes(+attr)) continue;
+    const key = country + ':' + attr;
+    if (!/^[A-Z][A-Z0-9]$/.test(country) || seen.has(key) || +unit !== 8 ||
+        !/^\d+(\.\d+)?$/.test(value) || !/^\d{4}$/.test(calendar) || !(+month >= 1 && +month <= 12))
+      throw Error('Invalid PSD observation');
+    seen.add(key);
+    reporters.add(country);
+    rows.push({countryCode:country, commodityCode:code, marketYear:year, calendarYear:+calendar,
+      month:+month, attributeId:+attr, unitId:8, value:+value});
+    sums.set(+attr, (sums.get(+attr) || 0) + Number(value));
+  }
+  if (!rows.length) return {rows};
+  if (reporters.size < 50 || rows.length !== reporters.size * 8 ||
+      rows.some(r => r.calendarYear !== rows[0].calendarYear || r.month !== rows[0].month))
+    throw Error('Incomplete or mixed PSD release');
+  // Bulk files contain disjoint reporting areas (including the EU), no world row.
+  for (const [attributeId, value] of sums) rows.push({...rows[0], countryCode:'00', attributeId, value});
+  return {rows};
+}
+adapt('food-stocks', [
+  ["if (!apiKey) throw new Error('USDA_FAS_PSD_API_KEY is required');", ''],
+  ["if (!apiKey) throw new Error('USDA_FAS_PSD_API_KEY is required for PSD ingestion');",
+    'if (!apiKey) return publicPsd(commodity.code, year);'],
+  ['function resolvePsdApiKey(explicit) {', 'const archives = {};\n' + psdArchive + '\n' + publicPsd + '\nfunction resolvePsdApiKey(explicit) {'],
+  ['sourceVersion: FOOD_STOCKS_SOURCE_VERSION,', "sourceVersion: resolvePsdApiKey() ? FOOD_STOCKS_SOURCE_VERSION : 'usda-psd-bulk-v1',"]
+]);
+
 // Inject these functions into the pinned seeders. The original validators,
 // content-age checks, activation markers and Redis writers remain in charge.
 async function publicJapan() {

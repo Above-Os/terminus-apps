@@ -26,7 +26,7 @@ data:
         provincial-511) test -n "${ONTARIO_511_KEY:-}${ALBERTA_511_KEY:-}${MANITOBA_511_KEY:-}" || echo "no provincial 511 key" ;;
         earnings-calendar) test -n "${FINNHUB_API_KEY:-}" || echo FINNHUB_API_KEY ;;
         fire-detections) test -n "${NASA_FIRMS_API_KEY:-}" || echo NASA_FIRMS_API_KEY ;;
-        food-stocks) test -n "${USDA_FAS_PSD_API_KEY:-}" || echo USDA_FAS_PSD_API_KEY ;;
+        food-stocks) test -n "${USDA_FAS_PSD_API_KEY:-}" || echo "public PSD scheduled by bundle-resilience" ;;
         health-air-quality) test -n "${OPENAQ_API_KEY:-}" || echo OPENAQ_API_KEY ;;
         no2-activity) test -n "${CDSE_CLIENT_ID:-}" && test -n "${CDSE_CLIENT_SECRET:-}" || echo CDSE_CLIENT_ID/CDSE_CLIENT_SECRET ;;
         recovery-import-hhi|recovery-reexport-share) test -n "${COMTRADE_API_KEYS:-}" || echo COMTRADE_API_KEYS ;;
@@ -36,14 +36,16 @@ data:
 
     # Country detail needs both feeds. Prime them before the long bundle jobs.
     set -- /app/scripts/seed-security-advisories.mjs /app/scripts/seed-sanctions-pressure.mjs
+    # Refresh WTO inputs before scoring, then publish history after the score refresh.
+    set -- "$@" /app/scripts/seed-supply-chain-trade.mjs
     for file in /app/scripts/seed-*.mjs; do
       case "$file" in
-        "$1"|"$2") continue ;;
+        "$1"|"$2"|"$3"|*/seed-country-history.mjs) continue ;;
       esac
       set -- "$@" "$file"
     done
 
-    for file in "$@"; do
+    for file in "$@" /app/scripts/seed-country-history.mjs; do
       script=${file##*/}
       name=${script#seed-}
       name=${name%.mjs}
