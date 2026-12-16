@@ -131,6 +131,8 @@ spec:
 
               def copy_tree(source, target):
                   for item in source.iterdir():
+                      if source == src and item.name == "wrappers":
+                          continue  # llm-init generates these executable helpers.
                       out = target / item.name
                       mode = item.lstat().st_mode
                       if stat.S_ISDIR(mode):
@@ -159,7 +161,9 @@ spec:
               if not os.access(dst, os.R_OK | os.W_OK | os.X_OK):
                   sys.exit("Cannot access Common runtime directory")
               if os.path.lexists(dst / spec):
-                  validate(dst / spec)
+                  if not stat.S_ISREG((dst / spec).lstat().st_mode):
+                      sys.exit("Expected a regular Common model card")
+                  # Existing cards belong to llm-init, even if they need repair.
                   if os.path.lexists(ready) and not ready.is_symlink() and not list(ready.iterdir()):
                       ready.rmdir()
                   sys.exit(0)
@@ -170,16 +174,13 @@ spec:
                   if os.path.lexists(stage):
                       shutil.rmtree(stage)
                   names = {entry.name for entry in src.iterdir()}
-                  if not names:
+                  if spec not in names:
                       sys.exit(0)
-                  if spec not in names or names.intersection({stage.name, ready.name}):
-                      sys.exit("Incomplete legacy state or reserved names. Check Cache before retrying.")
+                  if names.intersection({stage.name, ready.name}):
+                      sys.exit("Reserved migration names in Cache. Contact support.")
                   stage.mkdir()
                   copy_tree(src, stage)
                   validate(stage / spec)
-                  # llm-init regenerates the executable helpers for the current engine.
-                  if (stage / "wrappers").is_dir():
-                      shutil.rmtree(stage / "wrappers")
                   stage.rename(ready)
               if not stat.S_ISDIR(ready.lstat().st_mode):
                   sys.exit("Unsafe pending migration directory")
@@ -211,20 +212,35 @@ spec:
         # Patch mode before llm-init starts so /translate mounts immediately
         # even on llm-init v1.3.6 without overlayModeFromEnvSeed.
         - name: migrate-translate-mode
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
             - |
-              set -e
-              SPEC=/run/llm-init/model-spec.json
-              if [ ! -f "$SPEC" ]; then
-                exit 0
-              fi
-              if grep -qE '"mode"[[:space:]]*:[[:space:]]*"chat"' "$SPEC"; then
-                sed -i 's/"mode"[[:space:]]*:[[:space:]]*"chat"/"mode": "translate"/' "$SPEC"
-                echo "upgraded model-spec mode chat -> translate"
-              fi
+              import json
+              import os
+              import stat
+              import sys
+              import tempfile
+              from pathlib import Path
+
+              path = Path(sys.argv[1])
+              try:
+                  if not stat.S_ISREG(path.lstat().st_mode):
+                      sys.exit("Expected a regular Common model card")
+                  card = json.loads(path.read_bytes())
+              except FileNotFoundError:
+                  sys.exit(0)
+              except (ValueError, PermissionError):
+                  print("Cannot read the existing card. Leaving it unchanged for llm-init.")
+                  sys.exit(0)
+              if isinstance(card, dict) and card.get("mode") == "chat":
+                  card["mode"] = "translate"
+                  with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                      tmp.write(json.dumps(card, ensure_ascii=False).encode())
+                  os.replace(tmp.name, path)
+            - /run/llm-init/model-spec.json
           volumeMounts:
             - name: run-state
               mountPath: /run/llm-init
@@ -303,6 +319,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
