@@ -9,7 +9,7 @@ const chart = join(__dirname, '..');
 function render(...extra) {
   return execFileSync(process.env.HELM || 'helm', [
     'template', 'dashboard', chart, '--set-string',
-    'user.zone=example.invalid,userspace.appCache=/tmp/cache,bfl.username=owner,domain.api=api.example.invalid',
+    'user.zone=example.invalid,userspace.appCache=/tmp/cache,bfl.username=owner,domain.api=api.example.invalid,domain.dashboard=d.example.invalid,domain.keys=k.example.invalid',
     ...extra,
   ], { encoding: 'utf8' });
 }
@@ -49,10 +49,48 @@ test('the private owner page and API use separate listeners', () => {
   const manifest = readFileSync(join(chart, 'OlaresManifest.yaml'), 'utf8').replaceAll('\r', '');
   assert.match(manifest, /- name: keys\n  host: worldmonitor-keys\n  port: 8082\n(?:  .*\n)*?  authLevel: private\n/);
   const yaml = render('--set-string', 'olaresEnv.USE_OLARES_ROUTER=false');
+  assert.match(manifest, /- name: keys\n(?:  .*\n)*?  invisible: true/);
+  assert.match(yaml, /const host = "k\.example\.invalid"/);
+  assert.match(yaml, /frame-ancestors https:\/\/d\.example\.invalid;/);
+  assert.match(yaml, /mountPath: \/usr\/share\/nginx\/html\/dashboard.html/);
+  assert.match(yaml, /frame\.allow = 'clipboard-write'/);
   const [internal, owner] = yaml.split('listen 8081;')[1].split('listen 8082;');
   assert.doesNotMatch(internal, /key\.json|\/srv\/keypage/);
   assert.match(owner, /if \(\$http_x_bfl_user != "owner"\) \{ return 403; \}/);
   assert.match(owner, /private, no-store/);
   assert.match(owner, /location = \/key\.json \{\s+if \(\$http_x_key_request != "reveal"\)/);
   assert.match(owner, /location \/ \{ return 404; \}/);
+});
+
+test('copy actions write the MCP URL, key and Lares headers while masked', async () => {
+  const { runInNewContext } = require('node:vm');
+  const fields = new Map();
+  const el = id => {
+    if (!fields.has(id)) fields.set(id, { setAttribute() {} });
+    return fields.get(id);
+  };
+  const buttons = ['url', 'key', 'headers'].map(copy => ({ dataset: { copy }, disabled: true }));
+  const clipboard = [];
+  const mcp = 'https://api.example.invalid/api/mcp';
+  const key = 'test-only';
+  const requests = [];
+  runInNewContext(readFileSync(join(chart, 'keypage/setup.js'), 'utf8'), {
+    document: { getElementById: el, querySelectorAll: () => buttons, addEventListener() {} },
+    window: { addEventListener() {} },
+    navigator: { language: 'en', clipboard: { writeText: async value => clipboard.push(value) } },
+    clearTimeout,
+    fetch: async path => {
+      requests.push(path);
+      return { ok: true, json: async () => path === '/endpoint.json' ? { mcp } : { key } };
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, ['/endpoint.json']);
+  for (const button of buttons) {
+    assert.equal(button.disabled, false);
+    await button.onclick();
+  }
+  assert.deepEqual(clipboard, [mcp, key, JSON.stringify({ 'X-WorldMonitor-Key': key })]);
+  assert.equal(el('key').value, '');
+  assert.equal(el('headers').value, '');
 });

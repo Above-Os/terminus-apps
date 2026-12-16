@@ -1,6 +1,8 @@
 {{- $keys := include "worldmonitor.operatorKeys" . -}}
 {{- $api := trimSuffix "/" (trimPrefix "https://" (dig "api" "" (.Values.domain | default dict))) -}}
 {{- $owner := dig "username" "" (.Values.bfl | default dict) -}}
+{{- $dashboard := trimSuffix "/" (trimPrefix "https://" (dig "dashboard" "" (.Values.domain | default dict))) -}}
+{{- if and $dashboard (not (regexMatch "^[a-zA-Z0-9.-]+$" $dashboard)) }}{{ fail "Invalid dashboard hostname" }}{{ end }}
 # Backs the invisible "api" entrance (authLevel internal) so agents can reach
 # the MCP server and REST API without an Olares login. Only /api/ is
 # forwarded. Static paths can fall back to dashboard.html on the web server.
@@ -94,9 +96,8 @@ stringData:
       if_modified_since off;
       add_header Cache-Control "private, no-store" always;
       add_header X-Content-Type-Options nosniff always;
-      add_header X-Frame-Options DENY always;
       add_header Referrer-Policy no-referrer always;
-      add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" always;
+      add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors {{ if $dashboard }}https://{{ $dashboard }}{{ else }}'none'{{ end }}; form-action 'none'" always;
       {{- if and $owner $api }}
       if ($http_x_bfl_user != {{ $owner | quote }}) { return 403; }
       {{- else }}
