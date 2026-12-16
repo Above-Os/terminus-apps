@@ -90,7 +90,9 @@ async function psdArchive(group, year) {
   if (lines[0] !== 'Commodity_Code,Commodity_Description,Country_Code,Country_Name,Market_Year,Calendar_Year,Month,Attribute_ID,Attribute_Description,Unit_ID,Unit_Description,Value')
     throw Error('Unexpected PSD columns');
   // Discard historical rows before parsing, including quoted names with commas.
-  const recent = lines.filter(line => line.includes(',' + year + ',') || line.includes(',' + (year - 1) + ','));
+  // The first probe fills the group cache for all three upstream marketing years.
+  const years = [year, year - 1, year - 2].map(y => ',' + y + ',');
+  const recent = lines.filter(line => years.some(token => line.includes(token)));
   const result = Papa.parse(recent.join('\n'), {delimiter:','});
   if (result.errors.length) throw Error('Invalid PSD CSV');
   return result.data;
@@ -119,12 +121,18 @@ async function publicPsd(code, year) {
   for (const [attributeId, value] of sums) rows.push({...rows[0], countryCode:'00', attributeId, value});
   return {rows};
 }
+function labelPsdWorld(snapshot, apiKey) {
+  const world = snapshot[FOOD_STOCKS_WORLD_KEY];
+  if (world) world.aggregationMethod = apiKey ? 'usda-world' : 'sum-of-reporting-areas';
+}
 adapt('food-stocks', [
   ["if (!apiKey) throw new Error('USDA_FAS_PSD_API_KEY is required');", ''],
   ["if (!apiKey) throw new Error('USDA_FAS_PSD_API_KEY is required for PSD ingestion');",
     'if (!apiKey) return publicPsd(commodity.code, year);'],
-  ['function resolvePsdApiKey(explicit) {', 'const archives = {};\n' + psdArchive + '\n' + publicPsd + '\nfunction resolvePsdApiKey(explicit) {'],
-  ['sourceVersion: FOOD_STOCKS_SOURCE_VERSION,', "sourceVersion: resolvePsdApiKey() ? FOOD_STOCKS_SOURCE_VERSION : 'usda-psd-bulk-v1',"]
+  ['function resolvePsdApiKey(explicit) {', 'const archives = {};\n' + psdArchive + '\n' + publicPsd + '\n' + labelPsdWorld + '\nfunction resolvePsdApiKey(explicit) {'],
+  ['const snapshot = assembleFoodStocksSnapshot(allRecords);',
+   'const snapshot = assembleFoodStocksSnapshot(allRecords);\n  labelPsdWorld(snapshot, apiKey);'],
+  ['sourceVersion: FOOD_STOCKS_SOURCE_VERSION,', "sourceVersion: resolvePsdApiKey() ? FOOD_STOCKS_SOURCE_VERSION : 'usda-psd-bulk-v2',"]
 ]);
 
 // Inject these functions into the pinned seeders. The original validators,
