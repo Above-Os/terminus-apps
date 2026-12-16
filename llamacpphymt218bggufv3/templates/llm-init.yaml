@@ -103,24 +103,93 @@ spec:
             type: DirectoryOrCreate
       initContainers:
         - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
-            - -ec
+            - python3
+            - -I
+            - -c
             - |
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                # Publish the config last so an interrupted copy can be retried.
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
+              import json
+              import os
+              import shutil
+              import stat
+              import sys
+              from pathlib import Path
+
+              src, dst = map(Path, sys.argv[1:])
+              spec = "model-spec.json"
+              stage = dst / ".hy-mt-copy"
+              ready = dst / ".hy-mt-publish"
+
+              def validate(path):
+                  if not stat.S_ISREG(path.lstat().st_mode):
+                      sys.exit("Expected a regular model card: " + str(path))
+                  with path.open("rb") as stream:
+                      card = json.load(stream)
+                  if not isinstance(card, dict) or not card:
+                      sys.exit("Invalid model card: " + str(path))
+
+              def copy_tree(source, target):
+                  for item in source.iterdir():
+                      out = target / item.name
+                      mode = item.lstat().st_mode
+                      if stat.S_ISDIR(mode):
+                          out.mkdir()
+                          copy_tree(item, out)
+                      elif stat.S_ISREG(mode):
+                          with item.open("rb") as reader, out.open("xb") as writer:
+                              shutil.copyfileobj(reader, writer)
+                      else:
+                          sys.exit("Unsupported legacy entry: " + str(item))
+
+              def publish(folder, target):
+                  for item in list(folder.iterdir()):
+                      if item == ready / spec:
+                          continue
+                      out = target / item.name
+                      if item.is_dir() and os.path.lexists(out):
+                          if not stat.S_ISDIR(out.lstat().st_mode):
+                              sys.exit("Unsafe Common directory: " + str(out))
+                          publish(item, out)
+                          item.rmdir()
+                      else:
+                          item.replace(out)
+
+              os.umask(0o077)
+              if not os.access(dst, os.R_OK | os.W_OK | os.X_OK):
+                  sys.exit("Cannot access Common runtime directory")
+              if os.path.lexists(dst / spec):
+                  validate(dst / spec)
+                  if os.path.lexists(ready) and not ready.is_symlink() and not list(ready.iterdir()):
+                      ready.rmdir()
+                  sys.exit(0)
+
+              # A partial copy is disposable. A complete snapshot can finish publishing
+              # after interruption, without mixing it with another version of Cache.
+              if not os.path.lexists(ready):
+                  if os.path.lexists(stage):
+                      shutil.rmtree(stage)
+                  names = {entry.name for entry in src.iterdir()}
+                  if not names:
+                      sys.exit(0)
+                  if spec not in names or names.intersection({stage.name, ready.name}):
+                      sys.exit("Incomplete legacy state or reserved names. Check Cache before retrying.")
+                  stage.mkdir()
+                  copy_tree(src, stage)
+                  validate(stage / spec)
+                  # llm-init regenerates the executable helpers for the current engine.
+                  if (stage / "wrappers").is_dir():
+                      shutil.rmtree(stage / "wrappers")
+                  stage.rename(ready)
+              if not stat.S_ISDIR(ready.lstat().st_mode):
+                  sys.exit("Unsafe pending migration directory")
+              validate(ready / spec)
+              publish(ready, dst)
+              (ready / spec).replace(dst / spec)
+              ready.rmdir()
+              print("Migrated Hy-MT runtime state to Common")
+            - /legacy-run-state
+            - /run/llm-init
           volumeMounts:
             - name: legacy-run-state
               mountPath: /legacy-run-state
@@ -132,9 +201,11 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
         # Legacy installs (supports_translate + mode=chat) persist chat on
         # hostPath model-spec.json; disk wins over MODEL_MODE=translate env.
         # Patch mode before llm-init starts so /translate mounts immediately
@@ -162,6 +233,8 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: llm-init
           # v1.3.6 is the first tag with MODEL_MODE=translate. It also defaults
