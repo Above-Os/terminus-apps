@@ -1,0 +1,1490 @@
+{{- $relay := randAlphaNum 64 -}}
+{{- $token := randAlphaNum 64 -}}
+apiVersion: v1
+kind: Secret
+metadata: {name: bootstrap, namespace: "{{ .Release.Namespace }}"}
+stringData:
+  token: {{ $token | quote }}
+  seed: |
+    {
+      "approvals": {
+        "mode": "manual"
+      },
+      "webapp": {
+        "enabled": true,
+        "host": "127.0.0.1",
+        "port": 9119,
+        "public_url": "https://{{ first (splitList "," .Values.domain.hermesagentv3) }}"
+      },
+      "model": {
+        "default": "default-chat",
+        "provider": "custom",
+        "base_url": "https://router.{{ .Values.user.zone }}/v1",
+        "api_key": "olares",
+        "api_mode": "chat_completions"
+      },
+      "terminal": {
+        "backend": "ssh",
+        "cwd": "/home/sandbox/workspace",
+        "ssh_host": "sandbox",
+        "ssh_user": "sandbox",
+        "ssh_key": "/remote/id",
+        "ssh_port": 2222,
+        "ssh_sync_files": false,
+        "ssh_passthrough_env": false
+      }
+    }
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    worker_processes 2;
+    events { worker_connections 512; }
+    http {
+      access_log off;
+      error_log /dev/stderr warn;
+      proxy_temp_path /tmp/proxy;
+      client_body_temp_path /tmp/body;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+      map $http_origin $valid_origin { default 0; "" 1; "https://{{ first (splitList "," .Values.domain.hermesagentv3) }}" 1; }
+      map "$request_method:$http_origin" $unsafe_no_origin {
+        default 0;
+        ~^(POST|PUT|PATCH|DELETE):$ 1;
+      }
+      server {
+        listen 8080;
+        server_name {{ first (splitList "," .Values.domain.hermesagentv3) }};
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        client_max_body_size 32m;
+        client_body_timeout 120s;
+        proxy_connect_timeout 5s;
+        proxy_next_upstream off;
+        server_tokens off;
+        add_header Cache-Control "private, no-store" always;
+        location = /_live { return 204; }
+        location = /_ready { proxy_pass http://127.0.0.1:9119/api/health; proxy_set_header Host {{ first (splitList "," .Values.domain.hermesagentv3) }}; }
+        location ^~ /_exchange/ {
+          if ($host != "{{ first (splitList "," .Values.domain.hermesagentv3) }}") { return 421; }
+          if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
+          if ($http_sec_fetch_site = cross-site) { return 403; }
+          if ($valid_origin = 0) { return 403; }
+          if ($unsafe_no_origin) { return 403; }
+          client_max_body_size 8m;
+          proxy_pass http://127.0.0.1:9274;
+          proxy_pass_request_headers off;
+          proxy_set_header X-Exchange $http_x_exchange;
+          proxy_set_header X-Relay "{{ $relay }}";
+          proxy_read_timeout 45s;
+          proxy_buffering off;
+        }
+        location / {
+          proxy_set_header Accept-Encoding "";
+          sub_filter '</body>' '<script src="/_exchange/panel.js" defer></script></body>';
+          if ($host != "{{ first (splitList "," .Values.domain.hermesagentv3) }}") { return 421; }
+          if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
+          if ($http_sec_fetch_site = cross-site) { return 403; }
+          if ($valid_origin = 0) { return 403; }
+          if ($unsafe_no_origin) { return 403; }
+          proxy_pass http://127.0.0.1:9119;
+          proxy_http_version 1.1;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection $connection_upgrade;
+          proxy_set_header Host {{ first (splitList "," .Values.domain.hermesagentv3) }};
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-Host {{ first (splitList "," .Values.domain.hermesagentv3) }};
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header X-Forwarded-User "{{ .Values.bfl.username }}";
+          proxy_set_header Forwarded "";
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header Cookie "";
+          proxy_hide_header Set-Cookie;
+          proxy_hide_header Cache-Control;
+          proxy_set_header X-OpenClaw-Scopes "";
+          proxy_set_header X-Hermes-Session-Token "";
+          proxy_set_header Authorization "Bearer {{ $token }}";
+          proxy_request_buffering off;
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hermesagentv3, namespace: "{{ .Release.Namespace }}"}
+spec:
+  replicas: {{ .Values.workloads.hermesagentv3.replicaCount }}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {io.kompose.service: hermesagentv3}}
+  template:
+    metadata:
+      labels: {io.kompose.service: hermesagentv3, app: hermesagentv3}
+      annotations: {release: "{{ .Release.Revision }}", chart-version: "{{ .Chart.Version }}"}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      initContainers:
+      - name: receive
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["python3","-I","-B","/migration/boot.py","receive","hermes"]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: '2', memory: 768Mi}
+        volumeMounts:
+        - {name: legacy, mountPath: /legacy, readOnly: true}
+        - {name: migration, mountPath: /migration, readOnly: true}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /volume}
+        - {name: transient, mountPath: /scratch}
+      - name: activate
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["python3","-I","-B","/migration/boot.py","activate","hermes"]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: '2', memory: 768Mi}
+        volumeMounts:
+        - {name: migration, mountPath: /migration, readOnly: true}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /volume}
+        - {name: transient, mountPath: /scratch}
+        - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
+      - name: validate-history
+        image: docker.io/nousresearch/hermes-agent:v1.0.5@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
+        securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["/opt/hermes/.venv/bin/python","-I","-B","/migration/validate.py"]
+        resources:
+          requests: {cpu: 300m, memory: 768Mi}
+          limits: {cpu: '4', memory: 4Gi}
+        volumeMounts:
+        - {name: migration, mountPath: /migration, readOnly: true}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /opt/data}
+        - {name: transient, mountPath: /tmp, subPath: private}
+      - name: ssh-client
+        image: docker.io/nousresearch/hermes-agent:v1.0.5@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
+        securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          cp /keys/client /remote/id
+          cp /keys/server /remote/peer
+          chmod 600 /remote/id /remote/peer
+          key=$(ssh-keygen -y -f /remote/peer)
+          printf '[sandbox]:2222 %s\n' "$key" > /remote/known_hosts
+          rm /remote/peer
+        volumeMounts:
+        - {name: keys, mountPath: /keys, readOnly: true}
+        - {name: remote, mountPath: /remote}
+      containers:
+      - name: agent
+        image: docker.io/nousresearch/hermes-agent:v1.0.5@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
+        securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["/bin/sh","-ec"]
+        args:
+        - |
+          umask 077
+          export PATH="/command:$PATH"
+          services=$(mktemp -d /tmp/hermes-s6.XXXXXXXX)
+          mkdir "$services/gateway"
+          printf '%s\n' '#!/bin/sh' 'cd /opt/hermes || exit 1' 'exec /opt/hermes/.venv/bin/hermes gateway run' > "$services/gateway/run"
+          chmod 500 "$services/gateway/run"
+          exec /command/s6-svscan "$services"
+        env:
+        - {"name": "HERMES_WRITE_SAFE_ROOT", "value": "/home/sandbox/workspace"}
+        - {"name": "TERMINAL_ENV", "value": "ssh"}
+        - {"name": "TERMINAL_SSH_HOST", "value": "sandbox"}
+        - {"name": "TERMINAL_SSH_USER", "value": "sandbox"}
+        - {"name": "TERMINAL_SSH_PORT", "value": "2222"}
+        - {"name": "TERMINAL_SSH_KEY", "value": "/remote/id"}
+        - {"name": "TERMINAL_CWD", "value": "/home/sandbox/workspace"}
+        - {"name": "HOME", "value": "/opt/data/live"}
+        - {"name": "HERMES_HOME", "value": "/opt/data/live"}
+        - {"name": "OPENAI_API_KEY", "value": "olares"}
+        - {"name": "OPENAI_BASE_URL", "value": "https://router.{{ .Values.user.zone }}/v1"}
+        - {"name": "HERMES_GATEWAY_NO_SUPERVISE", "value": "1"}
+        - {"name": "API_SERVER_ENABLED", "value": "false"}
+        - {"name": "PIP_CACHE_DIR", "value": "/tmp/agent-cache/pip"}
+        - {"name": "UV_CACHE_DIR", "value": "/tmp/agent-cache/uv"}
+        - {"name": "npm_config_cache", "value": "/tmp/agent-cache/npm"}
+        - name: HERMES_DASHBOARD_SESSION_TOKEN
+          valueFrom: {secretKeyRef: {name: bootstrap, key: token}}
+        startupProbe:
+          exec: {command: ["/usr/local/bin/python3", "-I", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9119/api/health',timeout=3)"]}
+          periodSeconds: 5
+          timeoutSeconds: 4
+          failureThreshold: 60
+        livenessProbe:
+          exec: {command: ["/usr/local/bin/python3", "-I", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9119/api/health',timeout=3)"]}
+          periodSeconds: 30
+          timeoutSeconds: 6
+          failureThreshold: 5
+        volumeMounts:
+        - {name: state, mountPath: /opt/data}
+        - {name: transient, mountPath: /tmp, subPath: private}
+        - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
+        - {name: remote, mountPath: /remote, readOnly: true}
+        - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
+        resources:
+          requests: {cpu: 300m, memory: 896Mi}
+          limits: {cpu: '4', memory: 4Gi}
+      - name: exchange
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        command: ["python3","-I","-B","/opt/bridge/bridge.py"]
+        env:
+        - {name: RELAY, value: "{{ $relay }}"}
+        securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+        resources:
+          requests: {cpu: 20m, memory: 32Mi}
+          limits: {cpu: 400m, memory: 160Mi}
+        readinessProbe:
+          exec: {command: ["python3","-I","-B","-c","import socket;socket.create_connection(('127.0.0.1',9274),2).close()"]}
+          periodSeconds: 15
+          timeoutSeconds: 5
+        volumeMounts:
+        - {name: transfer, mountPath: /etc/passwd, subPath: relay-passwd, readOnly: true}
+        - {name: remote, mountPath: /remote/id, subPath: id, readOnly: true}
+        - {name: remote, mountPath: /remote/known_hosts, subPath: known_hosts, readOnly: true}
+        - {name: transfer, mountPath: /opt/bridge, readOnly: true}
+        - {name: exchange-tmp, mountPath: /tmp}
+      - name: ingress
+        image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
+        securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["nginx", "-c", "/boot/nginx.conf", "-g", "daemon off;"]
+        ports: [{name: http, containerPort: 8080}]
+        livenessProbe: {httpGet: {path: /_live, port: http}, periodSeconds: 30, timeoutSeconds: 5}
+        readinessProbe: {httpGet: {path: /_ready, port: http}, periodSeconds: 5, timeoutSeconds: 4}
+        volumeMounts:
+        - {name: boot, mountPath: /boot/nginx.conf, subPath: nginx.conf, readOnly: true}
+        - {name: tmp, mountPath: /tmp}
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {cpu: 250m, memory: 128Mi}
+      volumes:
+      - name: legacy
+        hostPath: {path: "{{ .Values.userspace.appData }}/home", type: DirectoryOrCreate}
+      - name: migration
+        configMap: {name: profile-migration}
+      - name: inbox
+        hostPath: {path: "{{ .Values.userspace.appData }}/v3/migration", type: DirectoryOrCreate}
+      - name: exchange-tmp
+        emptyDir: {medium: Memory, sizeLimit: 16Mi}
+      - name: transfer
+        configMap: {name: sandbox-transfer}
+      - name: remote
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: keys
+        secret: {secretName: sandbox-keys}
+      - name: transient
+        emptyDir: {sizeLimit: 3Gi}
+      - name: tmp
+        emptyDir: {sizeLimit: 256Mi}
+      - name: state
+        hostPath: {path: "{{ .Values.userspace.appData }}/v3/agent", type: DirectoryOrCreate}
+      - name: boot
+        secret: {secretName: bootstrap}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: hermesagentv3, namespace: "{{ .Release.Namespace }}"}
+spec:
+  selector: {app: hermesagentv3}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: sandbox-transfer, namespace: "{{ .Release.Namespace }}"}
+data:
+  transfer.py: |
+    """Bounded, explicit, single-file exchange between designated folders."""
+    import hashlib,os,re,shlex,stat,subprocess,sys
+    from pathlib import Path
+    LIMIT=8*1024*1024
+    def valid(name):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:txt|csv|json|md|pdf|png|jpg|whl|tgz)',name):
+            raise ValueError("Unsupported file name")
+    def directory(base):
+        root=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            try:os.mkdir('exchange',0o700,dir_fd=root)
+            except FileExistsError:pass
+            return os.open('exchange',os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY,dir_fd=root)
+        finally:os.close(root)
+    def receive(fd,name,blob):
+        valid(name)
+        if len(blob)>LIMIT:raise ValueError('Too large')
+        import secrets
+        tmp='.incoming-'+secrets.token_hex(16)
+        with os.fdopen(os.open(tmp,os.O_CREAT|os.O_WRONLY|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd),'wb') as f:
+            try:
+                f.write(blob)
+                f.flush()
+                os.link(tmp,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+            finally:os.unlink(tmp,dir_fd=fd)
+    def send(fd,name):
+        valid(name)
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),'rb') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>LIMIT:raise ValueError("Invalid file")
+            data=f.read(LIMIT+1)
+            if len(data)>LIMIT:raise ValueError('Too large')
+            return data
+    def worker(action,name):
+        fd=directory('/home/sandbox/workspace')
+        if action=='put':
+            data=sys.stdin.buffer.read(LIMIT+1)
+            receive(fd,name,data)
+            print(hashlib.sha256(data).hexdigest())
+        else:sys.stdout.buffer.write(send(fd,name))
+    # local client
+    def transfer(action,name):
+        valid(name)
+        if action not in ('put','get'):raise ValueError(action)
+        fd=directory(Path(os.environ.get('OPENCLAW_STATE_DIR') or os.environ['HERMES_HOME'])/'workspace')
+        try:
+            src=Path(__file__).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+            cmd=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=8','-i','/remote/id','-p','2222','sandbox@sandbox',shlex.join(['python3','-I','-c',src,action,name])]
+            blob=send(fd,name) if action=='put' else b''
+            import tempfile
+            with tempfile.TemporaryFile() as f:
+                def bound():
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_FSIZE,(LIMIT+1,LIMIT+1))
+                subprocess.run(cmd,input=blob,stdout=f,check=True,timeout=45,preexec_fn=bound)
+                f.seek(0)
+                reply=f.read(LIMIT+1)
+            if action=='get':
+                receive(fd,name,reply)
+                blob=reply
+            digest=hashlib.sha256(blob).hexdigest()
+            if action=='put' and reply.strip()!=digest.encode():raise ValueError('Checksum mismatch')
+            print(action,name,len(blob),digest)
+        finally:os.close(fd)
+    if __name__=='__main__':transfer(*sys.argv[1:])
+
+  bridge.py: |
+    """Loopback-only attachment relay, read-only filesystem except for bounded tmpfs."""
+    import hashlib,hmac,os,shlex,subprocess,sys,tempfile,resource,socket
+    from http.server import BaseHTTPRequestHandler,HTTPServer
+    from pathlib import Path
+    from importlib.util import spec_from_file_location,module_from_spec
+    spec=spec_from_file_location('transfer','/opt/bridge/transfer.py')
+    t=module_from_spec(spec)
+    spec.loader.exec_module(t)
+    worker=Path(spec.origin).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+    ssh=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=6','-i','/remote/id','-p','2222','sandbox@sandbox']
+    def bound():
+        resource.setrlimit(resource.RLIMIT_FSIZE,(t.LIMIT+1,t.LIMIT+1))
+    def call(action,name,data):
+        with tempfile.TemporaryFile() as f:
+            r=subprocess.run(ssh+[shlex.join(['python3','-I','-c',worker,action,name])],input=data,stdout=f,stderr=subprocess.DEVNULL,timeout=35,preexec_fn=bound)
+            if r.returncode:
+                return (503 if r.returncode==255 else (409 if action=='put' else 404)),b''
+            f.seek(0)
+            reply=f.read(t.LIMIT+1)
+            if len(reply)>t.LIMIT: return 413,b''
+            if action=='put':
+                if reply.strip()!=hashlib.sha256(data).hexdigest().encode():return 502,b''
+                return 201,b''
+            return 200,reply
+    class Handler(BaseHTTPRequestHandler):
+        timeout=12
+        def log_message(self,*args):pass
+        def reply(self,code,data=b'',mime='application/octet-stream',file=None):
+            self.send_response(code)
+            self.send_header('Content-Type',mime)
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('X-Content-Type-Options','nosniff')
+            if file:self.send_header('Content-Disposition','attachment; filename="'+file+'"')
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            if self.path!='/_exchange/panel.js':return self.reply(404)
+            self.reply(200,Path('/opt/bridge/panel.js').read_bytes(),'application/javascript; charset=utf-8')
+        def do_POST(self):
+            if not hmac.compare_digest(self.headers.get('X-Relay','').encode(),os.environ['RELAY'].encode()) or self.headers.get('X-Exchange')!='1':
+                return self.reply(403)
+            try:
+                _,prefix,action,name=self.path.split('/')
+                if prefix!='_exchange' or action not in ['put','get'] or self.headers.get('Transfer-Encoding'):raise ValueError()
+                t.valid(name)
+                size=int(self.headers.get('Content-Length','0'))
+                if size<0 or size>t.LIMIT or (action=='get' and size):return self.reply(413)
+                data=self.rfile.read(size)
+                if len(data)!=size:raise ValueError()
+                code,result=call(action,name,data)
+            except ValueError:return self.reply(400)
+            except (OSError,subprocess.TimeoutExpired):return self.reply(503)
+            self.reply(code,result,file=name if code==200 else None)
+    import signal
+    stopping=False
+    def request_stop(signum,frame):
+        global stopping
+        stopping=True
+    signal.signal(signal.SIGTERM,request_stop)
+    with HTTPServer(('127.0.0.1',9274),Handler) as server:
+        server.timeout=0.5
+        while not stopping:
+            server.handle_request()
+    print('exchange stopped cleanly',flush=True)
+
+
+  panel.js: |
+    (() => {
+     if(document.querySelector('olares-exchange'))return;
+     const host=document.createElement('olares-exchange');
+     document.body.append(host);
+     const root=host.attachShadow({mode:'open'});
+     function el(tag,text,parent=root){
+       const n=document.createElement(tag);
+       n.textContent=text; parent.append(n);return n;
+     }
+     el('style',':host{position:fixed;right:12px;bottom:clamp(4px,calc(100dvh - 420px),96px);z-index:2147483000;font:14px/1.55 system-ui;color:#152e35}button,input{font:inherit;border:1px solid #bbcace;border-radius:9px;padding:7px 10px;background:#fff;color:inherit;max-width:100%;box-sizing:border-box}button{cursor:pointer}button:hover{background:#e6f5f3}button:disabled{opacity:.5}section{width:min(312px,84vw);padding:16px;box-sizing:border-box;background:white;border-radius:16px;box-shadow:0 6px 32px #102a4233;border:1px solid #dce5ea;max-height:min(65vh,calc(100dvh - 52px));overflow:auto}p{margin:8px 0}input{width:100%;margin:6px 0}small,output{display:block;overflow-wrap:anywhere;margin:8px 0}output{color:#075e58}button.primary{background:#09655e;color:white}button.open{box-shadow:0 2px 12px #102a4226;float:right}');
+     const box=el('section',''),toggle=el('button','沙盒附件');
+     toggle.className='open';box.hidden=true;
+     toggle.setAttribute('aria-expanded','false');toggle.onclick=()=>{box.hidden=!box.hidden;toggle.setAttribute('aria-expanded',String(!box.hidden));toggle.textContent=box.hidden?'沙盒附件':'收起'};
+     el('strong','沙盒文件交换',box);
+     el('small','单个文件 ≤ 8 MiB · 同一应用的会话共享。上传后复制路径到对话。',box);
+     const input=el('input','',box);input.type='file';input.accept='.txt,.csv,.md,.json,.jpg,.png,.pdf,.whl,.tgz';input.setAttribute('aria-label','选择沙盒附件');
+     const put=el('button','上传到沙盒',box);put.className='primary';
+     const status=el('output','',box);status.setAttribute('aria-live','polite');
+     const copy=el('button','复制路径',box);copy.hidden=true;
+     el('p','取回沙盒生成的文件',box);
+     const name=el('input','',box);name.placeholder='例如 result.csv';name.setAttribute('aria-label','结果文件名');
+     const get=el('button','下载文件',box);
+     const dir='/home/sandbox/workspace/exchange/';
+     el('small','请让助手把结果写到 '+dir,box);
+     const valid=/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(txt|csv|json|md|pdf|png|jpg|whl|tgz)$/;
+     async function run(file){
+       const up=!!file;
+       let n=up?file.name:name.value.trim();
+       if(up && file.size>8388608){status.textContent='文件超过 8 MiB';return}
+       if(up && !valid.test(n) && input.accept.split(',').includes('.'+n.split('.').pop().toLowerCase()))
+         n='upload-'+crypto.randomUUID()+'.'+n.split('.').pop().toLowerCase();
+       if(!valid.test(n)){status.textContent='请检查文件名和类型。支持 '+input.accept;return}
+       put.disabled=get.disabled=true;copy.hidden=true;status.textContent='传输中…';
+       try{
+         const r=await fetch('/_exchange/'+(up?'put/':'get/')+n,{method:'POST',body:file||null,headers:{'X-Exchange':'1'},redirect:'error',signal:AbortSignal.timeout(50000)});
+         if(r.status!==(up?201:200))throw Error(({409:'同名文件已存在或写入被拒绝',404:'找不到文件或读取被拒绝',403:'请重新登录',413:'文件过大'})[r.status]||'传输失败，请检查沙盒连接');
+         if(up){
+           const path=dir+n;status.textContent='已上传 '+path;copy.hidden=false;
+           copy.onclick=async()=>{try{await navigator.clipboard.writeText(path);status.textContent='已复制 '+path}catch{status.textContent='请手动复制 '+path}};
+         }else{
+           if(!r.headers.get('Content-Disposition')?.startsWith('attachment;'))throw Error('请重新登录');
+           const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download=n;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);status.textContent='已请求下载 '+n;
+         }
+       }catch(e){status.textContent=e.message}finally{put.disabled=get.disabled=false}
+     }
+     put.onclick=()=>input.files[0]?run(input.files[0]):status.textContent='请先选择文件';
+     get.onclick=()=>run(null);
+    })();
+
+
+
+  relay-passwd: |
+    relay:x:10000:10000::/tmp:/usr/sbin/nologin
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: profile-migration, namespace: "{{ .Release.Namespace }}"}
+data:
+  boot.py: |
+    """Offline Olares agent migration. Only process trusted, quiescent backups."""
+    import argparse,contextlib,hashlib,json,os,re,shutil,sqlite3,stat,sys,tarfile,tempfile,time,unicodedata,zipfile
+    from pathlib import Path as P
+
+    LIMIT=1024**3
+    MAX_FILES=20000
+    FORMAT=1
+    AGENT_DB='agents/main/agent/openclaw-agent.sqlite'
+    def require(ok,msg):
+        if not ok: raise ValueError(msg)
+    def digest(f):
+        h=hashlib.sha256()
+        with f.open('rb') as r:
+            for b in iter(lambda:r.read(1024*1024),b''):h.update(b)
+        return h.hexdigest()
+    def checked(s):
+        s=unicodedata.normalize('NFC',s)
+        while s.startswith('./'):s=s[2:]
+        s=s.removesuffix('/')
+        require(s and len(s.encode())<2048 and not re.search(r'[\\:\x00-\x1f]',s),'invalid archive name')
+        for part in s.split('/'):
+            require(part and part not in ('.','..') and not part.endswith((' ','.')) and len(part.encode())<=220 and not re.fullmatch(r'(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?',part),'unsafe archive path')
+        return s
+    def unpack(src,root):
+        # Never use extractall. Reject links, ambiguous names, special files and nested traversal.
+        seen=set()
+        remaining=LIMIT
+        def put(s,sz,read):
+            nonlocal remaining
+            s=checked(s)
+            require(len(seen)<MAX_FILES and s.casefold() not in seen,'duplicate or excessive files')
+            seen.add(s.casefold())
+            if read is None:return
+            require(0<=sz<=remaining,'unpacked size limit')
+            remaining-=sz
+            dest=root/s
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            with read() as r,dest.open('xb') as w:
+                while sz:
+                    chunk=r.read(min(sz,1024*1024))
+                    require(chunk,'short archive member')
+                    w.write(chunk)
+                    sz-=len(chunk)
+                require(not r.read(1),'size mismatch')
+        require(not src.is_symlink(),'symlink source')
+        if src.is_dir():
+            for p in src.rglob('*'):
+                require(not p.is_symlink() and not getattr(p,'is_junction',lambda:False)() and (p.is_dir() or p.is_file()),'links and special files are not supported')
+                put(p.relative_to(src).as_posix(),p.stat().st_size,None if p.is_dir() else lambda:p.open('rb'))
+        elif zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as z:
+                for i in z.infolist():
+                    require(stat.S_IFMT(i.external_attr>>16) in (0,stat.S_IFREG,stat.S_IFDIR) and not (i.flag_bits&1),'link, special or encrypted member')
+                    put(i.filename,i.file_size,None if i.is_dir() else lambda:z.open(i))
+        else:
+            with tarfile.open(src,'r|*') as t:
+                for i in t:
+                    require(i.isdir() or i.isfile(),'links and special files are not supported')
+                    if i.isdir() and i.name in ('.','./'):continue
+                    put(i.name,i.size,None if i.isdir() else lambda:t.extractfile(i))
+    def allowed(app,name,skills):
+        parts=name.split('/')
+        if any(s.startswith('.') or s.lower() in ('node_modules','venv','__pycache__','credentials','secrets','id_rsa','id_ed25519','auth.json','vault.key','vault.json.enc','config.yaml','openclaw.json','tokens.json') or s.lower().endswith(('.pem','.key','.pfx','.p12','.pyc','.env')) for s in parts):return False
+        if 'skills' in [p.lower() for p in parts] and not skills:return False
+        if name.startswith(('workspace/','skills/')):return True
+        if app=='oc':return name==AGENT_DB
+        return name in ('state.db','SOUL.md','USER.md','MEMORY.md','AGENTS.md') or name.startswith('memories/') and name.endswith(('.txt','.md'))
+    def session_policy(c,tables,clean):
+        # Only single-user Olares CLI records are rebound. Reject unknown policy formats.
+        if 'state_meta' not in tables:return
+        def passive(entry):
+            for k in ('yolo','yolo_toggle','resume_pending'):
+                if k in entry:entry[k]=False
+            for k in ('active_turn_token','active_turn_started_at','resume_reason'):
+                if k in entry:entry[k]=None
+        for table in ('async_delegations','resumable_subagents','delivery_obligations','hosted_rooms'):
+            if table in tables:require(not c.execute('select 1 from '+table+' limit 1').fetchone(),'export a standalone profile without background deliveries')
+        if clean:
+            c.execute("delete from state_meta where key glob 'gateway.admission.result.*'")
+            if 'gateway_routing' in tables:
+                for scope,key,s in c.execute('select scope,session_key,entry_json from gateway_routing').fetchall():
+                    entry=json.loads(s)
+                    passive(entry)
+                    c.execute('update gateway_routing set entry_json=? where scope=? and session_key=?',(json.dumps(entry),scope,key))
+        for k,val in c.execute("select key,value from state_meta where key glob 'gateway.local_policy.*'").fetchall():
+            require(k.startswith('gateway.local_policy.v1:'),'unsupported local policy')
+            rec=json.loads(val)
+            require(rec['principal_id'] in ('uid:1000','uid:10000') and rec['profile_id'] in ('/opt/data','/opt/data/live'),'different profile owner')
+            pol=rec['policy']
+            require(pol['source']=='cli','unsupported session source')
+            original=json.dumps(rec,sort_keys=True)
+            passive(rec['entry'])
+            # Historical profile and principal form the native session ID. Preserve both.
+            cwd='/opt/data/live/workspace'
+            terminal=dict(TERMINAL_ENV='ssh',TERMINAL_CWD='/home/sandbox/workspace',TERMINAL_SSH_HOST='sandbox',TERMINAL_SSH_PORT='2222',TERMINAL_SSH_USER='sandbox',TERMINAL_SSH_KEY='/remote/id')
+            pol.update(cwd=cwd,model='default-chat',config_json='{}',client_env_json='{}',client_env_remote=False,credential_ref=None,config_secret_ref=None,editor_mcp_json=None,edit_approval_policy='ask',ignore_user_config=False,kanban_json=None,skills_prompt=None,terminal_json=json.dumps(terminal),request_json=json.dumps(dict(cwd=cwd,row_cwd='',source='cli')))
+            pol['toolsets']=[x for x in pol['toolsets'] if x in ('file','terminal','session_search','memory','skills','clarify','todo')]
+            value=json.dumps(rec,sort_keys=True)
+            if clean:c.execute('update state_meta set value=? where key=?',(value,k))
+            else:require(original==value,'old local policy not allowed')
+
+
+    def validate_db(app,p,clean):
+        # Work on a private, disposable file. Never touch original backups.
+        with contextlib.closing(sqlite3.connect(p,timeout=3)) as c:
+            c.execute('PRAGMA trusted_schema=OFF')
+            require(c.execute('pragma quick_check').fetchall()==[('ok',)],'database integrity failure')
+            tables={r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+            core=('session_nodes','transcript_events') if app=='oc' else ('sessions','messages')
+            require(set(core)<=tables,'unsupported session database')
+            counts={t:c.execute('select count(*) from '+t).fetchone()[0] for t in core}
+            for t in ('standing_intents','session_pending_inputs','pending_approvals','cron_jobs','scheduled_jobs'):
+                if t in tables:require(not c.execute('select 1 from '+t+' limit 1').fetchone(),'pending actions must be resolved before migration')
+            strip=('auth_profile_state','auth_profile_store')
+            if clean:
+                c.execute('pragma secure_delete=ON')
+                for t in strip:
+                    if t in tables:c.execute('delete from '+t)
+                if app=='hermes':session_policy(c,tables,True)
+                c.commit()
+                c.execute('vacuum')
+            for t in strip:
+                if t in tables:require(not c.execute('select 1 from '+t+' limit 1').fetchone(),'credentials in database')
+            require(c.execute('pragma quick_check').fetchall()==[('ok',)],'database recheck failed')
+            require(counts=={t:c.execute('select count(*) from '+t).fetchone()[0] for t in core},'changed history')
+            if app=='hermes':session_policy(c,tables,False)
+            return counts
+    # Legacy input is handed off only inside the private migration transaction.
+    def additional(app):
+        if app=='oc':
+            return (['openclaw.json','.env','agents/main/agent/auth-profiles.json','cron/jobs.json'],
+                    ['skills','workspace/skills','cron/runs'], 'state/openclaw.sqlite')
+        return (['config.yaml','gateway.json','.env','auth.json','cron/jobs.json','skills/.bundled_manifest'],
+                ['skills','workspace/skills','cron/output'], 'cron/executions.db')
+
+    def side_source(app,name):
+        files,trees,db=additional(app)
+        if name in files or name in (db,db+'-wal',db+'-journal'):return True
+        if name.startswith(('skills/','workspace/skills/')):
+            return allowed(app,name,True) and not name.lower().endswith(('.so','.exe','.dll','.dylib','.class','.o','.node','.wasm','.zip','.tar.gz','.whl','.bin'))
+        return name.startswith(('cron/runs/','cron/output/')) and name.endswith(('.jsonl','.txt','.md'))
+
+    def read_rows(c,table,limit=10000):
+        if not c.execute("select 1 from sqlite_master where type='table' and name=?",(table,)).fetchone():return []
+        cur=c.execute('select * from '+table+' limit '+str(limit+1))
+        fields=[r[0] for r in cur.description]
+        result=[dict(zip(fields,r)) for r in cur]
+        require(len(result)<=limit,'too many task rows')
+        return result
+
+    def collect_extra(app,raw,db,before):
+        _,_,side=additional(app)
+        side_db=raw/side
+        aux={'jobs':[],'profiles':[],'history':[],'sqliteWal':False}
+        @contextlib.contextmanager
+        def sqlite(path):
+            with contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as c:
+                c.execute('pragma trusted_schema=off')
+                require(c.execute('pragma quick_check').fetchall()==[('ok',)],'invalid secondary store')
+                yield c
+        require(not before.get(side+'-journal',(0,0))[1],'secondary journal pending')
+        wal=P(str(side_db)+'-wal')
+        if wal.exists():
+            require(side_db.is_file(),'orphaned secondary WAL')
+            snapshot(side_db,wal)
+            aux['sqliteWal']=True
+        if app=='oc':
+            with sqlite(raw/db) as c:
+                aux['profiles']=[r['store_json'] for r in read_rows(c,'auth_profile_store',32) if r.get('store_key')=='primary']
+                aux['jobs']+=read_rows(c,'cron_jobs')
+        if side_db.is_file():
+            with sqlite(side_db) as c:
+                if app=='oc':
+                    aux['jobs']+=read_rows(c,'cron_jobs')
+                    aux['history']=read_rows(c,'cron_run_receipts',50000)
+                    if c.execute("select 1 from sqlite_master where type='table' and name='config_machine_state'").fetchone():
+                        aux['profiles']+=[r[0] for r in c.execute("select value_json from config_machine_state where state_key='authProfiles.store'")]
+                else:aux['history']=read_rows(c,'executions',50000)
+        if app=='oc' and aux['jobs']:
+            # A few older layouts used the agent DB. Never carry over a runnable queue.
+            with contextlib.closing(sqlite3.connect(raw/db)) as c:
+                c.execute('pragma trusted_schema=OFF')
+                if c.execute("select 1 from sqlite_master where type='table' and name='cron_jobs'").fetchone():
+                    c.execute('delete from cron_jobs')
+                    c.commit()
+        incoming=raw/'.transfer'
+        incoming.mkdir(mode=0o700)
+        (incoming/'metadata.json').write_text(json.dumps(aux),encoding='utf-8')
+        chosen=['.transfer/metadata.json']
+        executable=[]
+        for n in before:
+            if n in (side,side+'-wal',side+'-journal',db+'-wal',db+'-journal'):continue
+            if side_source(app,n):
+                dest=incoming/n
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                (raw/n).rename(dest)
+                if n.startswith(('skills/','workspace/skills/')) and '/scripts/' in n and before[n][-1]&0o111:
+                    executable.append(n)
+                chosen.append('.transfer/'+n)
+            else:chosen.append(n)
+        return chosen,executable
+
+    """Run only in the non-root migration init containers. /legacy is mounted read-only."""
+    legacy=P('/legacy')
+    volume=P('/volume')
+    scratch=P('/scratch')
+    inbox=P('/inbox')
+    live,previous,archive=(volume/n for n in ('live','previous','rolled-back'))
+    def atomic(path,content,mode=0o640):
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+            f.write(content)
+            os.fchmod(f.fileno(),mode)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name,path)
+
+    def report(status,**kw):
+        text=json.dumps(dict(status=status,**kw),sort_keys=True)
+        atomic(inbox/'result.json',text+'\n',0o644)
+        print(text,flush=True)
+
+    def safe_tree(app,root):
+        # Traverse only the supported profile, never follow links into other state.
+        db=AGENT_DB if app=='oc' else 'state.db'
+        singles=[db,db+'-wal',db+'-journal']
+        dirs=['workspace']
+        if app=='hermes':
+            singles+=['SOUL.md','USER.md','MEMORY.md','AGENTS.md']
+            dirs+=['memories']
+        files,trees,side=additional(app)
+        singles+=files+[side,side+'-wal',side+'-journal']
+        dirs+=trees
+        found={}
+        seen=set()
+        size=0
+        def visit(name,tree):
+            nonlocal size
+            item=root/name
+            try:st=item.lstat()
+            except FileNotFoundError:return
+            if stat.S_ISLNK(st.st_mode):
+                require(tree and name not in dirs,'linked profile root')
+                return
+            if tree and stat.S_ISDIR(st.st_mode):
+                for child in item.iterdir():
+                    if child.name.startswith('.') or child.name.lower() in ('skills','node_modules','__pycache__','venv','secrets','credentials'):continue
+                    visit(name+'/'+child.name,True)
+                return
+            require(stat.S_ISREG(st.st_mode),'unexpected file type')
+            if not side_source(app,name) and (name.startswith(('cron/','skills/','workspace/skills/')) or name not in singles and not allowed(app,name,False)):return
+            require(checked(name)==name and name.casefold() not in seen,'ambiguous path')
+            size+=st.st_size
+            require(size<LIMIT and len(found)<MAX_FILES-1,'profile too large')
+            seen.add(name.casefold())
+            found[name]=(st.st_ino,st.st_size,st.st_mtime_ns,st.st_mode)
+        for path in singles+dirs:
+            for q in (root/path).parents:
+                if q==root:break
+                require(not q.is_symlink(),'linked profile parent')
+        for n in singles:visit(n,False)
+        for d in dirs:visit(d,True)
+        return found
+
+    def snapshot(db,wal):
+        with wal.open('rb') as f:hdr=f.read(32)
+        page=int.from_bytes(hdr[8:12],'big')
+        require(len(hdr)==32 and hdr[:4] in (bytes.fromhex('377f0682'),bytes.fromhex('377f0683')) and 512<=page<=65536 and page&(page-1)==0 and (wal.stat().st_size-32)%(24+page)==0,'invalid WAL')
+        copy=db.with_suffix('.snapshot')
+        with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c,contextlib.closing(sqlite3.connect(copy)) as out:
+            c.execute('PRAGMA trusted_schema=OFF')
+            require(c.execute('pragma journal_mode').fetchone()[0]=='wal','unexpected WAL mode')
+            c.backup(out)
+            require(out.execute('pragma quick_check').fetchall()==[('ok',)],'invalid snapshot')
+        wal.unlink(missing_ok=True)
+        P(str(db)+'-shm').unlink(missing_ok=True)
+        os.replace(copy,db)
+
+    def capture(app,work):
+        db=AGENT_DB if app=='oc' else 'state.db'
+        before=safe_tree(app,legacy)
+        require(db in before,'unsupported or missing legacy history')
+        require(before.get(db+'-journal',(0,0))[1]==0,'nonempty journal')
+        raw=work/'raw'
+        for n,stamp in before.items():
+            if n.endswith(('-journal','-wal')) and not stamp[1]:continue
+            dest=raw/n
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            with os.fdopen(os.open(legacy/n,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as r,dest.open('xb') as w:
+                st=os.fstat(r.fileno())
+                require(stat.S_ISREG(st.st_mode) and stamp==(st.st_ino,st.st_size,st.st_mtime_ns,st.st_mode),'source changed')
+                shutil.copyfileobj(r,w,1024*1024)
+                require(w.tell()==st.st_size,'short read')
+        require(before==safe_tree(app,legacy),'source changed during snapshot')
+        wal=raw/(db+'-wal')
+        used=wal.exists()
+        if used:snapshot(raw/db,wal)
+        chosen,execs=collect_extra(app,raw,db,before)
+        counts=validate_db(app,raw/db,True)
+        hashes={n:digest(raw/n) for n in chosen}
+        require(sum((raw/n).stat().st_size for n in chosen)<LIMIT-512*1024,'payload too large')
+        meta=dict(app=app,execs=execs,counts=counts,sha256=hashes,wal=used,format=FORMAT)
+        bundle=scratch/'bundle.zip'
+        with zipfile.ZipFile(bundle,'x',zipfile.ZIP_STORED) as z:
+            z.writestr('manifest.json',json.dumps(meta,sort_keys=True))
+            for n in hashes:z.write(raw/n,'payload/'+n)
+        bundle.chmod(0o640)
+        return digest(bundle)
+
+    def receive(app):
+        for d in (inbox,volume):
+            require(d.stat().st_uid==os.getuid(),'check Olares volume owner')
+            os.chown(d,-1,os.getgid())
+            d.chmod(0o770 if app=='hermes' else 0o700)
+        for n in ('action','bundle.zip'):(scratch/n).unlink(missing_ok=True)
+        for p in (live,previous,archive):require(not p.is_symlink(),'invalid state')
+        requests=[p for p in inbox.iterdir() if p.name.startswith('rollback-')]
+        if requests:
+            require(len(requests)==1 and re.fullmatch('rollback-[0-9a-f]{64}',requests[0].name) and stat.S_ISREG(requests[0].lstat().st_mode),'invalid rollback request')
+            atomic(scratch/'action',requests[0].name)
+            return
+        if live.exists() or archive.exists():
+            print('Existing v3 profile; skip legacy scan')
+            return
+        if not any(legacy.iterdir()):
+            print('Fresh installation')
+            return
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            code=capture(app,P(tmp))
+            atomic(scratch/'action','import-'+code)
+            print('Legacy snapshot ready',code)
+
+
+    def seed(app,dest):
+        dest.mkdir(mode=0o700,exist_ok=True)
+        require(not dest.is_symlink() and dest.stat().st_uid==os.getuid(),'invalid state owner')
+        dest.chmod(0o700)
+        w=dest/'workspace'
+        require(not w.is_symlink(),'invalid workspace')
+        w.mkdir(exist_ok=True)
+        cfg=dest/('openclaw.json' if app=='oc' else 'config.yaml')
+        require(not cfg.is_symlink(),'invalid config')
+        if not cfg.exists():atomic(cfg,P('/boot/seed').read_text(),0o600)
+        require(cfg.is_file() and cfg.stat().st_size,'empty config')
+
+    def check_id(p):
+        f=p/'.offline-id'
+        require(f.is_file() and not f.is_symlink(),'no migration id')
+        code=f.read_text()
+        require(re.fullmatch('[0-9a-f]{64}',code),'invalid migration id')
+        return code
+
+    def activate(app):
+        tmp=scratch/'private'
+        tmp.mkdir(exist_ok=True,mode=0o700)
+        tmp.chmod(0o700)
+        for d in (live,previous,archive):require(not d.is_symlink(),'invalid profile path')
+        cmd=scratch/'action'
+        action=cmd.read_text() if cmd.is_file() else ''
+        if archive.exists():
+            code=check_id(archive)
+            if not live.exists() and previous.exists():previous.rename(live)
+            require(live.is_dir() and not previous.exists() and not (live/'.offline-id').exists(),'incomplete rollback')
+            report('ROLLED_BACK',id=code)
+            return
+        if action.startswith('rollback-'):
+            code=check_id(live)
+            require(code==action[9:] and previous.is_dir(),'incorrect rollback id')
+            if (live/'.transfer').is_dir() and not (live/'.transfer').is_symlink():shutil.rmtree(live/'.transfer')
+            live.rename(archive)
+            previous.rename(live)
+            report('ROLLED_BACK',id=code)
+            return
+        if live.exists():
+            require(not action,'profile already exists')
+            if previous.exists():check_id(live)
+            seed(app,live)
+            print('Keep existing v3')
+            return
+        if not action:
+            require(not previous.exists(),'missing import after interruption')
+            seed(app,live)
+            report('FRESH')
+            return
+        code=action[7:]
+        bundle=scratch/'bundle.zip'
+        require(action.startswith('import-') and digest(bundle)==code,'snapshot checksum mismatch')
+        with tempfile.TemporaryDirectory(prefix='.stage-',dir=volume) as dirname:
+            stage=P(dirname)
+            unpack(bundle,stage)
+            meta=json.loads((stage/'manifest.json').read_text())
+            require(meta['format']==FORMAT and meta['app']==app,'format')
+            data=stage/'payload'
+            paths={p.relative_to(data).as_posix() for p in data.rglob('*') if p.is_file()}
+            require(paths and paths==set(meta['sha256']),'manifest mismatch')
+            for n in paths:
+                ok=allowed(app,n,False) or n=='.transfer/metadata.json' or n.startswith('.transfer/') and side_source(app,n[10:])
+                require(ok and digest(data/n)==meta['sha256'][n],'payload mismatch')
+                if n.startswith('.transfer/') and n[10:] in meta['execs']:(data/n).chmod(0o700)
+                else:(data/n).chmod(0o600)
+            db=AGENT_DB if app=='oc' else 'state.db'
+            counts=validate_db(app,data/db,False)
+            require(counts==meta['counts'],'history count mismatch')
+            (data/'.transfer').chmod(0o700)
+            seed(app,data)
+            seed(app,previous)
+            atomic(data/'.offline-id',code,0o600)
+            details=dict(id=code,files=len(paths),history=counts,wal=meta['wal'])
+            atomic(data/'.migration.json',json.dumps(details),0o600)
+            report('VERIFYING',**details)
+            data.rename(live)
+            with contextlib.suppress(PermissionError):bundle.unlink()
+    if __name__=='__main__':
+        os.umask(0o077)
+        phase,app=sys.argv[1:]
+        try:
+            (receive if phase=='receive' else activate)(app)
+        except Exception as exc:
+            reason=type(exc).__name__
+            with contextlib.suppress(Exception):report('REJECTED',phase=phase,reason=reason)
+            sys.exit('Migration halted: '+reason)
+  validate.py: |
+    """Merge the restricted transfer set before the new gateway starts."""
+    import re,os,json,stat,sqlite3,tempfile,contextlib,shutil,hashlib,time,datetime,sys
+    from pathlib import Path as P
+    from urllib.parse import urlsplit
+    from collections import Counter
+
+    def read_json(path,default=None):
+        if not path.is_file():return {} if default is None else default
+        return json.loads(path.read_text('utf-8-sig'))
+
+    def put(path,data,as_json=True):
+        path.parent.mkdir(mode=0o700,exist_ok=True,parents=True)
+        if path.is_symlink():raise ValueError('link')
+        with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=path.parent,delete=False) as f:
+            if as_json:json.dump(data,f,ensure_ascii=False,allow_nan=False)
+            else:f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name,path)
+
+    def key_ok(s):
+        return isinstance(s,str) and 0<len(s)<=16384 and s.strip()==s and not any(x in s for x in ('\n','\r','\x00','\x24{','://','<redacted>')) and s not in ('olares','default','REDACTED','***','__OPENCLAW_REDACTED__')
+
+    def ident(s):
+        return isinstance(s,str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}',s) and s.lower() not in ('__proto__','constructor','prototype','olares','router','default-chat','custom')
+
+    def endpoint(url):
+        if not isinstance(url,str):return False
+        try:u=urlsplit(url)
+        except ValueError:return False
+        return u.scheme=='https' and u.hostname and not u.username and not u.password and not u.query and not u.fragment and not any(x in url for x in ('\n','\r','\x24{'))
+
+    API_KEYS=('ANTHROPIC_API_KEY','OPENAI_API_KEY','OPENROUTER_API_KEY','GEMINI_API_KEY','GOOGLE_API_KEY','MINIMAX_API_KEY','GROQ_API_KEY','MISTRAL_API_KEY','DEEPSEEK_API_KEY','XAI_API_KEY','TOGETHER_API_KEY','DASHSCOPE_API_KEY','ZAI_API_KEY','TAVILY_API_KEY','BRAVE_API_KEY','FIRECRAWL_API_KEY','EXA_API_KEY','PERPLEXITY_API_KEY','MOONSHOT_API_KEY','COHERE_API_KEY')
+    BOT_KEYS=('TELEGRAM_BOT_TOKEN','DISCORD_BOT_TOKEN','SLACK_BOT_TOKEN','SLACK_APP_TOKEN')
+    def environment(path,old=None):
+        options={}
+        if path.exists():
+            for line in path.read_text('utf-8-sig').splitlines():
+                m=re.fullmatch(r'\s*(?:export\s+)?(\w+)\s*=\s*(.*)',line)
+                if not m:continue
+                k,v=m.groups()
+                v=v.strip()
+                if v and v[:1] in ("'",'"') and v.endswith(v[:1]):v=v[1:-1]
+                else:v=v.split(' #',1)[0].strip()
+                if key_ok(v):options[k]=v
+        if type(old)==dict:
+            for src in (old.get('vars'),old):
+                if type(src)==dict:options.update({k:v for k,v in src.items() if key_ok(v)})
+        return {k:v for k,v in options.items() if k in API_KEYS+BOT_KEYS}
+
+    def rewrite(value,oc):
+        if not isinstance(value,str):return value
+        start='/home/node/.openclaw' if oc else '/opt/data'
+        return re.sub(r'(?<![\w.-])'+re.escape(start)+r'/(?!live/)(workspace|memories|skills)(?=/|\s|$)',start+r'/live/\1',value)
+
+    def skill_hash(root):
+        h=hashlib.md5(usedforsecurity=False)
+        for p in sorted(root.rglob('*')):
+            if p.is_file():
+                h.update(str(p.relative_to(root)).encode())
+                h.update(p.read_bytes())
+        return h.hexdigest()
+
+    def skill_name(path):
+        text=path.read_text('utf-8-sig',errors='replace')[:16384]
+        name=re.search(r'(?m)^name:\s*([^\r\n]+)',text)
+        return (name.group(1).strip().strip('"\'') if name else path.parent.name).casefold()
+
+    def skills(root,src,oc,report,review):
+        bundled=P('/app/skills' if oc else '/opt/hermes/skills')
+        known={k for f in bundled.rglob('SKILL.md') for k in (f.parent.name.casefold(),skill_name(f))}
+        manifest={}
+        mf=src/'skills/.bundled_manifest'
+        if mf.is_file() and not oc:
+            for line in mf.read_text().splitlines():
+                k,_,v=line.partition(':')
+                if k:manifest[k]=v
+        for prefix in ('workspace/skills','skills'):
+            start=src/prefix
+            for md in sorted(start.rglob('SKILL.md')):
+                folder=md.parent
+                if folder==start:continue
+                rel=folder.relative_to(start)
+                if any((p/'SKILL.md').is_file() for p in folder.parents if p.is_relative_to(start)):continue
+                name=skill_name(md)
+                key=folder.name
+                if not oc and manifest.get(key) and manifest[key]==skill_hash(folder):
+                    report['bundledSkipped']+=1
+                    continue
+                reason=''
+                if not ident(name) or name in known or key.casefold() in known:reason='conflict'
+                elif key.startswith('olares-'):reason='platform'
+                elif any(re.search(rb'(?i)\b(?:docker|podman|linuxbrew|brew)\b|/var/run/docker\.sock',f.read_bytes()[:131072]) for f in folder.rglob('*') if f.is_file() and f.stat().st_size<2097152):reason='dependency'
+                dest=root/(prefix if oc else 'skills')/rel
+                if reason:
+                    dest=root/'.migration-review'/prefix/rel
+                    review.append({'kind':'skill','reason':reason,'path':str(dest.relative_to(root))})
+                    report['skillsReview']+=1
+                else:
+                    known.update((name,key.casefold()))
+                    report['skillsInstalled']+=1
+                if dest.exists():
+                    if skill_hash(folder)!=skill_hash(dest):raise ValueError('skill conflict on retry')
+                else:
+                    dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+                    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+                        work=P(tmp)/'skill'
+                        shutil.copytree(folder,work)
+                        work.rename(dest)
+
+    def restore_assets(root,details):
+        src=root/'.transfer'
+        if not src.is_dir():
+            if 'assets' not in details and not (root/'.verified').is_file():raise ValueError('missing transfer')
+            return
+        meta=read_json(src/'metadata.json')
+        report=Counter()
+        review=[]
+        skills(root,src,OC,report,review)
+        native(root,src,meta,report,review)
+        put(root/'.migration-review/index.json',dict(counts=dict(report),items=review))
+        details.update(assets=dict(report),secondaryWal=meta['sqliteWal'])
+        put(root/'.migration.json',details)
+        shutil.rmtree(src)
+
+    def insert_row(c,table,row):
+        allowed={col[1] for col in c.execute('pragma table_info('+table+')')}
+        keys=sorted(k for k in row if k in allowed and re.fullmatch('[a-z_]+',k))
+        c.execute('insert into '+table+' ('+','.join(keys)+') values ('+','.join('?' for k in keys)+')',[row[k] for k in keys])
+
+    def fields(d,names):
+        return {k:d[k] for k in names.split() if k in d}
+
+    def maps(*items):
+        return [d for d in items if type(d)==dict]
+
+    def valid_until(value):
+        if isinstance(value,str) and not value.isdigit():
+            try:return datetime.datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()>time.time()+60
+            except (ValueError,OverflowError,OSError):return False
+        if not isinstance(value,(int,float,str)) or not str(value).split('.')[0].isdigit():return False
+        n=float(value)
+        return n>(time.time()+60)*(1000 if n>1e11 else 1)
+
+    def history_files(root,src,report):
+        for path in (src/'cron').rglob('*'):
+            if path.is_file() and path.name!='jobs.json':
+                dest=root/'.migration-review'/path.relative_to(src)
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(path,dest)
+                    dest.chmod(0o600)
+                report['historyFiles']+=1
+
+    def reject_job(root,item,review,report):
+        report['jobsReview']+=1
+        dest=root/'.migration-review/jobs'/(str(report['jobsReview'])+'.json')
+        put(dest,item)
+        review.append(dict(kind='job',reason='unsupported',path=str(dest.relative_to(root))))
+
+
+    """Carry forward effective state without reissuing old grants."""
+    def acl_env(src):
+        values={}
+        f=src/'.env'
+        if f.is_file():
+            for line in f.read_text('utf-8-sig').splitlines():
+                m=re.fullmatch(r'\s*(?:export\s+)?((?:TELEGRAM|DISCORD|GATEWAY|OPENCLAW)_[A-Z_0-9]+)\s*=\s*(.*)',line)
+                if not m:continue
+                k,v=m.groups()
+                v=v.split(' #',1)[0].strip()
+                if v and v[0] in ("'",'"') and v.endswith(v[0]):v=v[1:-1]
+                values[k]=v
+        return values
+
+    def allowed_ids(raw):
+        if isinstance(raw,str):raw=raw.split(',')
+        if not isinstance(raw,list) or not raw or len(raw)>1024:return []
+        ids=[str(x).strip() for x in raw]
+        if not all(re.fullmatch(r'[1-9]\d{0,19}',v,re.ASCII) for v in ids):return []
+        return list(dict.fromkeys(ids))
+
+    def channel_acl(oc,name,d,old,flags,conf,values):
+        if oc:
+            if set(d)-set('enabled token botToken name dmPolicy allowFrom groupPolicy groupAllowFrom dm streaming historyLimit dmHistoryLimit textChunkLimit'.split()):return 'custom-settings'
+            if old.get('bindings') or old.get('commands',{}).get('allowFrom') or old.get('channels',{}).get('defaults'):return 'inherited-policy'
+            plugins=old.get('plugins') or {}
+            if plugins.get('enabled') is False or name in (plugins.get('deny') or []) or plugins.get('allow') and name not in plugins['allow'] or (plugins.get('entries',{}).get(name) or {}).get('enabled') is False:return 'plugin-disabled'
+            dm=d.get('dm') or {}
+            if not isinstance(dm,dict) or set(dm)-{'policy','enabled','allowFrom'} or dm.get('enabled',True) is not True:return 'nested-policy'
+            if dm and ('dmPolicy' in d or 'allowFrom' in d):return 'conflicting-policy'
+            ids=allowed_ids(d.get('allowFrom',dm.get('allowFrom')))
+            if d.get('dmPolicy',dm.get('policy'))!='allowlist' or not ids:return 'recipient-policy'
+            gp=d.get('groupPolicy','allowlist')
+            if gp not in ('allowlist','disabled'):return 'group-policy'
+            groups=allowed_ids(d.get('groupAllowFrom'))
+            if d.get('groupAllowFrom') and not groups:return 'group-policy'
+            conf.update(dmPolicy='allowlist',allowFrom=ids,groupPolicy=gp)
+            if groups:conf['groupAllowFrom']=groups
+            for k in ('name','historyLimit','dmHistoryLimit','textChunkLimit'):
+                if k in d:conf[k]=d[k]
+        else:
+            if set(d)-{'enabled','token','extra','home_channel'} or d.get('extra') or d.get('home_channel'):return 'adapter-settings'
+            if old.get(name) or (old.get('gateway') or {}).get('profiles'):return 'inherited-policy'
+            prefix=name.upper()+'_'
+            local=prefix+'ALLOWED_USERS'
+            for k,v in flags.items():
+                if k.startswith((prefix,'GATEWAY_')) and k not in (local,prefix+'BOT_TOKEN','GATEWAY_ALLOWED_USERS') and v.lower() not in ('','0','false','no','off'):
+                    if any(s in k for s in ('ALLOW','HOME_CHANNEL','PROXY','POLICY','ROLE','REQUIRE','GUILD','WEBHOOK','PROFILE','GROUP','CHAT_ID')):return 'additional-access'
+            users=[]
+            for k in (local,'GATEWAY_ALLOWED_USERS'):
+                if flags.get(k):
+                    ids=allowed_ids(flags[k])
+                    if not ids:return 'recipient-policy'
+                    users.extend(ids)
+            if not users:return 'no-allowlist'
+            values.append(local+'='+','.join(dict.fromkeys(users))+'\n')
+        return None
+
+    def channels(conf,candidates,env,report,oc,old,src,review,values=None):
+        flags=acl_env(src)
+        for name in ('telegram','discord'):
+            field='botToken' if oc and name=='telegram' else 'token'
+            blocks=[m[name] for m in maps(*candidates) if isinstance(m.get(name),dict)]
+            d={}
+            for b in blocks:d.update(b)
+            env_token=env.get(name.upper()+'_BOT_TOKEN')
+            token=d.get(field,env_token)
+            if not d and token is None:continue
+            active=d.get('enabled',bool(token) if oc else bool(env_token))
+            reason=None
+            safe={'enabled':False}
+            if not key_ok(token):
+                reason='missing-or-external-token'
+            else:
+                safe[field]=token
+                pattern=r'[0-9]{5,16}:[\w-]{30,64}' if name=='telegram' else r'[\w-]{16,48}\.[\w-]{5,12}\.[\w-]{20,128}'
+                if any(field in x and x[field]!=token for x in blocks) or env_token and env_token!=token or any('enabled' in x and x['enabled'] is not active for x in blocks):
+                    reason='conflicting-source'
+                elif not re.fullmatch(pattern,token,flags=re.ASCII):reason='invalid-token-format'
+                elif type(active)!=bool:reason='unknown-state'
+                else:
+                    try:reason=channel_acl(oc,name,d,old,flags,safe,values)
+                    except (TypeError,ValueError,AttributeError):reason='unsupported-policy'
+            if active is True and not reason:safe['enabled']=True
+            conf.setdefault('channels' if oc else 'platforms',{})[name]=safe
+            report['channelsEnabled' if safe['enabled'] else 'channelsDisabled']+=1
+            if reason and active is not False:
+                report['channelsReview']+=1
+                review.append(dict(kind='channel',channel=name,reason=reason))
+            elif active is False:report['channelsKeptOff']+=1
+
+    def stamp(value):
+        if not isinstance(value,str):return None
+        try:
+            dt=datetime.datetime.fromisoformat(value.replace('Z','+00:00'))
+            if dt.tzinfo is not None:return dt.timestamp()
+        except (ValueError,OverflowError,OSError):pass
+
+    def task_gate(j,oc,root):
+        if j.get('enabled') is False or j.get('state') in ('paused','completed','cancelled','disabled','error'):return 'originally-inactive'
+        if j.get('enabled') is not True:return 'state-unknown'
+        if j.get('origin') or j.get('failure_deliver') or j.get('failureAlert') or j.get('failureDestination') or j.get('deliver','local')!='local':return 'external-delivery'
+        delivery=j.get('delivery')
+        if delivery and (type(delivery)!=dict or delivery.get('mode')!='none' or any(delivery.get(k) for k in ('to','accountId','failureDestination','webhook'))):return 'external-delivery'
+        if any(j.get(k) for k in ('profile','sessionKey','trigger','condition','activeHours','pluginCommand','owner','createdBy','attach_to_session','context_from','monitor_url','monitor_script','script','no_agent','webhook','base_url','env','access','approvals','sandbox','exec','command','security','toolsAllowExecTarget','toolsAllowExecTargetRequirement','cyberAccessProgram','streamOperatorSource','requiresOperatorSource','pendingOwnerProfileId','ownerTransferPending')):return 'execution-context'
+        if oc:
+            p=j['payload']
+            if p.get('kind')!='agentTurn' or j.get('sessionTarget')!='isolated':return 'shared-session'
+            if set(p)-set('kind message model thinking timeoutSeconds lightContext toolsAllow'.split()):return 'unsupported-payload'
+            if p.get('model') not in (None,'','default-chat','olares/default-chat'):return 'model-selection'
+            tools=p.get('toolsAllow',[])
+            if not isinstance(tools,list) or any(t not in ('session_status','memory_search','memory_get') for t in tools):return 'tool-access'
+            pol=j.get('scheduledToolPolicy')
+            if pol and pol!={'version':1,'mode':'trusted'}:return 'bound-permissions'
+            if j.get('state',{}).get('runningAtMs') or j.get('state',{}).get('queuedAtMs') or j.get('state',{}).get('autoDisabled'):return 'in-flight'
+            text=p.get('message')
+        else:
+            if j.get('model') not in (None,'','default-chat') or j.get('provider') not in (None,'','custom'):return 'model-selection'
+            ts=j.get('enabled_toolsets')
+            if ts is not None and (not isinstance(ts,list) or any(t not in ('time','memory','web') for t in ts)):return 'tool-access'
+            if j.get('skill') or j.get('skills'):return 'skill-permissions'
+            repeat=j.get('repeat')
+            if repeat and (not isinstance(repeat,dict) or repeat.get('times') is not None and repeat.get('completed',0)>=repeat['times']):return 'repeat-finished'
+            if j.get('state','scheduled')!='scheduled':return 'state-unknown'
+            text=j.get('prompt')
+        if not isinstance(text,str) or not text.strip():return 'empty-message'
+        text=rewrite(text,oc)
+        if re.search(r'(?i)(?:\b(?:docker|podman|sudo|chmod|chown|bash|powershell|exec|curl|wget|ssh|webhook|discord|telegram|slack|sendmail|smtp|scp|terminal|shell|python[0-9.]*|(?<!/)node|kubectl|brew)\b|https?://|/var/run|/etc/|/root/|/proc/|/remote/|\.\./|发送|转发|发给|推送|执行命令|运行脚本|密钥|令牌)',text):return 'command-or-outbound'
+        if any(not p.startswith(str(root/'workspace')+'/') and p!=str(root/'workspace') for p in re.findall(r'(?<![\w/])/(?:home|opt|mnt|usr|data)/[^\s]+',text)):return 'legacy-path'
+        return None
+
+    def note_task(j,reason,report,review):
+        if not reason:
+            report['jobsEnabled']+=1
+            return
+        report['jobsPaused']+=1
+        if reason=='originally-inactive':
+            report['jobsKeptOff']+=1
+        else:
+            report['jobsNeedsReview']+=1
+            review.append(dict(kind='job',id=j['id'],reason=reason))
+
+
+    def globally_stopped(old,src):
+        flags=acl_env(src)
+        cron=old.get('cron') or {}
+        return not isinstance(cron,dict) or cron.get('enabled',True) is not True or any(flags.get(k,'').strip().lower() in ('1','true','yes','on') for k in ('OPENCLAW_SKIP_CRON','HERMES_NO_CRON','HERMES_DISABLE_CRON'))
+
+    def oc_next(s,created):
+        now=int(time.time()*1000)
+        kind=s.get('kind')
+        if kind=='at':
+            ts=stamp(s.get('at'))
+            if ts and ts*1000>now:return int(ts*1000)
+        if kind=='every':
+            ms=s.get('everyMs')
+            anchor=s.get('anchorMs',created)
+            if type(ms)==int and 1000<=ms<=315576000000 and type(anchor)==int and 0<=anchor<9007199254740991:
+                return anchor if anchor>now else anchor+((now-anchor)//ms+1)*ms
+        if kind=='cron' and isinstance(s.get('expr'),str) and 0<len(s['expr'])<=256:
+            import subprocess
+            js="""const {Cron}=require('croner');const s=JSON.parse(require('node:fs').readFileSync(0,'utf8'));const c=new Cron(s.expr,{timezone:s.tz||'UTC',paused:true});const d=c.nextRun();console.log(d?d.getTime():0)"""
+            r=subprocess.run(['node','-e',js],input=json.dumps(s),text=True,capture_output=True,timeout=4,cwd='/app')
+            if not r.returncode and r.stdout.strip().isdigit() and int(r.stdout)>now:return int(r.stdout)
+        return None
+
+    def hermes_next(j):
+        from cron.jobs import compute_next_run
+        s=j['schedule']
+        zone=j.get('timezone')
+        if zone:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(zone)
+        kind=s.get('kind')
+        if kind not in ('cron','once','interval'):return None
+        if kind=='once' and j.get('last_run_at'):return None
+        if kind=='interval':
+            step=s.get('minutes')
+            if type(step)!=int or step<1:return None
+            upcoming=stamp(j.get('next_run_at'))
+            if upcoming:
+                if upcoming<=time.time():upcoming+=((time.time()-upcoming)//(60*step)+1)*60*step
+                return datetime.datetime.fromtimestamp(upcoming,datetime.timezone.utc).isoformat()
+        value=compute_next_run(s,timezone=zone)
+        if (stamp(value) or 0)>time.time():return value
+        return None
+
+    def decide(j,oc,root,stopped,active):
+        try:
+            reason=task_gate(j,oc,root)
+            if not reason and stopped:reason='scheduler-off'
+            if not reason and j['id'] in active:reason='unfinished-run'
+            if reason:return reason,None
+            nxt=oc_next(j['schedule'],j.get('createdAtMs')) if oc else hermes_next(j)
+            if not nxt:return 'invalid-or-past-schedule',None
+            return None,nxt
+        except Exception:
+            return 'incompatible-schedule-or-policy',None
+
+
+    OC=False
+
+    def hermes_auth(root,src,report):
+        from hermes_cli.auth import AUTH_STORE_VERSION
+        old=read_json(src/'auth.json')
+        pool={}
+        providers={}
+        def compatible(provider,d):
+            return provider in ('openai-codex','anthropic','nous','google-gemini-cli','xai-oauth') and all(key_ok(d.get(n)) for n in ('access_token','refresh_token')) and valid_until(d.get('expires_at_ms') or d.get('expires_at'))
+        for name,entries in (old.get('credential_pool') or {}).items():
+            if not ident(name) or not isinstance(entries,list):continue
+            for d in maps(*entries):
+                if (d.get('auth_type')=='api_key' and key_ok(d.get('access_token')) or d.get('auth_type')=='oauth' and compatible(name,d)) and (not d.get('base_url') or endpoint(d['base_url'])):
+                    cred=fields(d,'id label auth_type priority access_token base_url')
+                    if d['auth_type']=='oauth':cred.update(fields(d,'refresh_token expires_at expires_at_ms last_refresh'))
+                    cred.update(source='manual')
+                    pool.setdefault(name,[]).append(cred)
+                    report['authImported']+=1
+                else:report['authSkipped']+=1
+        for name,d in (old.get('providers') or {}).items():
+            if type(d)!=dict:continue
+            t=d.get('tokens',d)
+            if isinstance(t,dict) and compatible(name,t):
+                clean=fields(t,'access_token refresh_token expires_at expires_at_ms token_type scope')
+                providers[name]=dict(tokens=clean) if 'tokens' in d else clean
+                report['authImported']+=1
+            else:report['authSkipped']+=1
+        if providers or pool:put(root/'auth.json',dict(version=AUTH_STORE_VERSION,providers=providers,credential_pool=pool))
+
+    def hermes_jobs(root,src,meta,report,review,stopped=False):
+        old=read_json(src/'cron/jobs.json')
+        now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+        jobs=[]
+        ids=set()
+        active={r.get('job_id') for r in meta['history'] if r.get('status') in ('running','claimed') or r.get('handoff_pending')}
+        enabled=set()
+        for j in (old if type(old)==list else old.get('jobs',[])):
+            if type(j)!=dict or not ident(j.get('id')) or j.get('id') in ids or not isinstance(j.get('schedule'),dict) or j.get('no_agent') or j.get('script') or not (j.get('prompt') or j.get('skill') or j.get('skills')):
+                reject_job(root,j,review,report)
+                continue
+            ids.add(j['id'])
+            job=fields(j,'id name prompt skills skill schedule repeat schedule_display created_at last_run_at last_status last_error timezone model provider')
+            job.update(enabled=False,state='paused',paused_at=now,paused_reason='Migrated to v3. Check paths and delivery before resuming.',next_run_at=None,skip_missed_on_resume=True,deliver='local',origin=None)
+            if 'prompt' in job:job['prompt']=rewrite(job['prompt'],False)
+            if j.get('workdir'):
+                path=rewrite(j['workdir'],False)
+                if isinstance(path,str) and P(path).is_relative_to(root/'workspace') and '..' not in P(path).parts:job['workdir']=path
+                else:
+                    reject_job(root,j,review,report)
+                    continue
+            if j.get('deliver','local')!='local' or j.get('origin') or j.get('failure_deliver'):
+                put(root/'.migration-review/delivery'/(j['id']+'.json'),fields(j,'deliver origin failure_deliver'))
+                report['deliveryReview']+=1
+            reason,nxt=decide(j,False,root,stopped,active)
+            if not reason and job.get('workdir') and not P(job['workdir']).is_dir():reason='missing-workdir'
+            if not reason:
+                job.update(enabled=True,state='scheduled',next_run_at=nxt,paused_at=None,paused_reason=None)
+                job.pop('skip_missed_on_resume',None)
+                job['enabled_toolsets']=j.get('enabled_toolsets') or []
+                enabled.add(job['id'])
+            else:
+                job['paused_reason']='v3: '+reason
+                if reason=='originally-inactive' and j.get('state') in ('completed','cancelled'):job['state']=j['state']
+            note_task(j,reason,report,review)
+            jobs.append(job)
+        if jobs:
+            put(root/'cron/jobs.json',dict(jobs=jobs,updated_at=now))
+            from cron.jobs import list_jobs
+            if {j['id'] for j in list_jobs(False)}!=enabled or len(list_jobs(True))!=len(jobs):raise ValueError('task state')
+        if meta['history']:
+            from cron.executions import _connect
+            with contextlib.closing(_connect()) as c, c:
+                for row in meta['history']:
+                    if row.get('status') not in ('completed','failed','unknown','cancelled','missed') or not row.get('finished_at'):
+                        report['historySkipped']+=1
+                        continue
+                    r=fields(row,'id job_id source status claimed_at started_at finished_at error')
+                    r.update(pid=0,process_id='migration',handoff_pending=0)
+                    c.execute('delete from executions where id=?',(r['id'],))
+                    insert_row(c,'executions',r)
+                    report['historyImported']+=1
+        history_files(root,src,report)
+
+
+    def hermes_providers(old):
+        # Legacy save_config rewrites custom_providers to a mapping on restart.
+        saved=old.get('providers')
+        if isinstance(saved,dict):
+            for key,d in saved.items():
+                if not isinstance(d,dict) or not ident(key):continue
+                url=d.get('base_url') or d.get('api')
+                if not endpoint(url):continue
+                model=d.get('default_model') or d.get('model')
+                item=dict(name=key,base_url=url,api_key=d.get('api_key'))
+                if isinstance(model,str) and model.strip():item['model']=model
+                yield item
+        custom=old.get('custom_providers')
+        if isinstance(custom,list):yield from maps(*custom)
+
+    def native(root,src,meta,report,review):
+        old={}
+        if (src/'config.yaml').exists():
+            from ruamel.yaml import YAML
+            old=YAML(typ='safe',pure=True).load((src/'config.yaml').read_text('utf-8-sig')) or {}
+        path=root/'config.yaml'
+        cfg=read_json(path)
+        env=environment(src/'.env')
+        values=[]
+        for k,v in env.items():
+            if k in API_KEYS and re.fullmatch(r'[a-zA-Z0-9_=.:+/~-]+',v):
+                values.append(k+'='+v+'\n')
+                report['apiKeys']+=1
+        gateway=read_json(src/'gateway.json')
+        gw=old.get('gateway') or {}
+        channels(cfg,[gateway.get('platforms'),gw.get('platforms'),old.get('platforms'),gw],env,report,False,old,src,review,values)
+        if values:put(root/'.env',''.join(values),False)
+        seen=set()
+        for d in hermes_providers(old):
+            if not ident(d.get('name')) or d['name'].lower() in seen or not endpoint(d.get('base_url')) or not key_ok(d.get('api_key')):continue
+            seen.add(d['name'].lower())
+            cfg.setdefault('custom_providers',[]).append(fields(d,'name base_url api_key model'))
+            report['providers']+=1
+        put(path,cfg)
+        hermes_auth(root,src,report)
+        hermes_jobs(root,src,meta,report,review,globally_stopped(old,src))
+
+
+    """Migrate the staged session DB with this exact Hermes runtime. Don't start tools."""
+    import os,sys,json,tempfile,sqlite3,contextlib,shutil
+    from pathlib import Path
+    base=Path('/opt/data')
+    live=base/'live'
+    marker=live/'.offline-id'
+    def upgrade_ssh_defaults():
+        # Older v3 charts set both options in a runtime source patch.
+        # Preserve explicit choices and leave unrelated terminal backends alone.
+        from ruamel.yaml import YAML
+        cfg=live/'config.yaml'
+        if cfg.is_symlink() or not cfg.is_file():raise ValueError('invalid Hermes config')
+        y=YAML(typ='safe',pure=True)
+        data=y.load(cfg.read_text())
+        term=data.get('terminal',{}) if isinstance(data,dict) else {}
+        if not isinstance(term,dict) or term.get('backend')!='ssh' or term.get('ssh_host')!='sandbox':return
+        missing=[k for k in ('ssh_sync_files','ssh_passthrough_env') if k not in term]
+        if not missing:return
+        try:
+            doc=json.loads(cfg.read_text())
+        except json.JSONDecodeError:
+            # Round-trip YAML to keep comments and user settings.
+            y=YAML()
+            doc=y.load(cfg.read_text())
+            as_json=False
+        else:as_json=True
+        for k in missing:doc['terminal'][k]=False
+        with tempfile.NamedTemporaryFile('w',dir=live,delete=False) as f:
+            if as_json:json.dump(doc,f,ensure_ascii=False,indent=2)
+            else:y.dump(doc,f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name,cfg)
+    upgrade_ssh_defaults()
+    if not marker.is_file():raise SystemExit()
+    assert (base/'previous').is_dir() and not (base/'rolled-back').exists()
+    os.umask(0o077)
+    def publish(status,**details):
+        with tempfile.NamedTemporaryFile('w',dir='/inbox',delete=False) as f:
+            json.dump(dict(status=status,**details),f,sort_keys=True)
+            os.fchmod(f.fileno(),0o644)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name,'/inbox/result.json')
+    details=json.loads((live/'.migration.json').read_text())
+    if details['id']!=(live/'.offline-id').read_text():raise ValueError('migration id mismatch')
+    if (live/'.verified').exists():
+        if (live/'.transfer').exists():shutil.rmtree(live/'.transfer')
+        publish('IMPORTED',**details)
+        raise SystemExit()
+    os.environ.update(HOME=str(live),HERMES_HOME=str(live),XDG_CACHE_HOME='/tmp/cache')
+    sys.path.insert(0,'/opt/hermes')
+    def stats():
+        with contextlib.closing(sqlite3.connect((live/'state.db').as_uri()+'?mode=ro',uri=True)) as c:
+            if c.execute('pragma quick_check').fetchall()!=[('ok',)]:raise ValueError('integrity')
+            return [c.execute('select count(*) from '+t).fetchone()[0] for t in ('sessions','messages')]
+    try:
+        restore_assets(live,details)
+        if (live/'state.db').exists():
+            before=stats()
+            config=json.dumps({k:v for k,v in json.loads((live/'config.yaml').read_text()).items() if k not in ('custom_providers','platforms')})
+            with contextlib.closing(sqlite3.connect(live/'state.db')) as conn:
+                conn.execute('pragma trusted_schema=off')
+                for key,val in conn.execute("select key,value from state_meta where key glob 'gateway.local_policy.v1:*'").fetchall():
+                    item=json.loads(val)
+                    item['policy']['config_json']=config
+                    from gateway.session_policy import restore_policy
+                    restore_policy(item['policy'])
+                    conn.execute("update state_meta set value=? where key=?",(json.dumps(item),key))
+                conn.commit()
+            from persistence_assembly import open_persistence,profile_scope
+            db=open_persistence(profile_scope(),eager=True)
+            db.close()
+            if before!=stats():raise ValueError('history changed')
+            print('PASS Hermes native DB migration',before)
+
+        (live/'.verified').write_text('ok')
+        if (live/'.transfer').exists():shutil.rmtree(live/'.transfer')
+        publish('IMPORTED',**details)
+        print('Verified',json.dumps(details,sort_keys=True),flush=True)
+    except Exception as exc:
+        publish('REJECTED',phase='native',reason=type(exc).__name__,**details)
+        raise SystemExit('Native migration check failed: '+type(exc).__name__)

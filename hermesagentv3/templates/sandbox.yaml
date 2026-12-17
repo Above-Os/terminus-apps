@@ -1,0 +1,151 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: sandbox-ssh, namespace: "{{ .Release.Namespace }}"}
+data:
+  sshd_config: |
+    Port 2222
+    PidFile /tmp/sshd.pid
+    HostKey /etc/ssh/sandbox_host.pub
+    HostKeyAgent /signer/agent.sock
+    AuthorizedKeysFile /etc/ssh/sandbox_authorized
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    UsePAM no
+    PermitRootLogin no
+    AllowUsers sandbox
+    PermitUserEnvironment no
+    PermitUserRC no
+    DisableForwarding yes
+    X11Forwarding no
+    MaxSessions 12
+    MaxStartups 10:30:20
+    LoginGraceTime 15
+    ClientAliveInterval 60
+    ClientAliveCountMax 3
+    Subsystem sftp internal-sftp
+    SetEnv PATH=/usr/local/bin:/usr/bin:/bin:/home/sandbox/.local/bin PYTHONUSERBASE=/home/sandbox/.local PIP_ONLY_BINARY=:all: PIP_DISABLE_PIP_VERSION_CHECK=1 npm_config_prefix=/home/sandbox/.local npm_config_ignore_scripts=true npm_config_fund=false npm_config_audit=false OPENBLAS_NUM_THREADS=2 MPLBACKEND=Agg PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: sandbox-keys, namespace: "{{ .Release.Namespace }}"}
+type: Opaque
+stringData:
+  client: {{ genPrivateKey "ecdsa" | quote }}
+  server: {{ genPrivateKey "ecdsa" | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sandbox, namespace: "{{ .Release.Namespace }}"}
+spec:
+  selector: {app: sandbox}
+  ports: [{name: ssh, port: 2222, targetPort: 2222}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sandbox, namespace: "{{ .Release.Namespace }}"}
+spec:
+  replicas: {{ .Values.workloads.sandbox.replicaCount }}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: sandbox}}
+  template:
+    metadata:
+      labels: {app: sandbox}
+      annotations: {release: "{{ .Release.Revision }}", chart-version: "{{ .Chart.Version }}", "config.linkerd.io/opaque-ports": "2222"}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      initContainers:
+      - name: prepare
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        securityContext: &restricted
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          test "$(stat -c %u /data)" = "$(id -u)"
+          chmod 700 /data
+          test ! -L /data/workspace
+          mkdir -p /data/workspace
+          cp /keys/client /tmp/client
+          cp /keys/server /tmp/host
+          chmod 600 /tmp/client /tmp/host
+          ssh-keygen -y -f /tmp/client > /public/authorized
+          ssh-keygen -y -f /tmp/host > /public/host.pub
+          awk -F: '$3!=1000' /etc/passwd > /public/passwd
+          echo 'sandbox:x:1000:1000::/home/sandbox:/bin/bash' >> /public/passwd
+          chmod 644 /public/passwd
+        volumeMounts:
+        - {name: keys, mountPath: /keys, readOnly: true}
+        - {name: public, mountPath: /public}
+        - {name: home, mountPath: /data}
+        - {name: init-tmp, mountPath: /tmp}
+      containers:
+      - name: signer
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        securityContext: *restricted
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          export SSH_AUTH_SOCK=/signer/agent.sock
+          rm -f "$SSH_AUTH_SOCK"
+          ssh-agent -D -a "$SSH_AUTH_SOCK" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' TERM INT EXIT
+          for i in $(seq 1 80); do test ! -S "$SSH_AUTH_SOCK" || break; sleep .1; done
+          ssh-add - < /host/server
+          wait "$pid"
+        readinessProbe: &signerStatus
+          exec: {command: ["sh","-c","SSH_AUTH_SOCK=/signer/agent.sock ssh-add -l >/dev/null"]}
+          periodSeconds: 15
+          timeoutSeconds: 3
+        livenessProbe: *signerStatus
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        volumeMounts:
+        - {name: host, mountPath: /host, readOnly: true}
+        - {name: socket, mountPath: /signer}
+      - name: executor
+        image: docker.io/harveyff/olares-agent-sandbox:3.8.1-hermes@sha256:501ad1b1baa23de8db0f748829a5afbc50112cae345083e06873587f16b56e9f
+        securityContext: *restricted
+        workingDir: /home/sandbox
+        command: ["/usr/sbin/sshd","-D","-e","-f","/etc/ssh/sshd_config"]
+        ports: [{name: ssh, containerPort: 2222}]
+        readinessProbe: {tcpSocket: {port: ssh}, periodSeconds: 10}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: '2', memory: 2Gi}
+        volumeMounts:
+        - {name: socket, mountPath: /signer, readOnly: true}
+        - {name: sshd, mountPath: /etc/ssh/sshd_config, subPath: sshd_config, readOnly: true}
+        - {name: public, mountPath: /etc/ssh/sandbox_host.pub, subPath: host.pub, readOnly: true}
+        - {name: public, mountPath: /etc/ssh/sandbox_authorized, subPath: authorized, readOnly: true}
+        - {name: public, mountPath: /etc/passwd, subPath: passwd, readOnly: true}
+        - {name: home, mountPath: /home/sandbox}
+        - {name: tmp, mountPath: /tmp}
+      volumes:
+      - name: sshd
+        configMap: {name: sandbox-ssh}
+      - name: home
+        hostPath: {path: "{{ .Values.userspace.appData }}/v3/sandbox", type: DirectoryOrCreate}
+      - name: public
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: socket
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: init-tmp
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: tmp
+        emptyDir: {sizeLimit: 256Mi}
+      - name: host
+        secret: {secretName: sandbox-keys, items: [{key: server, path: server}]}
+      - name: keys
+        secret: {secretName: sandbox-keys}
