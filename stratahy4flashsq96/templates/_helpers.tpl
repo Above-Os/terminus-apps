@@ -27,7 +27,7 @@
        Include MODEL_SOURCE (and any pinned revision) so an upgrade cannot
        inherit an old ready sentinel or model card. Keep ENGINE_ARGS out:
        tuning/restarts must preserve the user's card for the same model.
-       Both Deployments share this identity; legacy migration uses it too. */ -}}
+       Both Deployments share this identity. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $identity := list ($oe.MODEL_NAME | default "") ($oe.MODEL_SOURCE | default "") | toJson | sha256sum | trunc 20 -}}
 {{- printf "llm-init-run/%s/model-%s" .Release.Name $identity -}}
