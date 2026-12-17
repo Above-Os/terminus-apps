@@ -83,65 +83,15 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-        - name: legacy-run-state
-          hostPath:
-            path: {{ printf "%s/%s" .Values.userspace.appCache (include "strata.runStateSubpath" .) | quote }}
-            type: DirectoryOrCreate
-      initContainers:
-        # The first migration must run on the node holding this model's old Cache.
-        - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                # Publish the config last so an interrupted copy can be retried.
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
-          volumeMounts:
-            - {name: legacy-run-state, mountPath: /legacy-run-state, readOnly: true}
-            - {name: run-state, mountPath: /run/llm-init}
-          securityContext: {runAsUser: 0}
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              hub={{ include "strata.hfPath" . | quote }}
-              repo="$hub/models--unsloth--Qwen3.8-Flash-Next-GGUF"
-              # The engine's nested mtp hostPath can create this parent as root.
-              # Fix only these known directories, never recursively chown shared models.
-              mkdir -p "$hub/.locks/models--unsloth--Qwen3.8-Flash-Next-GGUF" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-              chown 1000:1000 "$hub" "$hub/.locks" "$hub/.locks/models--unsloth--Qwen3.8-Flash-Next-GGUF" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots" /run/llm-init
-          volumeMounts:
-            - name: hf-cache
-              mountPath: {{ include "strata.hfPath" . }}
-            - name: run-state
-              mountPath: /run/llm-init
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # Upgrade to an image built with native ENGINE_KIND=strata support.
           image: {{ .Values.images.llmInit | quote }}
           imagePullPolicy: IfNotPresent
@@ -213,6 +163,16 @@ spec:
               mountPath: {{ include "strata.hfPath" . }}
             - name: run-state
               mountPath: /run/llm-init
+            # Olares prepares these fixed subpaths, including repository parents
+            # that the engine may have created while mounting its working directory.
+            - {name: hf-cache, mountPath: /prepare/locks, subPath: .locks}
+{{- range $repo := list "models--unsloth--Qwen3.8-Flash-Next-GGUF" }}
+            - {name: hf-cache, mountPath: /prepare/repos/{{ $repo }}, subPath: {{ $repo }}}
+            - {name: hf-cache, mountPath: /prepare/repo-locks/{{ $repo }}, subPath: .locks/{{ $repo }}}
+{{- range $dir := list "blobs" "refs" "snapshots" }}
+            - {name: hf-cache, mountPath: /prepare/{{ $dir }}/{{ $repo }}, subPath: {{ $repo }}/{{ $dir }}}
+{{- end }}
+{{- end }}
           resources:
             requests:
               cpu: 200m
