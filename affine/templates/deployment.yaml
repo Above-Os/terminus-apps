@@ -28,6 +28,13 @@ spec:
     spec:
       initContainers:
       - name: wait-for-postgres
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -38,6 +45,13 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
       - name: wait-for-redis
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -54,16 +68,22 @@ spec:
           runAsGroup: 1000
           runAsNonRoot: true
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command: ["sh", "-ec"]
         args:
           - |
             cd /storage/blobs
             archive=/storage/.workspace-permission-migration
+            [ ! -L "$archive" ] || exit 1
             # Recreate strategy keeps the server offline during both renames.
             # Finish an interrupted switch before scanning current workspaces.
             for original in .workspace-original-*; do
               [ -d "$original" ] || continue
+              [ ! -L "$original" ] || exit 1
               workspace=${original#.workspace-original-}
+              case "$workspace" in ""|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
+              [ ! -L "$workspace" ] && [ ! -L "$archive/$workspace.ready" ] || exit 1
               if [ ! -e "$workspace" ]; then
                 mv "$archive/$workspace.ready" "$workspace"
               fi
@@ -76,6 +96,7 @@ spec:
               esac
               mkdir -p "$archive"
               [ ! -e ".workspace-original-$workspace" ]
+              [ ! -L "$archive/$workspace.ready" ] || exit 1
               if [ ! -d "$archive/$workspace.ready" ]; then
                 stage=$(mktemp -d "$archive/$workspace.copy.XXXXXX")
                 trap 'rm -rf "$stage"' EXIT
@@ -95,7 +116,14 @@ spec:
           mountPath: /prepared-blobs
           subPath: blobs
       containers:
-      - env:
+      - securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        env:
         - name: HOME
           value: /home/node
         - name: PGID
