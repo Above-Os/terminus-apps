@@ -118,7 +118,17 @@ spec:
         image: docker.io/harveyff/olares-agent-sandbox:3.8.1-openclaw@sha256:3b05db21c2719edd9961d35b785f4c02b5eca638686805d93e631193bfebe473
         securityContext: *restricted
         workingDir: /home/sandbox
-        command: ["/usr/sbin/sshd","-D","-e","-f","/etc/ssh/sshd_config"]
+        command: [sh, -ec]
+        args:
+        - |
+          for i in $(seq 1 100); do
+            if SSH_AUTH_SOCK=/signer/agent.sock ssh-add -T /etc/ssh/sandbox_host.pub 2>/dev/null; then
+              exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config
+            fi
+            sleep .2
+          done
+          echo "SSH host key signer unavailable" >&2
+          exit 1
         ports: [{name: ssh, containerPort: 2222}]
         readinessProbe: {tcpSocket: {port: ssh}, periodSeconds: 10}
         resources:
