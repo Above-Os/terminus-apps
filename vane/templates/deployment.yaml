@@ -67,58 +67,6 @@ spec:
         io.kompose.service: vane
     spec:
       initContainers:
-      - name: migrate-appcache-to-appdata-data
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            {{- include "vane.migrateAppCache" (dict "suffix" "_data" "independent" "''" "prepared" "uploads") | nindent 12 }}
-        volumeMounts:
-        - name: appcache-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: appcache
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-uploads
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            {{- include "vane.migrateAppCache" (dict "suffix" "_uploads" "independent" "''" "prepared" "") | nindent 12 }}
-        volumeMounts:
-        - name: appuploads-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: appuploads
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-config
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            {{- include "vane.migrateAppCache" (dict "suffix" "_config" "independent" "''" "prepared" "") | nindent 12 }}
-        volumeMounts:
-        - name: appconfig-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: appconfig
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-root
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            {{- include "vane.migrateAppCache" (dict "suffix" "_root" "independent" "data|uploads|config" "prepared" "") | nindent 12 }}
-        volumeMounts:
-        - name: app-cache-root-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: app-cache-root
-          mountPath: /new-data
       - name: prepare-legacy-files
         image: "docker.io/beclab/busybox:1.37"
         securityContext:
@@ -126,6 +74,8 @@ spec:
           runAsUser: 1000
           runAsGroup: 1000
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command: ["sh", "-ec"]
         args:
           - |
@@ -141,14 +91,21 @@ spec:
               trap - EXIT
             done
         volumeMounts:
-        - name: appcache
+        - name: app-data
           mountPath: /data
         - name: appuploads
           mountPath: /uploads
-        - name: appcache
+        - name: app-data
           mountPath: /indexed
           subPath: uploads
       - name: getconfigfile
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
         imagePullPolicy: IfNotPresent
         command: ["node", "-e"]
@@ -229,6 +186,13 @@ spec:
           subPath: config.toml
       containers:
       - name: vane
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
         command: ["sh", "-ec"]
         args:
@@ -280,43 +244,27 @@ spec:
             cpu: 50m
             memory: 8Mi
         volumeMounts:
+        # Transformers.js caches local embedding models beside its package.
+        - name: app-data
+          mountPath: /home/vane/node_modules/@huggingface/transformers/.cache
+          subPath: transformers-cache
         - mountPath: /home/vane/data
-          name: appcache
+          name: app-data
         - mountPath: /home/vane/uploads
           name: appuploads
       volumes:
       - hostPath:
           path: '{{ .Values.userspace.appData }}/data'
           type: DirectoryOrCreate
-        name: appcache
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}/data'
-          type: DirectoryOrCreate
-        name: appcache-legacy
+        name: app-data
       - hostPath:
           path: '{{ .Values.userspace.appData }}/uploads'
           type: DirectoryOrCreate
         name: appuploads
       - hostPath:
-          path: '{{ .Values.userspace.appCache }}/uploads'
-          type: DirectoryOrCreate
-        name: appuploads-legacy
-      - hostPath:
           path: '{{ .Values.userspace.appData }}/config'
           type: DirectoryOrCreate
         name: appconfig
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}/config'
-          type: DirectoryOrCreate
-        name: appconfig-legacy
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}'
-          type: DirectoryOrCreate
-        name: app-cache-root
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}'
-          type: DirectoryOrCreate
-        name: app-cache-root-legacy
       - name: config
         configMap:
           name: app-config
