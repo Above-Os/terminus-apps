@@ -88,12 +88,38 @@ stringData:
         "ssh_passthrough_env": false
       }
     }
+  hermes-proxy.conf: |
+    proxy_set_header Accept-Encoding "";
+    sub_filter '</body>' '<script src="/_exchange/panel.js" defer></script></body>';
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header Host {{ $primary }};
+    proxy_set_header Origin $webapp_origin;
+    proxy_set_header X-Authorization "";
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-Host {{ $primary }};
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-User "{{ .Values.bfl.username }}";
+    proxy_set_header Forwarded "";
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Cookie "";
+    proxy_hide_header Set-Cookie;
+    proxy_hide_header Cache-Control;
+    proxy_set_header X-OpenClaw-Scopes "";
+    proxy_set_header X-Hermes-Session-Token "";
+    proxy_set_header Authorization "Bearer {{ $token }}";
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
   nginx.conf: |
     pid /tmp/nginx.pid;
     worker_processes 2;
     events { worker_connections 512; }
     http {
       access_log off;
+      include /tmp/resolver.conf;
       error_log /dev/stderr warn;
       proxy_temp_path /tmp/proxy;
       client_body_temp_path /tmp/body;
@@ -122,6 +148,10 @@ stringData:
       map "$request_method:$http_origin" $unsafe_no_origin {
         default 0;
         ~^(POST|PUT|PATCH|DELETE):$ 1;
+      }
+      server {
+        listen 127.0.0.1:18082;
+        return 403;
       }
       server {
         listen 127.0.0.1:18081;
@@ -154,33 +184,53 @@ stringData:
           proxy_read_timeout 45s;
           proxy_buffering off;
         }
-        location / {
-          proxy_set_header Accept-Encoding "";
-          sub_filter '</body>' '<script src="/_exchange/panel.js" defer></script></body>';
-          proxy_pass http://127.0.0.1:9119;
-          proxy_http_version 1.1;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection $connection_upgrade;
-          proxy_set_header Host {{ $primary }};
-          proxy_set_header Origin $webapp_origin;
-          proxy_set_header X-Authorization "";
-          proxy_set_header X-Forwarded-Proto https;
-          proxy_set_header X-Forwarded-Host {{ $primary }};
-          proxy_set_header X-Forwarded-For $remote_addr;
-          proxy_set_header X-Forwarded-User "{{ .Values.bfl.username }}";
-          proxy_set_header Forwarded "";
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header Cookie "";
-          proxy_hide_header Set-Cookie;
-          proxy_hide_header Cache-Control;
-          proxy_set_header X-OpenClaw-Scopes "";
-          proxy_set_header X-Hermes-Session-Token "";
-          proxy_set_header Authorization "Bearer {{ $token }}";
-          proxy_request_buffering off;
-          proxy_buffering off;
-          proxy_read_timeout 3600s;
-          proxy_send_timeout 3600s;
+        # Use the current allowlisted Olares entrance. Only this request sees
+        # the platform session. No Hermes credentials are sent to Olares.
+        location = /_terminal_session {
+          if ($request_method != GET) { return 405; }
+          return 204;
         }
+        location = /_verify_terminal {
+          internal;
+          proxy_method GET;
+          proxy_pass_request_body off;
+          proxy_pass_request_headers off;
+          proxy_set_header Content-Length "";
+          proxy_set_header Host $host;
+          proxy_set_header Cookie $http_cookie;
+          proxy_set_header Authorization $http_authorization;
+          proxy_ssl_server_name on;
+          proxy_ssl_name $host;
+          proxy_ssl_verify on;
+          proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+          proxy_ssl_verify_depth 4;
+          proxy_connect_timeout 4s;
+          proxy_read_timeout 6s;
+          proxy_pass https://$host/_terminal_session;
+        }
+        # The ticket endpoint accepts single and batch requests, including
+        # host terminals. Never decide based only on the socket query string.
+        location ~* ^/api/(webapp/socket-ticket|host-terminal|relay)(/|$) {
+          if ($http_origin != "https://$host") { return 403; }
+          auth_request /_verify_terminal;
+          auth_request_set $session_status $upstream_status;
+          error_page 500 502 504 = @session_unavailable;
+          include /boot/hermes-proxy.conf;
+          proxy_pass http://127.0.0.1:$session_port;
+        }
+        location @session_unavailable {
+          return 503 "Cannot verify the Olares session. Please reconnect.";
+        }
+        location / {
+          include /boot/hermes-proxy.conf;
+          proxy_pass http://127.0.0.1:9119;
+        }
+      }
+      # nginx auth_request accepts any 2xx, including a login page.
+      # Only our explicit 204 can reach the Hermes backend.
+      map $session_status $session_port {
+        204 9119;
+        default 18082;
       }
     }
 ---
@@ -497,11 +547,16 @@ spec:
       - name: ingress
         image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
         securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
-        command: ["nginx", "-c", "/boot/nginx.conf", "-g", "daemon off;"]
+        command: ["/bin/sh", "-ec"]
+        args:
+        - |
+          awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print "resolver " $2 " valid=60s ipv6=off; resolver_timeout 4s;"; exit}' /etc/resolv.conf > /tmp/resolver.conf
+          exec nginx -c /boot/nginx.conf -g "daemon off;"
         ports: [{name: http, containerPort: 8080}]
         livenessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_live"]}, periodSeconds: 30, timeoutSeconds: 5}
         readinessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_ready"]}, periodSeconds: 5, timeoutSeconds: 4}
         volumeMounts:
+        - {name: boot, mountPath: /boot/hermes-proxy.conf, subPath: hermes-proxy.conf, readOnly: true}
         - {name: boot, mountPath: /boot/nginx.conf, subPath: nginx.conf, readOnly: true}
         - {name: tmp, mountPath: /tmp}
         resources:
