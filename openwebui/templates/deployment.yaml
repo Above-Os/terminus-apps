@@ -60,8 +60,14 @@ spec:
               value: "1"
             - name: HF_DATASETS_OFFLINE
               value: "1"
-          command: ['python', '-I', '/backup-scripts/migrate.py']
+          command: ['sh', '-ec']
+          args:
+            - |
+              python -I /backup-scripts/prepare-audio.py
+              exec python -I /backup-scripts/migrate.py
           volumeMounts:
+            - name: audio-router
+              mountPath: /audio-router
             - name: data-root
               mountPath: /state
             - name: old-appdata
@@ -189,7 +195,7 @@ spec:
             - name: HF_HUB_OFFLINE
               value: "0"
             - name: HF_ENDPOINT
-              value: "{{ .Values.olaresEnv.HF_ENDPOINT }}"
+              value: "{{ .Values.olaresEnv.HF_ENDPOINT | trimSuffix "/" }}"
             {{- if .Values.olaresEnv.HF_TOKEN }}
             - name: HF_TOKEN
               valueFrom:
@@ -243,10 +249,16 @@ spec:
           volumeMounts:
             - name: appdata
               mountPath: /app/backend/data
+            - name: audio-router
+              mountPath: /app/backend/open_webui/routers/audio/__init__.py
+              subPath: __init__.py
+              readOnly: true
             - name: python-user
               mountPath: /opt/openwebui-python
 
       volumes:
+        - name: audio-router
+          emptyDir: {}
         - name: python-user
           hostPath:
             path: "{{ .Values.userspace.appData }}/python-user"

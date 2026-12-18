@@ -264,3 +264,42 @@ data:
         except Exception:
             print('Migration stopped. Check migrate-data logs. Inspect appData/data, appData/.openwebui-original or the read-only legacy Cache before retrying.', flush=True)
             raise
+
+  prepare-audio.py: |
+    # v0.14.2 uses a legacy dataset script unsupported by datasets 4.
+    # Only adapt the local SpeechT5 call. Never edit the image or user data.
+    from pathlib import Path
+    import textwrap
+
+    source = Path('/app/backend/open_webui/routers/audio/__init__.py').read_text()
+    call = """        request.app.state.speech_speaker_embeddings_dataset = load_dataset(
+                'Matthijs/cmu-arctic-xvectors', split='validation'
+            )"""
+    fallback = """
+    except (FileNotFoundError, ConnectionError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and 'Dataset scripts are no longer supported' not in str(exc):
+            raise
+        import hashlib
+        from huggingface_hub import hf_hub_download
+        from datasets import Dataset
+        import pyarrow.parquet as parquet
+
+        path = hf_hub_download(
+            'Matthijs/cmu-arctic-xvectors', repo_type='dataset',
+            revision='36e87b347a6a70f0420445b02ec40c55556f9ed7',
+            filename='default/validation/0000.parquet',
+        )
+        with open(path, 'rb') as export:
+            if hashlib.file_digest(export, 'sha256').hexdigest() != '4c0eef901e721b645068e14f704524ba6af3913d526a9e543fdd4d124eb9391b':
+                raise RuntimeError('SpeechT5 speaker export failed verification')
+            export.seek(0)
+            speakers = Dataset(parquet.read_table(export))
+        request.app.state.speech_speaker_embeddings_dataset = speakers
+    """
+    if source.count(call) == 1:
+        replacement = '        try:\n' + textwrap.indent(call, '    ') + textwrap.indent(fallback, '        ')
+        source = source.replace(call, replacement)
+        compile(source, 'audio/__init__.py', 'exec')
+    else:
+        print('Unexpected audio router version. Leaving upstream SpeechT5 loader unchanged.')
+    Path('/audio-router/__init__.py').write_text(source)
