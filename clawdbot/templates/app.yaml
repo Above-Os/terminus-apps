@@ -1,10 +1,7 @@
 {{- /* Olares 1.12.8 only passes the default host. Read this release's own
       entrance settings at render time. Newer installers supply the full list. */ -}}
-{{- $hosts := list -}}
-{{- range $name := splitList "," (.Values.domain.clawdbot | default "") -}}
-  {{- if trim $name -}}{{- $hosts = append $hosts (trim $name | lower) -}}{{- end -}}
-{{- end -}}
-{{- if eq (len $hosts) 1 -}}
+{{- $routes := dict -}}
+{{- if or (not (contains "," (.Values.domain.clawdbot | default ""))) (not (contains "," (.Values.domain.terminal | default ""))) -}}
   {{- $identity := printf "%s-%s" .Release.Namespace .Release.Name -}}
   {{- $app := lookup "app.bytetrade.io/v1alpha1" "Application" "" $identity | default dict -}}
   {{- $spec := $app.spec | default dict -}}
@@ -12,30 +9,40 @@
     {{- $settings := $spec.settings | default dict -}}
     {{- $personal := get ($spec.userSettings | default dict) .Values.bfl.username | default dict -}}
     {{- $raw := get $personal "customDomain" | default (get $settings "customDomain") | default "{}" -}}
-    {{- $routes := fromJson $raw | default dict -}}
-    {{- $route := get $routes "clawdbot" | default dict -}}
-    {{- with get $route "third_level_domain" -}}
-      {{- if regexMatch "^[a-zA-Z0-9-]+$" . -}}
-        {{- $hosts = prepend $hosts (printf "%s.%s" . $.Values.user.zone | lower) -}}
-      {{- end -}}
+    {{- $routes = fromJson $raw | default dict -}}
+  {{- end -}}
+{{- end -}}
+{{- $entranceHosts := dict -}}
+{{- range $entrance := list "clawdbot" "terminal" -}}
+{{- $hosts := list -}}
+{{- range $name := splitList "," (index ($.Values.domain | default dict) $entrance | default "") -}}
+  {{- if trim $name -}}{{- $hosts = append $hosts (trim $name | lower) -}}{{- end -}}
+{{- end -}}
+{{- if eq (len $hosts) 1 -}}
+  {{- $route := get $routes $entrance | default dict -}}
+  {{- with get $route "third_level_domain" -}}
+    {{- if regexMatch "^[a-zA-Z0-9-]+$" . -}}
+      {{- $hosts = prepend $hosts (printf "%s.%s" . $.Values.user.zone | lower) -}}
     {{- end -}}
-    {{- with get $route "third_party_domain" -}}
-      {{- $hosts = prepend $hosts (trim . | lower) -}}
-    {{- end -}}
+  {{- end -}}
+  {{- with get $route "third_party_domain" -}}
+    {{- $hosts = prepend $hosts (trim . | lower) -}}
   {{- end -}}
 {{- end -}}
 {{- $hosts = uniq $hosts -}}
 {{- range $name := $hosts -}}
   {{- if not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" $name) -}}{{ fail "Invalid Olares entrance host" }}{{- end -}}
 {{- end -}}
+{{- $_ := set $entranceHosts $entrance $hosts -}}
+{{- end -}}
+{{- $hosts := get $entranceHosts "clawdbot" -}}
+{{- $terminalHosts := get $entranceHosts "terminal" -}}
 {{- $primary := first $hosts | default "" -}}
 
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $old := (lookup "v1" "Secret" .Release.Namespace "bootstrap") | default dict -}}
 {{- $prev := (get $old "data") | default dict -}}
 {{- $relay := (get $prev "relay" | default "" | b64dec) | default (randAlphaNum 64) -}}
-{{- $terminal := first (splitList "," (.Values.domain.terminal | default "")) | trim | lower -}}
-{{- if and $terminal (not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" $terminal)) -}}{{ fail "Invalid terminal host" }}{{- end -}}
 {{- $local := (lookup "v1" "Secret" .Release.Namespace "cli-local") | default dict -}}
 {{- $prior := (get $local "data") | default dict -}}
 apiVersion: v1
@@ -172,6 +179,12 @@ stringData:
         "{{ trim $h }}" 1;
         {{- end }}
       }
+      map $host $valid_terminal_host {
+        default 0;
+        {{- range $h := $terminalHosts }}
+        "{{ $h }}" 1;
+        {{- end }}
+      }
       map $http_origin $valid_origin {
         default 0;
         "" 1;
@@ -201,8 +214,7 @@ stringData:
         add_header X-Frame-Options DENY always;
         add_header Referrer-Policy no-referrer always;
         add_header X-Content-Type-Options nosniff always;
-        set $ttyhost "{{ $terminal }}";
-        if ($host != $ttyhost) { return 421; }
+        if ($valid_terminal_host = 0) { return 421; }
         if ($request_method != GET) { return 405; }
         if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
         if ($http_sec_fetch_site = cross-site) { return 403; }
@@ -213,27 +225,27 @@ stringData:
           proxy_pass_request_body off;
           proxy_pass_request_headers off;
           proxy_set_header Content-Length "";
-          proxy_set_header Host $ttyhost;
+          proxy_set_header Host $host;
           proxy_set_header Cookie $http_cookie;
           proxy_set_header Authorization $http_authorization;
           proxy_ssl_server_name on;
-          proxy_ssl_name $ttyhost;
+          proxy_ssl_name $host;
           proxy_ssl_verify on;
           proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
           proxy_ssl_verify_depth 4;
           proxy_connect_timeout 4s;
           proxy_read_timeout 6s;
-          proxy_pass https://$ttyhost/_terminal_session;
+          proxy_pass https://$host/_terminal_session;
         }
         location = /ws {
-          if ($http_origin != "https://$ttyhost") { return 403; }
+          if ($http_origin != "https://$host") { return 403; }
           if ($http_upgrade !~* "^websocket$") { return 403; }
           auth_request /_verify_terminal;
           auth_request_set $verified_status $upstream_status;
           error_page 500 502 504 = @unavailable;
           proxy_http_version 1.1;
           proxy_pass_request_headers off;
-          proxy_set_header Host $ttyhost;
+          proxy_set_header Host $host;
           proxy_set_header Origin $http_origin;
           proxy_set_header Upgrade websocket;
           proxy_set_header Connection upgrade;
@@ -247,7 +259,7 @@ stringData:
         location ~ ^/(token)?$ {
           if ($http_upgrade != "") { return 403; }
           proxy_pass_request_headers off;
-          proxy_set_header Host $ttyhost;
+          proxy_set_header Host $host;
           proxy_pass http://127.0.0.1:7681;
         }
         location / { return 404; }
