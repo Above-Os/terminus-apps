@@ -14,7 +14,6 @@
 {{- $gb10FromNodes := eq (include "llmbase.isGb10" .) "true" -}}
 {{- $isAmdGpu := eq $gpuType "amd-gpu" -}}
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
-{{- $needDri := or $isAmdGpu $isIntelGpu -}}
 {{- $unifiedMem := or $gb10FromNodes (eq $gpuType "nvidia-gb10") -}}
 {{- /* nvidia.com/gpumem is NVIDIA-HAMi only: HAMi's extender exempts it from
        the node capacity check, so it can carry a quota the kubelet never
@@ -96,26 +95,10 @@ spec:
             name: llm-init-wrappers
             defaultMode: 0555
 {{- if $isAmdGpu }}
-        - name: kfd
-          hostPath:
-            path: /dev/kfd
-            type: CharDevice
-{{- end }}
-{{- if $needDri }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
             sizeLimit: {{ $shmLimit }}
-{{- end }}
-{{- if $isAmdGpu }}
       securityContext:
         supplementalGroups:
           - 44
@@ -158,6 +141,18 @@ spec:
             # ~90 lookups repeat on every start (measured 160s -> 105s on a 12B AWQ).
             - name: HF_HUB_OFFLINE
               value: "1"
+            - name: LOGNAME
+              value: vllm
+            - name: HOME
+              value: /tmp
+            - name: CUDA_CACHE_PATH
+              value: /cache/nvidia/ComputeCache
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /cache/vllm/torchinductor
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /cache/vllm
+            - name: TRITON_HOME
+              value: /cache/vllm
             - name: VLLM_CACHE_ROOT
               value: /cache/vllm
             - name: PYTHONUNBUFFERED
@@ -210,7 +205,7 @@ spec:
               mountPath: /cache/vllm
               subPath: vllm-cache
             - name: hf-cache
-              mountPath: /root/.nv/ComputeCache
+              mountPath: /cache/nvidia/ComputeCache
               subPath: .nv/ComputeCache
             - name: run-state
               mountPath: /run/llm-init
@@ -219,14 +214,6 @@ spec:
               mountPath: /llm-init/wrappers
               readOnly: true
 {{- if $isAmdGpu }}
-            - name: kfd
-              mountPath: /dev/kfd
-{{- end }}
-{{- if $needDri }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
