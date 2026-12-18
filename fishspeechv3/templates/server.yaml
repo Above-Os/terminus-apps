@@ -34,52 +34,31 @@ spec:
               SOURCE=/old-data
               DEST=/new-data
               MARKER="${DEST}/.migration_from_appcache_done"
-              if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
+              PENDING="$DEST/.migration_from_appcache_pending"
+              [ ! -f "$MARKER" ] || exit 0
+              if [ ! -f "$PENDING" ]; then
+                contents=$(ls -A "$DEST")
+                if [ -n "$contents" ]; then
+                  echo "Using existing appData" > "$MARKER"
+                  exit 0
+                fi
+                echo "Migrating appCache" > "$PENDING"
               fi
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              # An interrupted copy resumes before the application starts.
+              # Refuse unreadable source directories and keep the source intact.
+              ls -A "$SOURCE" > /dev/null
+              for entry in "$SOURCE"/* "$SOURCE"/.[!.]* "$SOURCE"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                case ${entry##*/} in .migration_from_appcache_done|.migration_from_appcache_pending) continue;; esac
+                cp -R "$entry" "$DEST/"
+              done
+              mv "$PENDING" "$MARKER"
           volumeMounts:
             - name: data-legacy
               mountPath: /old-data
               readOnly: true
             - name: data
               mountPath: /new-data
-        - name: init-chmod-data
-          image: 'docker.io/beclab/aboveos-busybox:1.37.0'
-          command:
-            - sh
-            - '-c'
-            - |
-              chown -R 1000:1000 /app-checkpoints /app-references /app-data-root /tmp-gradio /app-cache
-              chmod -R 755 /app-checkpoints /app-references /app-data-root /tmp-gradio /app-cache
-          resources: {}
-          volumeMounts:
-            - name: checkpoints
-              mountPath: /app-checkpoints
-            - name: references
-              mountPath: /app-references
-            - name: data
-              mountPath: /app-data-root
-            - name: output
-              mountPath: /tmp-gradio
-            - name: app-cache
-              mountPath: /app-cache
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
       containers:
       - name: fishspeech
         image: "docker.io/beclab/harveyff-fishaudio-fish-speech:webui-cuda-cu129-20260422"
@@ -298,7 +277,6 @@ spec:
             - -ec
             - |
               mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
               fi
@@ -306,9 +284,9 @@ spec:
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
                 mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
+                cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
+                cp -R "$stage/." /run/llm-init/
                 rm -rf "$stage"
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
@@ -319,24 +297,11 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
         # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
           # v1.3.1: nullengine download-only, default LFS (hf_xet off unless
@@ -397,6 +362,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
