@@ -34,6 +34,16 @@
 {{- $old := (lookup "v1" "Secret" .Release.Namespace "bootstrap") | default dict -}}
 {{- $prev := (get $old "data") | default dict -}}
 {{- $relay := (get $prev "relay" | default "" | b64dec) | default (randAlphaNum 64) -}}
+{{- $terminal := first (splitList "," (.Values.domain.terminal | default "")) | trim | lower -}}
+{{- if and $terminal (not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" $terminal)) -}}{{ fail "Invalid terminal host" }}{{- end -}}
+{{- $local := (lookup "v1" "Secret" .Release.Namespace "cli-local") | default dict -}}
+{{- $prior := (get $local "data") | default dict -}}
+apiVersion: v1
+kind: Secret
+metadata: {name: cli-local, namespace: "{{ .Release.Namespace }}"}
+data:
+  credential: {{ get $prior "credential" | default (randAlphaNum 56 | b64enc) | quote }}
+---
 apiVersion: v1
 kind: Secret
 metadata: {name: bootstrap, namespace: "{{ .Release.Namespace }}"}
@@ -147,6 +157,7 @@ stringData:
     worker_processes 2;
     events { worker_connections 512; }
     http {
+      include /tmp/resolver.conf;
       access_log off;
       error_log /dev/stderr warn;
       proxy_temp_path /tmp/proxy;
@@ -177,6 +188,73 @@ stringData:
         location = /_live { return 204; }
         location = /_ready { proxy_pass http://127.0.0.1:18789/readyz; proxy_set_header Host {{ $primary }}; }
         location / { return 404; }
+      }
+      # Only a successful response from the private Olares entrance can unlock Bash.
+      # Internal clients can supply HTTP headers, but have no Olares session.
+      server {
+        listen 8081;
+        server_name _;
+        absolute_redirect off;
+        server_tokens off;
+        add_header Cache-Control no-store always;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        add_header X-Content-Type-Options nosniff always;
+        set $ttyhost "{{ $terminal }}";
+        if ($host != $ttyhost) { return 421; }
+        if ($request_method != GET) { return 405; }
+        if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
+        if ($http_sec_fetch_site = cross-site) { return 403; }
+
+        location = /_terminal_session { return 204; }
+        location = /_verify_terminal {
+          internal;
+          proxy_pass_request_body off;
+          proxy_pass_request_headers off;
+          proxy_set_header Content-Length "";
+          proxy_set_header Host $ttyhost;
+          proxy_set_header Cookie $http_cookie;
+          proxy_set_header Authorization $http_authorization;
+          proxy_ssl_server_name on;
+          proxy_ssl_name $ttyhost;
+          proxy_ssl_verify on;
+          proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+          proxy_ssl_verify_depth 4;
+          proxy_connect_timeout 4s;
+          proxy_read_timeout 6s;
+          proxy_pass https://$ttyhost/_terminal_session;
+        }
+        location = /ws {
+          if ($http_origin != "https://$ttyhost") { return 403; }
+          if ($http_upgrade !~* "^websocket$") { return 403; }
+          auth_request /_verify_terminal;
+          auth_request_set $verified_status $upstream_status;
+          error_page 500 502 504 = @unavailable;
+          proxy_http_version 1.1;
+          proxy_pass_request_headers off;
+          proxy_set_header Host $ttyhost;
+          proxy_set_header Origin $http_origin;
+          proxy_set_header Upgrade websocket;
+          proxy_set_header Connection upgrade;
+          proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
+          proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
+          proxy_set_header Sec-WebSocket-Protocol tty;
+          proxy_read_timeout 3600s;
+          proxy_pass http://127.0.0.1:$terminal_port;
+        }
+        location @unavailable { return 503 "Unable to verify the Olares session or start the terminal. Please reconnect."; }
+        location ~ ^/(token)?$ {
+          if ($http_upgrade != "") { return 403; }
+          proxy_pass_request_headers off;
+          proxy_set_header Host $ttyhost;
+          proxy_pass http://127.0.0.1:7681;
+        }
+        location / { return 404; }
+      }
+      map $verified_status $terminal_port {
+        204 7681;
+        default 18081;
       }
       server {
         listen 8080;
@@ -247,10 +325,10 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 60
-      # PID 1 belongs to the gateway
+      # Gateway and ttyd run in separate process groups within the agent container.
       initContainers:
       - name: receive
-        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r5@sha256:646289b91f6194e94190994715901054e9c5a93fd264e68b2c64cce3310f9956
+        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r6@sha256:3d01efb11c78ede59704e8ee72edb3153c80b487b857178afa2ea819448c3a32
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
         command: ["python3","-I","-B","/migration/boot.py","receive","oc"]
         resources:
@@ -263,7 +341,7 @@ spec:
         - {name: state, mountPath: /volume}
         - {name: transient, mountPath: /scratch}
       - name: activate
-        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r5@sha256:646289b91f6194e94190994715901054e9c5a93fd264e68b2c64cce3310f9956
+        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r6@sha256:3d01efb11c78ede59704e8ee72edb3153c80b487b857178afa2ea819448c3a32
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
         command: ["python3","-I","-B","/migration/boot.py","activate","oc"]
         resources:
@@ -368,8 +446,10 @@ spec:
       - name: agent
         image: docker.io/openclaw/openclaw:2026.12.13@sha256:9e97ea5550ee4ebfc5074ab11b137a77fbd685058b84813ea335c8205e4ea141
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
-        command: ["node", "/app/openclaw.mjs", "gateway", "run"]
+        command: ["python3", "-IB", "/native/supervise.py"]
         env:
+        - name: OPENCLAW_GATEWAY_PASSWORD
+          valueFrom: {secretKeyRef: {name: cli-local, key: credential}}
         {{- if (index $oe "GOG_KEYRING_PASSWORD") }}
         - name: GOG_KEYRING_PASSWORD
           valueFrom: {secretKeyRef: {name: bootstrap, key: GOG_KEYRING_PASSWORD}}
@@ -394,6 +474,7 @@ spec:
         volumeMounts:
         - {name: state, mountPath: /home/node/.openclaw}
         - {name: transient, mountPath: /tmp, subPath: private}
+        - {name: migration, mountPath: /native, readOnly: true}
         - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: remote, mountPath: /remote, readOnly: true}
         - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
@@ -421,8 +502,12 @@ spec:
       - name: ingress
         image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
         securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
-        command: ["nginx", "-c", "/boot/nginx.conf", "-g", "daemon off;"]
-        ports: [{name: http, containerPort: 8080}]
+        command: ["/bin/sh", "-ec"]
+        args:
+        - |
+          awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print "resolver " $2 " valid=60s ipv6=off; resolver_timeout 4s;"; exit}' /etc/resolv.conf > /tmp/resolver.conf
+          exec nginx -c /boot/nginx.conf -g "daemon off;"
+        ports: [{name: http, containerPort: 8080}, {name: terminal, containerPort: 8081}]
         livenessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_live"]}, periodSeconds: 30, timeoutSeconds: 5}
         readinessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_ready"]}, periodSeconds: 5, timeoutSeconds: 4}
         volumeMounts:
@@ -435,7 +520,7 @@ spec:
       - name: legacy
         hostPath: {path: "{{ .Values.userspace.appData }}/config", type: DirectoryOrCreate}
       - name: migration
-        emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        emptyDir: {sizeLimit: 8Mi}
       - name: trust
         hostPath: {path: "{{ .Values.userspace.appData }}/ssh-public", type: DirectoryOrCreate}
       - name: inbox
@@ -460,7 +545,7 @@ kind: Service
 metadata: {name: clawdbot, namespace: "{{ .Release.Namespace }}"}
 spec:
   selector: {app: clawdbot}
-  ports: [{name: http, port: 8080, targetPort: http}]
+  ports: [{name: http, port: 8080, targetPort: http}, {name: terminal, port: 8081, targetPort: terminal}]
 ---
 apiVersion: v1
 kind: ConfigMap
