@@ -44,46 +44,33 @@ spec:
       restartPolicy: Always
       initContainers:
         - name: migrate-data
-          image: 'docker.io/beclab/busybox:1.37'
-          command: ['sh', '-c']
-          args:
-            - |
-              VERSION="{{ .Chart.Version }}"
-              MARKER="/new-data/.migration_done_${VERSION}"
-
-              if [ -f "$MARKER" ]; then
-                echo "Migration already completed for v${VERSION}, skipping."
-                exit 0
-              fi
-
-              if [ -f /new-data/webui.db ]; then
-                echo "Data already exists in appData, no migration needed."
-                echo "Skipped - data already present at $(date)" > "$MARKER"
-                exit 0
-              fi
-
-              if [ -d /old-data ] && [ -f /old-data/webui.db ]; then
-                echo "Found old data in appCache, migrating to appData..."
-                cp -a /old-data/. /new-data/
-                if [ $? -eq 0 ]; then
-                  echo "Migrated from appCache at $(date)" > "$MARKER"
-                  echo "Migration completed successfully."
-                else
-                  echo "ERROR: Copy failed, will retry on next restart."
-                  exit 1
-                fi
-              else
-                echo "No old data found, fresh install."
-                echo "Fresh install at $(date)" > "$MARKER"
-              fi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: 'docker.io/library/python:3.14.6-alpine3.23'
+          command: ['python', '-I', '/backup-scripts/migrate.py']
           volumeMounts:
+            - name: data-root
+              mountPath: /state
             - name: old-appdata
               mountPath: /old-data
               readOnly: true
-            - name: appdata
-              mountPath: /new-data
+            - name: backup-scripts
+              mountPath: /backup-scripts
+              readOnly: true
 {{- if $backupWebuiDbEnabled }}
         - name: backup-webui-db
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: 'docker.io/library/python:3.14.6-alpine3.23'
           command: ['python', '/backup-scripts/backup.py']
           env:
@@ -108,6 +95,13 @@ spec:
         # Looping (not init) so registration after pod start is still covered.
         # Failures are logged only — never blocks Open WebUI.
         - name: seed-task-auto-gen
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: 'docker.io/library/python:3.14.6-alpine3.23'
           command: ['python', '/scripts/seed_task_auto_gen.py', '--loop']
           env:
@@ -131,6 +125,13 @@ spec:
               mountPath: /scripts
               readOnly: true
         - name: openwebui
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/open-webui-open-webui:v0.14.2"
           ports:
             - containerPort: 8080
@@ -160,7 +161,14 @@ spec:
 {{- if $persistSecretKey }}
             - name: WEBUI_SECRET_KEY_FILE
               value: "/app/backend/data/.webui_secret_key"
+{{- else }}
+            - name: WEBUI_SECRET_KEY_FILE
+              value: "/tmp/.webui_secret_key"
 {{- end }}
+            - name: HOME
+              value: "/tmp"
+            - name: STATIC_DIR
+              value: "/tmp/open-webui-static"
 {{- if and .Values.olaresEnv (eq (lower (toString .Values.olaresEnv.HF_HUB_OFFLINE)) "false") }}
             - name: HF_HUB_OFFLINE
               value: "0"
@@ -221,12 +229,14 @@ spec:
               mountPath: /app/backend/data
 
       volumes:
-{{- if $backupWebuiDbEnabled }}
+        - name: data-root
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate
         - name: backup-scripts
           configMap:
             name: openwebui-db-backup
             defaultMode: 0444
-{{- end }}
         - name: seed-scripts
           configMap:
             name: openwebui-seed-scripts
