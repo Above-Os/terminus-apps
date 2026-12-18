@@ -133,6 +133,12 @@ spec:
             capabilities:
               drop: ["ALL"]
           image: "docker.io/beclab/open-webui-open-webui:v0.14.2"
+          # Python only adds an existing user site to sys.path at startup.
+          command: ["sh", "-ec"]
+          args:
+            - |
+              python -I -c 'import os, site; os.makedirs(site.getusersitepackages(), mode=0o700, exist_ok=True)'
+              exec bash start.sh
           ports:
             - containerPort: 8080
 
@@ -165,6 +171,8 @@ spec:
             - name: WEBUI_SECRET_KEY_FILE
               value: "/tmp/.webui_secret_key"
 {{- end }}
+            - name: PYTHONUSERBASE
+              value: /opt/openwebui-python
             - name: HOME
               value: "/tmp"
             - name: STATIC_DIR
@@ -227,8 +235,14 @@ spec:
           volumeMounts:
             - name: appdata
               mountPath: /app/backend/data
+            - name: python-user
+              mountPath: /opt/openwebui-python
 
       volumes:
+        - name: python-user
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/python-user"
+            type: DirectoryOrCreate
         - name: data-root
           hostPath:
             path: "{{ .Values.userspace.appData }}"

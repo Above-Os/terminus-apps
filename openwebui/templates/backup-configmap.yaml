@@ -74,12 +74,57 @@ data:
         if not stat.S_ISREG(info.st_mode) or not info.st_size:
             raise RuntimeError('Missing or invalid database. Restore the original data before retrying.')
 
-    def measure(path):
+    def cache_index(path, source):
+        # HF writes its regenerable tree listing as 0600, even for public models.
+        # Never skip weights, snapshots, keys, or arbitrary unreadable files.
+        import re
+        return re.fullmatch(
+            r'cache/(?:whisper|embedding)/models/(?:hub/)?models--[^/]+/trees/[a-f0-9]{40}\.json',
+            path.relative_to(source).as_posix(),
+        ) and path.lstat().st_uid == 0 and not os.access(path, os.R_OK)
+
+    def cache_link(path, source):
+        # Preserve relative snapshot links without following them during the copy.
+        rel = path.relative_to(source)
+        if rel.parts[0] != 'cache':
+            raise RuntimeError(f'Unexpected link outside cache: {rel}')
+        base = source / 'cache'
+        seen = set()
+        dest = path
+        while not seen or dest.is_symlink():
+            if dest in seen or len(seen) >= 40:
+                raise RuntimeError(f'Cyclic or excessive links: {rel}')
+            seen.add(dest)
+            link = os.readlink(dest)
+            if os.path.isabs(link):
+                raise RuntimeError(f'Absolute link: {rel}')
+            if dest == path:
+                first_link = link
+            dest = dest.parent
+            for part in Path(link).parts:
+                if not stat.S_ISDIR(dest.lstat().st_mode):
+                    raise RuntimeError(f'Invalid link component: {rel}')
+                if part == '..':
+                    if dest == base:
+                        raise RuntimeError(f'Link escapes cache: {rel}')
+                    dest = dest.parent
+                else:
+                    dest = dest / part
+        if not stat.S_ISREG(dest.lstat().st_mode) or cache_index(dest, source):
+            raise RuntimeError(f'Invalid cache link target: {rel}')
+        return first_link
+
+    def measure(path, source):
         info = path.lstat()
         if stat.S_ISDIR(info.st_mode):
-            return 4096 + sum(measure(item) for item in entries(path))
+            return 4096 + sum(measure(item, source) for item in entries(path))
+        if stat.S_ISLNK(info.st_mode):
+            cache_link(path, source)
+            return 4096
+        if stat.S_ISREG(info.st_mode) and cache_index(path, source):
+            return 0
         if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
-            raise RuntimeError(f'Unsupported or unreadable entry: {path}. Contact an administrator.')
+            raise RuntimeError(f'Unsupported or unreadable entry: {path}. Check migrate-data logs and restore access to the original data before retrying.')
         return info.st_size + 4096
 
     def main():
@@ -90,7 +135,7 @@ data:
         if stage.exists():
             # Only our private work tree is disposable. Never merge a partial copy.
             if entries(stage) and not (stage / '.owned').is_file():
-                raise RuntimeError('Unexpected staging directory. Contact an administrator.')
+                raise RuntimeError('Unexpected staging directory. Check migrate-data logs and restore access to the original data before retrying.')
             shutil.rmtree(stage)
         current = entries(data)
         if data / db in current:
@@ -101,7 +146,7 @@ data:
             source = data
         elif original.exists():
             if current:
-                raise RuntimeError('Incomplete data alongside the original. Contact an administrator.')
+                raise RuntimeError('Incomplete data alongside the original. Check migrate-data logs and restore access to the original data before retrying.')
             source = original
             # A prior install may have created only migration markers before
             # the Cache copy. Resume that copy if the first rename succeeded.
@@ -125,7 +170,7 @@ data:
         validate(source / db)
         if current and original.exists():
             raise RuntimeError('An earlier original exists. Check data before retrying.')
-        required = measure(source) + (source / db).stat().st_size + 64 * 1024**2
+        required = measure(source, source) + (source / db).stat().st_size + 64 * 1024**2
         if shutil.disk_usage(root).free < required:
             raise RuntimeError('Insufficient disk space for migration and database backup.')
         stage.mkdir()
@@ -137,11 +182,16 @@ data:
             for item in entries(src):
                 out = dst / item.name
                 if item.is_symlink():
-                    raise RuntimeError('Symlink found during migration')
-                if item.is_dir():
+                    out.symlink_to(cache_link(item, source))
+                elif item.is_dir():
                     copy_tree(item, out)
                 elif item.is_file():
-                    shutil.copyfile(item, out, follow_symlinks=False)
+                    if cache_index(item, source):
+                        print('Skipping private Hugging Face tree index', item.relative_to(source))
+                        continue
+                    with open(item, 'rb', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as src_file:
+                        with out.open('xb') as dst_file:
+                            shutil.copyfileobj(src_file, dst_file)
                 else:
                     raise RuntimeError('Unsupported file type')
         copy_tree(source, target)
@@ -158,4 +208,8 @@ data:
         print('Verified data published. Original files retained.')
 
     if __name__ == '__main__':
-        main()
+        try:
+            main()
+        except Exception:
+            print('Migration stopped. Check migrate-data logs. Inspect appData/data, appData/.openwebui-original or the read-only legacy Cache before retrying.', flush=True)
+            raise
