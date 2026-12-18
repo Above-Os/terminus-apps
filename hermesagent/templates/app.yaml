@@ -145,6 +145,13 @@ stringData:
         "https://{{ trim $h }}" 1;
         {{- end }}
       }
+      # Same-origin fetch often omits Origin for ordinary Relay reads.
+      # Only relax the comparison for GET/HEAD with no Upgrade and no
+      # Origin. Never synthesize a forwarded header or skip session auth.
+      map "$request_method:$http_upgrade:$http_origin:$uri" $terminal_origin_check {
+        default $http_origin;
+        ~*^(GET|HEAD):::/api/relay/ "https://$host";
+      }
       map "$request_method:$http_origin" $unsafe_no_origin {
         default 0;
         ~^(POST|PUT|PATCH|DELETE):$ 1;
@@ -217,7 +224,7 @@ stringData:
           proxy_pass http://127.0.0.1:9119;
         }
         location ~* ^/api/(host-terminal|relay|console|pty|profiles/[^/]+/open-terminal)(/|$) {
-          if ($http_origin != "https://$host") { return 403; }
+          if ($terminal_origin_check != "https://$host") { return 403; }
           auth_request /_verify_terminal;
           auth_request_set $session_status $upstream_status;
           error_page 500 502 504 = @session_unavailable;
