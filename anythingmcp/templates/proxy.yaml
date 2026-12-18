@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: anythingmcp-proxy
+  namespace: {{ .Release.Namespace }}
+data:
+  default.conf: |
+    access_log off;
+    client_max_body_size 64m;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+
+    # The private entrance is protected by Olares sign-in.
+    server {
+      listen 8080;
+      location = /olares-mcp {
+        default_type text/plain;
+        return 200 "https://{{ .Values.domain.mcp }}/mcp";
+      }
+      location ~ ^/((api|auth|sso|mcp|health|\.well-known)(/|$)|(authorize|callback|token|register|userinfo)$) {
+        proxy_pass http://127.0.0.1:4000;
+      }
+      location / {
+        proxy_pass http://127.0.0.1:3000;
+      }
+    }
+
+    # Never expose dashboard routes or forward browser sessions on the MCP port.
+    server {
+      listen 8081;
+      location = /mcp/demo { return 404; }
+      location ~ ^/mcp(/[A-Za-z0-9_-]+)?$ {
+        if ($http_authorization !~* "^Bearer [^ ]+$") { return 401; }
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_hide_header Set-Cookie;
+        proxy_pass http://127.0.0.1:4000$uri$is_args$args;
+      }
+      location / { return 404; }
+    }
