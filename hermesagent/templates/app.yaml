@@ -208,9 +208,15 @@ stringData:
           proxy_read_timeout 6s;
           proxy_pass https://$host/_terminal_session;
         }
-        # The ticket endpoint accepts single and batch requests, including
-        # host terminals. Never decide based only on the socket query string.
-        location ~* ^/api/(webapp/socket-ticket|host-terminal|relay)(/|$) {
+        # Tickets are scoped by Hermes and can be batched. Keep local chat
+        # independent of HTTPS hairpin access. Verify the actual terminal
+        # connection even when a valid ticket was issued earlier.
+        location ~* ^/api/webapp/socket-ticket(/|$) {
+          if ($http_origin != "https://$host") { return 403; }
+          include /boot/hermes-proxy.conf;
+          proxy_pass http://127.0.0.1:9119;
+        }
+        location ~* ^/api/(host-terminal|relay|console|pty|profiles/[^/]+/open-terminal)(/|$) {
           if ($http_origin != "https://$host") { return 403; }
           auth_request /_verify_terminal;
           auth_request_set $session_status $upstream_status;
