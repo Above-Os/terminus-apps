@@ -1,0 +1,154 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openconnector
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.openconnector.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openconnector
+  template:
+    metadata:
+      labels:
+        app: openconnector
+      annotations:
+        checksum/proxy: {{ include (print $.Template.BasePath "/proxy.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: migrate
+          image: {{ .Values.image }}
+          args: ["migrate"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          env:
+            - name: OOMOL_CONNECT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: openconnector-auth
+                  key: OOMOL_CONNECT_DATABASE_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      containers:
+        - name: openconnector
+          image: {{ .Values.image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          env:
+            - name: OOMOL_CONNECT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: openconnector-auth
+                  key: OOMOL_CONNECT_DATABASE_URL
+            - name: OOMOL_CONNECT_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openconnector-auth
+                  key: OOMOL_CONNECT_ADMIN_TOKEN
+            - name: OOMOL_CONNECT_RUNTIME_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openconnector-auth
+                  key: OOMOL_CONNECT_RUNTIME_TOKEN
+            - name: OOMOL_CONNECT_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: openconnector-auth
+                  key: OOMOL_CONNECT_ENCRYPTION_KEY
+            - name: OOMOL_CONNECT_ORIGIN
+              value: "https://{{ .Values.domain.openconnector }}"
+            - name: OOMOL_CONNECT_OAUTH_AUTH_MODE
+              value: "runtime_token"
+            - name: OOMOL_CONNECT_DATA_DIR
+              value: "/app/data"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "3000"
+          ports:
+            - name: backend
+              containerPort: 3000
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+          startupProbe:
+            httpGet:
+              port: backend
+              path: /health
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              port: backend
+              path: /health
+            periodSeconds: 10
+            timeoutSeconds: 4
+          resources:
+            requests:
+              cpu: 250m
+              memory: 448Mi
+            limits:
+              cpu: 2800m
+              memory: 1920Mi
+        - name: proxy
+          image: {{ .Values.proxyImage }}
+          command: ["nginx", "-g", "daemon off;"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          ports:
+            - name: console
+              containerPort: 8080
+            - name: mcp
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              port: console
+              path: /
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: proxy
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: session
+              mountPath: /etc/console
+              readOnly: true
+      volumes:
+        - name: proxy
+          configMap:
+            name: openconnector-proxy
+        - name: session
+          secret:
+            secretName: openconnector-auth
+            items:
+              - key: session.conf
+                path: session.conf
+        - name: data
+          hostPath:
+            path: {{ .Values.userspace.appData }}/data
+            type: DirectoryOrCreate
