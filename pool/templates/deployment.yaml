@@ -30,15 +30,19 @@ spec:
         bytetrade.io/terminal: pool
     spec:
       securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
 
       initContainers:
-        - name: init-chmod-data
+        - name: init-data
           image: "beclab/ubuntu:24.04"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           env:
             - name: USE_LOCAL_LLM
               value: "{{ .Values.olaresEnv.USE_LOCAL_LLM }}"
@@ -49,11 +53,7 @@ spec:
             - -c
             - |
               set -e
-              mkdir -p /opt/data/.config/poolside /opt/data/work /opt/data/.local/bin
-              for d in /opt/data /opt/data/.config /opt/data/.config/poolside /opt/data/work /opt/data/.local /opt/data/.local/bin /opt/data/.upgrade-backup; do
-                mkdir -p "$d"
-                chown 1000:1000 "$d"
-              done
+              mkdir -p /opt/data/.config/poolside /opt/data/work /opt/data/.local/bin /opt/data/.upgrade-backup
               chmod 700 /opt/data/.config/poolside /opt/data/.upgrade-backup
               backup=/opt/data/.upgrade-backup/pre-1.0.16-config.tar.gz
               if [ ! -f "$backup" ]; then
@@ -64,7 +64,6 @@ spec:
                 test -s "$backup.tmp"
                 tar -tzf "$backup.tmp" >/dev/null
                 mv "$backup.tmp" "$backup"
-                chown 1000:1000 "$backup"
               fi
               tar -tzf "$backup" >/dev/null
 
@@ -82,11 +81,10 @@ spec:
               exec pool "$@"
               WRAPPER
                 chmod 0755 /opt/data/.local/bin/pool-local
-                chown 1000:1000 /opt/data/.local/bin/pool-local
-                echo "[init-chmod-data] installed pool-local helper"
+                echo "[init-data] installed pool-local helper"
               fi
 
-              echo "[init-chmod-data] persistent directories prepared for uid1000"
+              echo "[init-data] persistent directories prepared"
           resources: {}
           volumeMounts:
             - mountPath: /opt/data
@@ -193,6 +191,8 @@ spec:
           image: "docker.io/beclab/docker:29.3.0-dind"
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
