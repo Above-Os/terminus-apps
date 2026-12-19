@@ -2,7 +2,7 @@
 
 Chat on Olares, wired to Router.
 
-See `Chart.yaml` for the chart and application versions. `values.yaml` pins the preview image by digest.
+App version **v0.28.0** uses the `docker.io/beclab/lares:0.28.0` image.
 
 ## Chart ownership (test / public index)
 
