@@ -32,8 +32,11 @@
 {{- $primary := first $hosts | default "" -}}
 
 {{- $oe := .Values.olaresEnv | default dict -}}
+{{- $chatKey := index $oe "GATEWAY_CHAT_KEY" | default "" | toString -}}
+{{- $api := and (eq (toString (index $oe "API_SERVER_ENABLED")) "true") (regexMatch "^[a-zA-Z0-9_-]{32,128}$" $chatKey) -}}
 {{- $old := (lookup "v1" "Secret" .Release.Namespace "bootstrap") | default dict -}}
 {{- $prev := (get $old "data") | default dict -}}
+{{- $apiToken := (get $prev "chatBackend" | default "" | b64dec) | default (randAlphaNum 64) -}}
 {{- $relay := (get $prev "relay" | default "" | b64dec) | default (randAlphaNum 64) -}}
 {{- $token := (get $prev "token" | default "" | b64dec) | default (randAlphaNum 64) -}}
 apiVersion: v1
@@ -41,6 +44,8 @@ kind: Secret
 metadata: {name: bootstrap, namespace: "{{ .Release.Namespace }}"}
 stringData:
   relay: {{ $relay | quote }}
+  # Keep the private Hermes listener credential separate from the client token.
+  chatBackend: {{ if $api }}{{ $apiToken | quote }}{{ else }}""{{ end }}
   API_SERVER_ENABLED: {{ index $oe "API_SERVER_ENABLED" | default "" | toString | quote }}
   HERMES_API_SERVER_KEY: {{ index $oe "HERMES_API_SERVER_KEY" | default "" | toString | quote }}
   API_SERVER_CORS_ORIGINS: {{ index $oe "API_SERVER_CORS_ORIGINS" | default "" | toString | quote }}
@@ -126,6 +131,40 @@ stringData:
       fastcgi_temp_path /tmp/fastcgi;
       uwsgi_temp_path /tmp/uwsgi;
       scgi_temp_path /tmp/scgi;
+      # Always keep the internal TCP entrance ready, even while the API is off.
+      server {
+        listen 8643;
+        client_max_body_size 8m;
+        {{ if $api }}
+        if ($http_authorization != "Bearer {{ $chatKey }}") { return 401; }
+        proxy_pass_request_headers off;
+        proxy_set_header Host 127.0.0.1:8642;
+        proxy_set_header Authorization "Bearer {{ $apiToken }}";
+        proxy_set_header Content-Type application/json;
+        proxy_set_header Accept $http_accept;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        location = /health {
+          if ($request_method != GET) { return 405; }
+          proxy_pass http://127.0.0.1:8642/health;
+        }
+        location = /v1/models {
+          if ($request_method != GET) { return 405; }
+          proxy_pass http://127.0.0.1:8642/v1/models;
+        }
+        location = /v1/chat/completions {
+          if ($request_method != POST) { return 405; }
+          proxy_pass http://127.0.0.1:8642/v1/chat/completions;
+        }
+        location = /v1/responses {
+          if ($request_method != POST) { return 405; }
+          proxy_pass http://127.0.0.1:8642/v1/responses;
+        }
+        {{ end }}
+        location / { return 404; }
+      }
       map $http_upgrade $connection_upgrade { default upgrade; '' close; }
       map $host $valid_host {
         default 0;
@@ -366,6 +405,10 @@ spec:
                           if keep:
                               cfg.setdefault("plugins", {})[key] = keep
                               changed = True
+          skill_dirs = cfg.setdefault("skills", {}).setdefault("external_dirs", [])
+          if "/remote/skills" not in skill_dirs:
+              skill_dirs.append("/remote/skills")
+              changed = True
           if changed:
               with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
                   try:
@@ -421,12 +464,16 @@ spec:
         - {name: state, mountPath: /opt/data}
         - {name: transient, mountPath: /tmp, subPath: private}
       - name: ssh-client
-        image: docker.io/nousresearch/hermes-agent:v1.0.5@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-hermes@sha256:df3310d1e8ab72dffdc283d1fe7c5e785e0b0f9883875ce3b579c546770b93cd
         securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
         command: [sh, -ec]
         args:
         - |
           umask 077
+          # The remote volume is ephemeral. User skills and CLI profiles stay separate.
+          cp -Rf /opt/olares/skills /remote/
+          cp -f /opt/olares/remote-cli /remote/olares-cli
+          chmod 500 /remote/olares-cli
           test ! -L /state/ssh-client
           if ! test -s /state/ssh-client; then
             ssh-keygen -q -t ed25519 -N '' -C agent -f /remote/client
@@ -450,6 +497,7 @@ spec:
         - {name: state, mountPath: /state}
         - {name: trust, mountPath: /trust}
         - {name: remote, mountPath: /remote}
+        - {name: transfer, mountPath: /etc/passwd, subPath: relay-passwd, readOnly: true}
       containers:
       - name: agent
         image: docker.io/nousresearch/hermes-agent:v1.0.5@sha256:26b503759c276c8cfee55026e47d3153226f9c82ee6d5eec9c6be4ec4e79588a
@@ -459,10 +507,12 @@ spec:
         - |
           umask 077
           export PATH="/command:$PATH"
-          services=$(mktemp -d /tmp/hermes-s6.XXXXXXXX)
-          mkdir "$services/gateway"
-          printf '%s\n' '#!/bin/sh' 'cd /opt/hermes || exit 1' 'exec /opt/hermes/.venv/bin/hermes gateway run' > "$services/gateway/run"
-          chmod 500 "$services/gateway/run"
+          services=/run/hermes-service
+          mkdir -p /run/s6/basedir "$services/gateway-default"
+          export HERMES_S6_SUPERVISED_CHILD=1
+          printf '%s\n' '#!/bin/sh' 'cd /opt/hermes || exit 1' 'exec /opt/hermes/.venv/bin/hermes gateway run' > "$services/gateway-default/run.new"
+          chmod 500 "$services/gateway-default/run.new"
+          mv -f "$services/gateway-default/run.new" "$services/gateway-default/run"
           exec /command/s6-svscan "$services"
         env:
         {{- if (index $oe "OPENAI_API_KEY") }}
@@ -513,7 +563,14 @@ spec:
         - {"name": "OPENAI_API_KEY", "value": "olares"}
         - {"name": "OPENAI_BASE_URL", "value": "https://router.{{ .Values.user.zone }}/v1"}
         - {"name": "HERMES_GATEWAY_NO_SUPERVISE", "value": "1"}
-        - {"name": "API_SERVER_ENABLED", "value": "false"}
+        - name: API_SERVER_ENABLED
+          value: {{ $api | quote }}
+        - name: API_SERVER_HOST
+          value: "127.0.0.1"
+        - name: API_SERVER_PORT
+          value: "8642"
+        - name: API_SERVER_KEY
+          valueFrom: {secretKeyRef: {name: bootstrap, key: chatBackend}}
         - {"name": "PIP_CACHE_DIR", "value": "/tmp/agent-cache/pip"}
         - {"name": "UV_CACHE_DIR", "value": "/tmp/agent-cache/uv"}
         - {"name": "npm_config_cache", "value": "/tmp/agent-cache/npm"}
@@ -530,16 +587,18 @@ spec:
           timeoutSeconds: 6
           failureThreshold: 5
         volumeMounts:
+        - {name: gateway-run, mountPath: /run}
         - {name: state, mountPath: /opt/data}
         - {name: transient, mountPath: /tmp, subPath: private}
         - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: remote, mountPath: /remote, readOnly: true}
+        - {name: remote, mountPath: /usr/local/bin/olares-cli, subPath: olares-cli, readOnly: true}
         - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
         resources:
           requests: {cpu: 300m, memory: 896Mi}
           limits: {cpu: '4', memory: 4Gi}
       - name: exchange
-        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.9.0-hermes@sha256:6e7a114287269cf55b7b58681f9dd187d73ae3c5914100e864776989d0e17616
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-hermes@sha256:df3310d1e8ab72dffdc283d1fe7c5e785e0b0f9883875ce3b579c546770b93cd
         command: ["python3","-I","-B","/opt/bridge/bridge.py"]
         env:
         - {name: RELAY, value: "{{ $relay }}"}
@@ -565,7 +624,7 @@ spec:
         - |
           awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print "resolver " $2 " valid=60s ipv6=off; resolver_timeout 4s;"; exit}' /etc/resolv.conf > /tmp/resolver.conf
           exec nginx -c /boot/nginx.conf -g "daemon off;"
-        ports: [{name: http, containerPort: 8080}]
+        ports: [{name: http, containerPort: 8080}, {name: chat-api, containerPort: 8643}]
         livenessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_live"]}, periodSeconds: 30, timeoutSeconds: 5}
         readinessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_ready"]}, periodSeconds: 5, timeoutSeconds: 4}
         volumeMounts:
@@ -584,12 +643,14 @@ spec:
         hostPath: {path: "{{ .Values.userspace.appData }}/ssh-public", type: DirectoryOrCreate}
       - name: inbox
         hostPath: {path: "{{ .Values.userspace.appData }}/migration", type: DirectoryOrCreate}
+      - name: gateway-run
+        emptyDir: {medium: Memory, sizeLimit: 8Mi}
       - name: exchange-tmp
         emptyDir: {medium: Memory, sizeLimit: 16Mi}
       - name: transfer
         configMap: {name: sandbox-transfer}
       - name: remote
-        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        emptyDir: {medium: Memory, sizeLimit: 8Mi}
       - name: transient
         emptyDir: {sizeLimit: 3Gi}
       - name: tmp
@@ -604,7 +665,7 @@ kind: Service
 metadata: {name: hermesagent, namespace: "{{ .Release.Namespace }}"}
 spec:
   selector: {app: hermesagent}
-  ports: [{name: http, port: 8080, targetPort: http}]
+  ports: [{name: http, port: 8080, targetPort: http}, {name: chat-api, port: 8643, targetPort: chat-api}]
 ---
 apiVersion: v1
 kind: ConfigMap
