@@ -1,4 +1,4 @@
-﻿---
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,9 +30,11 @@ spec:
             - |
               set -e
               src=/data/pgdata
-              if [ ! -f "$src/PG_VERSION" ] || [ "$(stat -c %u "$src")" != "$(id -u)" ]; then
-                exit 0
-              fi
+              [ ! -L "$src" ] || exit 1
+              [ -d "$src" ] || exit 0
+              owner=$(stat -c %u "$src")
+              [ "$owner" = "$(id -u)" ] || exit 0
+              test -s "$src/PG_VERSION"
               rm -rf /stage/pgdata
               cp -a "$src" /stage/pgdata
               chmod -R a+rX /stage/pgdata
@@ -47,6 +49,8 @@ spec:
             runAsGroup: 999
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
         - name: import-legacy-pgdata
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
@@ -54,14 +58,35 @@ spec:
             - -c
             - |
               set -e
-              rm -rf /data/pgdata.migrating
+              # A restart between renames can lose the emptyDir but not the staged data.
+              cd /data
+              [ ! -L pgdata ] && [ ! -L pgdata.migrating ] || exit 1
+              if [ ! -e pgdata ]; then
+                if [ -e pgdata.migrating ]; then
+                  [ -f .pgdata-copy-ready ] && [ -s pgdata.migrating/PG_VERSION ] || exit 1
+                  mv pgdata.migrating pgdata
+                else
+                  for backup in pgdata.root-owned-backup*; do
+                    [ ! -e "$backup" ] || exit 1
+                  done
+                fi
+              fi
+              rm -f .pgdata-copy-ready
               [ -d /stage/pgdata ] || exit 0
+              # An init retry in the same Pod may still see the old export.
+              owner=$(stat -c %u pgdata)
+              [ "$owner" != 1000 ] || exit 0
+              [ "$owner" = 999 ] || exit 1
+              rm -rf /data/pgdata.migrating
               cp -r /stage/pgdata /data/pgdata.migrating
               chmod 700 /data/pgdata.migrating
+              test -s /data/pgdata.migrating/PG_VERSION
+              touch .pgdata-copy-ready
               bak=/data/pgdata.root-owned-backup
               [ -e "$bak" ] && bak="$bak.$(date +%s)"
               mv /data/pgdata "$bak"
               mv /data/pgdata.migrating /data/pgdata
+              rm -f .pgdata-copy-ready
               echo "import-legacy-pgdata: /data/pgdata (original kept as $bak)"
           volumeMounts:
             - name: nuq-data
@@ -73,6 +98,8 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: nuq-postgres
           image: "docker.io/beclab/harveyff-firecrawl-nuq-postgres:2.11.158"
@@ -82,6 +109,8 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: POSTGRES_USER
               value: "postgres"
