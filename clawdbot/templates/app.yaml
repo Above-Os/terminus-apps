@@ -403,6 +403,10 @@ spec:
                   and re.fullmatch(r"https://router[.][a-zA-Z0-9.-]+/v1/?", old) and old != url):
               model["baseUrl"] = url
               changed = True
+          skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
+          if "/remote/skills" not in skill_dirs:
+              skill_dirs.append("/remote/skills")
+              changed = True
           if changed:
               with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
                   try:
@@ -425,12 +429,16 @@ spec:
         - {name: state, mountPath: /home/node/.openclaw}
         - {name: transient, mountPath: /tmp, subPath: private}
       - name: ssh-client
-        image: docker.io/openclaw/openclaw:2026.12.13@sha256:9e97ea5550ee4ebfc5074ab11b137a77fbd685058b84813ea335c8205e4ea141
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-openclaw@sha256:833d764aece467815a4b5da5c313ead04d72593520fcc7c851ed4b0e86f945bf
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
         command: [sh, -ec]
         args:
         - |
           umask 077
+          # The remote volume is ephemeral. User skills and CLI profiles stay separate.
+          cp -Rf /opt/olares/skills /remote/
+          cp -f /opt/olares/remote-cli /remote/olares-cli
+          chmod 500 /remote/olares-cli
           test ! -L /state/ssh-client
           if ! test -s /state/ssh-client; then
             ssh-keygen -q -t ed25519 -N '' -C agent -f /remote/client
@@ -489,12 +497,13 @@ spec:
         - {name: migration, mountPath: /native, readOnly: true}
         - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: remote, mountPath: /remote, readOnly: true}
+        - {name: remote, mountPath: /usr/local/bin/olares-cli, subPath: olares-cli, readOnly: true}
         - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
         resources:
           requests: {cpu: 500m, memory: 1408Mi}
           limits: {cpu: '4', memory: 4Gi}
       - name: exchange
-        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.9.0-openclaw@sha256:eff0b20249d29abcd567896687bb8c066666429ef7b188a2ae2669530d8818cd
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-openclaw@sha256:833d764aece467815a4b5da5c313ead04d72593520fcc7c851ed4b0e86f945bf
         command: ["python3","-I","-B","/opt/bridge/bridge.py"]
         env:
         - {name: RELAY, value: "{{ $relay }}"}
@@ -542,7 +551,7 @@ spec:
       - name: transfer
         configMap: {name: sandbox-transfer}
       - name: remote
-        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        emptyDir: {medium: Memory, sizeLimit: 8Mi}
       - name: transient
         emptyDir: {sizeLimit: 3Gi}
       - name: tmp
