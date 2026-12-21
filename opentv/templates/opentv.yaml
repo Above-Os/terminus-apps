@@ -17,36 +17,16 @@ spec:
       labels:
         io.kompose.service: opentv
       annotations:
-        checksum/nginx: {{ .Files.Get "templates/nginx-configmap.yaml" | sha256sum | trunc 16 }}
+        checksum/nginx: {{ include (print $.Template.BasePath "/nginx-configmap.yaml") . | sha256sum | trunc 16 }}
         checksum/mcp-token: {{ include "opentv.mcpToken" . | sha256sum | trunc 16 }}
     spec:
       enableServiceLinks: false
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        fsGroup: 1000
-      initContainers:
-      - name: init-permissions
-        image: docker.io/beclab/aboveos-busybox:1.37.0
-        imagePullPolicy: IfNotPresent
-        command:
-        - sh
-        - -c
-        - |
-          set -e
-          for d in /data /data/OpenTVProjects; do
-            mkdir -p "$d" && chown 1000:1000 "$d"
-          done
-        securityContext:
-          runAsUser: 0
-        volumeMounts:
-        - name: app-data
-          mountPath: /data
-        - name: projects
-          mountPath: /data/OpenTVProjects
       containers:
       - name: opentv
-        image: docker.io/harveyff/opentv:0.1.7-1
+        image: docker.io/beclab/harveyff-opentv:0.1.7-1
         imagePullPolicy: IfNotPresent
         env:
         - name: HOME
@@ -87,7 +67,12 @@ spec:
             cpu: "4"
             memory: 4Gi
         securityContext:
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         volumeMounts:
         - name: app-data
           mountPath: /data
@@ -131,7 +116,12 @@ spec:
             cpu: 500m
             memory: 256Mi
         securityContext:
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
           allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         volumeMounts:
         - name: nginx-conf
           mountPath: /etc/opentv-nginx
