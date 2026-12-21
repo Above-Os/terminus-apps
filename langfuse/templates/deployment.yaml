@@ -199,6 +199,25 @@ spec:
               [ ! -d data ] || exit 0
               # Never start with an incomplete store. Retry from the read-only source.
               rm -rf .importing
+              [ ! -e data ] || exit 1
+              src=/legacy
+              # Empty volume on a fresh installation needs no second copy.
+              if [ -n "$(ls -A /legacy)" ]; then
+                set -o pipefail
+                # Estimate allocated copy size from logical lengths (including sparse files).
+                kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+                need=$((kib + kib / 10 + 524288))
+                check_space() {
+                  free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                  if ! [ "$free" -ge "$2" ]; then
+                    echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                    exit 1
+                  fi
+                }
+                check_space /storage "$need"
+              fi
+              trap 'rm -rf .importing' EXIT
+              trap 'exit 1' HUP INT TERM
               mkdir -m 700 .importing
               cp -R /legacy/. .importing/
               mv .importing data
