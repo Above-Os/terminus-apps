@@ -36,8 +36,30 @@ spec:
               [ "$owner" = "$(id -u)" ] || exit 0
               test -s "$src/PG_VERSION"
               rm -rf /stage/pgdata
+              set -o pipefail
+              # Estimate allocated copy size from logical lengths (including sparse files).
+              kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+              need=$((kib + kib / 10 + 524288))
+              check_space() {
+                free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                if ! [ "$free" -ge "$2" ]; then
+                  echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                  exit 1
+                fi
+              }
+              stage_dev=$(stat -c %d /stage)
+              data_dev=$(stat -c %d /data)
+              if [ "$stage_dev" = "$data_dev" ]; then
+                check_space /stage "$((need * 2))"
+              else
+                check_space /stage "$need"
+                check_space /data "$need"
+              fi
+              trap 'rm -rf /stage/pgdata' EXIT
+              trap 'exit 1' HUP INT TERM
               cp -a "$src" /stage/pgdata
               chmod -R a+rX /stage/pgdata
+              trap - EXIT
               echo "export-legacy-pgdata: staged $src"
           volumeMounts:
             - name: nuq-data
@@ -78,6 +100,22 @@ spec:
               [ "$owner" != 1000 ] || exit 0
               [ "$owner" = 999 ] || exit 1
               rm -rf /data/pgdata.migrating
+              src=/stage/pgdata
+              set -o pipefail
+              # Estimate allocated copy size from logical lengths (including sparse files).
+              kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+              need=$((kib + kib / 10 + 524288))
+              check_space() {
+                free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                if ! [ "$free" -ge "$2" ]; then
+                  echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                  exit 1
+                fi
+              }
+              check_space /data "$need"
+              # After the first rename, the complete staging tree is required for recovery.
+              trap 'if [ -d /data/pgdata ]; then rm -rf /data/pgdata.migrating; rm -f .pgdata-copy-ready; fi' EXIT
+              trap 'exit 1' HUP INT TERM
               cp -r /stage/pgdata /data/pgdata.migrating
               chmod 700 /data/pgdata.migrating
               test -s /data/pgdata.migrating/PG_VERSION
