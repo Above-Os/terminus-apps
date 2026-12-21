@@ -35,47 +35,93 @@ spec:
         app: refly-qdrant
     spec:
       initContainers:
-        # Earlier versions ran Qdrant as root. Each root-owned file is replaced by a
-        # copy owned by the app user; a root-owned directory is replaced by a copy and
-        # the original, which cannot be emptied, is kept beside it as *.root-owned-backup.
         - name: migrate-ownership
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          image: "docker.io/reflyai/refly-api:1.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
-            - sh
-            - -c
+            - node
+            - -e
             - |
-              set -u
-              uid=$(id -u)
-              list=/tmp/foreign
-              find /qdrant/storage -mindepth 1 -name '*.root-owned-backup*' -prune -o \
-                \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null > "$list"
-              while IFS= read -r p; do
-                [ -e "$p" ] || continue
-                [ "$(stat -c %u "$p")" = "$uid" ] && continue
-                tmp="$p.migrating.$$"
-                rm -rf "$tmp"
-                if ! cp -r "$p" "$tmp"; then
-                  rm -rf "$tmp"
-                  echo "migrate-ownership: cannot read $p, left as is" >&2
-                  continue
-                fi
-                if [ -d "$p" ]; then
-                  bak="$p.root-owned-backup"
-                  [ -e "$bak" ] && bak="$bak.$(date +%s)"
-                  if mv "$p" "$bak"; then
-                    if mv "$tmp" "$p"; then
-                      echo "migrate-ownership: $p (original kept as $bak)"
-                      continue
-                    fi
-                    mv "$bak" "$p"
-                  fi
-                elif mv -f "$tmp" "$p"; then
-                  echo "migrate-ownership: $p"
-                  continue
-                fi
-                rm -rf "$tmp"
-                echo "migrate-ownership: cannot replace $p, left as is" >&2
-              done < "$list"
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const uid = process.getuid();
+              if (uid !== 1000) throw Error("Expected UID 1000");
+              process.chdir("/qdrant/storage");
+              const stage = ".refly-uid1000-stage";
+              const suffix = ".root-owned-backup";
+              const stat = p => fs.lstatSync(p, {throwIfNoEntry:false});
+              function measure(p) {
+                const st = fs.lstatSync(p);
+                if (st.isFile()) return [Math.max(4096, st.size), st.uid !== uid];
+                if (!st.isDirectory()) throw Error("Unsupported storage entry: " + p);
+                let bytes = 4096, migrate = st.uid !== uid;
+                for (const child of fs.readdirSync(p)) {
+                  const [size, foreign] = measure(path.join(p, child));
+                  bytes += size;
+                  migrate ||= foreign;
+                }
+                return [bytes, migrate];
+              }
+              function copy(src, dst) {
+                const st = fs.lstatSync(src);
+                if (st.isDirectory()) {
+                  fs.mkdirSync(dst, {mode:0o700});
+                  for (const child of fs.readdirSync(src))
+                    copy(path.join(src, child), path.join(dst, child));
+                } else if (st.isFile()) {
+                  fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+                  if (fs.statSync(dst).size !== st.size) throw Error("Incomplete copy: " + src);
+                  fs.chmodSync(dst, 0o600);
+                } else throw Error("Unsupported storage entry: " + src);
+              }
+              // Recover a stopped rename only for a recorded transaction.
+              if (stat(stage)) {
+                const st = stat(stage);
+                if (!st.isDirectory() || st.uid !== uid || fs.readdirSync(stage).some(n => !["copy","source","pending"].includes(n)))
+                  throw Error("Unexpected migration directory");
+                if (stat(stage + "/source")) {
+                  if (!stat(stage + "/source").isFile()) throw Error("Invalid journal");
+                  const live = JSON.parse(fs.readFileSync(stage + "/source", "utf8"));
+                  if (!live || live !== path.basename(live) || [".","..",stage].includes(live)) throw Error("Invalid source");
+                  if (!stat(live)) fs.renameSync(live + suffix, live);
+                }
+                fs.rmSync(stage, {recursive:true});
+              }
+              const todo = [];
+              for (const name of fs.readdirSync(".")) {
+                if (name.endsWith(suffix)) continue;
+                const [bytes, foreign] = measure(name);
+                if (!foreign) continue;
+                if (stat(name + suffix)) throw Error("Backup already exists: " + name);
+                todo.push({name, bytes});
+              }
+              if (todo.length) {
+                const disk = fs.statfsSync(".");
+                const need = todo.reduce((n, t) => n + t.bytes, 0);
+                if (disk.bavail * disk.bsize < need * 1.1 + 268435456)
+                  throw Error("Free additional space for vector data before restarting");
+              }
+              for (const {name} of todo) {
+                const backup = name + suffix;
+                fs.mkdirSync(stage, {mode:0o700});
+                try {
+                  copy(name, stage + "/copy");
+                  fs.writeFileSync(stage + "/pending", JSON.stringify(name), {flag:"wx"});
+                  fs.renameSync(stage + "/pending", stage + "/source");
+                  fs.renameSync(name, backup);
+                  try { fs.renameSync(stage + "/copy", name); }
+                  catch (e) { fs.renameSync(backup, name); throw e; }
+                  console.log("Migrated", name, "as", uid);
+                } finally { if (stat(name)) fs.rmSync(stage, {recursive:true}); }
+              }
+              console.log("Vector storage ready, UID", uid);
+
           volumeMounts:
             - name: qdrant-data
               mountPath: /qdrant/storage
@@ -84,9 +130,18 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: qdrant
           image: "docker.io/beclab/reflyai-qdrant:v1.13.1"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: TZ
               valueFrom:
@@ -185,6 +240,13 @@ spec:
       containers:
         - name: elasticsearch
           image: "docker.io/beclab/reflyai-elasticsearch:7.10.2"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: TZ
               valueFrom:
@@ -286,22 +348,57 @@ spec:
       initContainers:
         - name: wait-postgres
           image: "docker.io/beclab/wait-for:0.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args: ["-it", "{{ .Values.postgres.host }}:5432"]
           imagePullPolicy: IfNotPresent
         - name: wait-redis
           image: "docker.io/beclab/wait-for:0.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args: ["-it", "redis-svc:6379"]
           imagePullPolicy: IfNotPresent
         - name: wait-qdrant
           image: "docker.io/beclab/wait-for:0.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args: ["-it", "refly-qdrant:6333"]
           imagePullPolicy: IfNotPresent
         - name: wait-elasticsearch
           image: "docker.io/beclab/wait-for:0.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args: ["-it", "refly-elasticsearch:9200"]
           imagePullPolicy: IfNotPresent
         - name: wait-minio
           image: "docker.io/beclab/wait-for:0.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args: ["-it", "{{ .Values.minio.host }}:{{ .Values.minio.port }}"]
           imagePullPolicy: IfNotPresent
       containers:
@@ -312,6 +409,8 @@ spec:
             runAsGroup: 1000
             runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           envFrom:
             - configMapRef:
                 name: refly-shared-config
@@ -377,6 +476,13 @@ spec:
       initContainers:
         - name: wait-for-api
           image: "docker.io/beclab/curlimages-curl:8.8.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - sh
             - -c
@@ -384,6 +490,13 @@ spec:
       containers:
         - name: web
           image: "docker.io/reflyai/refly-web:1.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - /bin/bash
             - -c
