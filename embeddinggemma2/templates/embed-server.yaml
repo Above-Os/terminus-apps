@@ -4,6 +4,24 @@
 {{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 {{- $taskHostPath := printf "%s/embedding-tasks" .Values.userspace.appData -}}
 {{- $modelId := include "embeddinggemma2.modelId" . -}}
+{{- $embedVersion := include "embeddinggemma2.embedVersion" . -}}
+{{- $gpuType := include "embeddinggemma2.gpuType" . -}}
+{{- $gpuObj := .Values.GPU | default dict -}}
+{{- $cudaMajor := $gpuObj.Cuda | default 13 -}}
+{{- $isNvidia := or (eq $gpuType "nvidia") (eq $gpuType "nvidia-gb10") -}}
+{{- $isGb10 := eq $gpuType "nvidia-gb10" -}}
+{{- $gpuMem := "6144Mi" -}}
+{{- $gpuMemMi := include "embeddinggemma2.gpuMiB" $gpuMem -}}
+{{- $embedImage := printf "docker.io/beclab/embed-server:%s-onnx-cpu" $embedVersion -}}
+{{- if $isGb10 -}}
+{{- $embedImage = printf "docker.io/beclab/embed-server:%s-onnx-cuda13-gb10-arm64" $embedVersion -}}
+{{- else if eq $gpuType "nvidia" -}}
+{{- if ge (float64 $cudaMajor) 13.0 -}}
+{{- $embedImage = printf "docker.io/beclab/embed-server:%s-onnx-cuda13" $embedVersion -}}
+{{- else -}}
+{{- $embedImage = printf "docker.io/beclab/embed-server:%s-onnx-cuda12-amd64" $embedVersion -}}
+{{- end -}}
+{{- end -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -12,6 +30,10 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
   labels:
     io.kompose.service: embed-server
+  {{- if $isNvidia }}
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: "embed-server"
+  {{- end }}
 spec:
   replicas: {{ .Values.workloads.embeddinggemma2.replicaCount }}
   selector:
@@ -46,7 +68,7 @@ spec:
             defaultMode: 0555
       containers:
         - name: embed-server
-          image: docker.io/beclab/embed-server:{{ include "embeddinggemma2.embedTag" . }}
+          image: {{ $embedImage | quote }}
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 1000
@@ -56,7 +78,7 @@ spec:
             - name: MODEL_ID
               value: {{ $modelId | quote }}
             - name: ACCELERATOR
-              value: cpu
+              value: {{ $gpuType | quote }}
             - name: EMBED_HOST
               value: 0.0.0.0
             - name: EMBED_PORT
@@ -105,6 +127,9 @@ spec:
             requests:
               cpu: 200m
               memory: 6Gi
+{{- if and $isNvidia (not $isGb10) }}
+              nvidia.com/gpumem: {{ $gpuMemMi | quote }}
+{{- end }}
             limits:
               cpu: "4"
               memory: 10Gi

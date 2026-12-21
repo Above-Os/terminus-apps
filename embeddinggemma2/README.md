@@ -13,9 +13,13 @@ Olares application for `onnx-community/embeddinggemma-2-ONNX`, served by IREmbed
 
 ## Pinned images
 
-| Component | Image |
-|---|---|
-| embed-server | `beclab/embed-server:embeddinggemma2-bdd5717-onnx-cpu` |
-| llm-init | `beclab/llm-init:embeddinggemma2-cabe786` |
+| Mode | Image | `ACCELERATOR` |
+|---|---|---|
+| CPU | `beclab/embed-server:v0.2.2-onnx-cpu` | `cpu` |
+| NVIDIA (CUDA 12, amd64) | `beclab/embed-server:v0.2.2-onnx-cuda12-amd64` | `nvidia` |
+| NVIDIA (CUDA 13) | `beclab/embed-server:v0.2.2-onnx-cuda13` | `nvidia` |
+| NVIDIA GB10 | `beclab/embed-server:v0.2.2-onnx-cuda13-gb10-arm64` | `nvidia-gb10` |
 
-Both images are published for amd64 and arm64. The initial chart exposes CPU mode only because that is the implemented and validated EmbeddingGemma 2 execution provider.
+CUDA 12 support is limited to amd64. CUDA 13 uses the multi-architecture image, while GB10 uses the dedicated ARM64 Blackwell image. NVIDIA modes use Olares GPU injection; standard NVIDIA reserves 6144 MiB through HAMi.
+
+The `v0.2.2` images above are published in Docker Hub. Older CUDA images predate the asymmetric retrieval contract and must not be substituted.
