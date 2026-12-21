@@ -301,11 +301,12 @@ spec:
       - name: receive
         image: docker.io/beclab/harveyff-olares-agent-migration:2.0.1-r1@sha256:169d84badf3f60dedb3368818bb3f4cc273b9ae50480ed570add5a5ae2a97c53
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
-        command: ["python3","-I","-B","/migration/boot.py","receive","hermes"]
+        command: ["python3","-I","-B","/entry/request.py","hermes"]
         resources:
           requests: {cpu: 50m, memory: 64Mi}
           limits: {cpu: '2', memory: 768Mi}
         volumeMounts:
+        - {name: transfer, mountPath: /entry/request.py, subPath: request.py, readOnly: true}
         - {name: legacy, mountPath: /legacy, readOnly: true}
         - {name: trust, mountPath: /trust}
         - {name: inbox, mountPath: /inbox}
@@ -635,7 +636,7 @@ spec:
           limits: {cpu: 250m, memory: 128Mi}
       volumes:
       - name: legacy
-        hostPath: {path: "{{ .Values.userspace.appData }}/import", type: DirectoryOrCreate}
+        emptyDir: {}
       - name: migration
         emptyDir: {medium: Memory, sizeLimit: 2Mi}
       - name: trust
@@ -670,6 +671,113 @@ apiVersion: v1
 kind: ConfigMap
 metadata: {name: sandbox-transfer, namespace: "{{ .Release.Namespace }}"}
 data:
+  request.py: |
+    """Offline receive hook. Only a completed, explicitly requested snapshot may replace live."""
+    import json
+    import os
+    import re
+    import shutil
+    import stat
+    import sys
+    import tempfile
+    import zipfile
+    import uuid
+    from pathlib import Path
+
+    sys.path.insert(0, "/migration")
+    import boot
+
+
+    def check(ok, reason):
+        if not ok:
+            raise ValueError(reason)
+
+
+    def extract(snapshot, dest, folder, database):
+        seen = set()
+        with zipfile.ZipFile(snapshot) as z:
+            entries = z.infolist()
+            size = sum(f.file_size for f in entries)
+            check(len(entries) <= boot.MAX_FILES and size <= boot.LIMIT, "snapshot-limit")
+            boot.space(dest, 3 * size + 67108864, "import")
+            for entry in entries:
+                parts = entry.filename.rstrip("/").split("/")
+                check(parts[0] == folder and not {"", ".", ".."}.intersection(parts)
+                      and "\\" not in entry.filename, "unsafe-path")
+                kind = stat.S_IFMT(entry.external_attr >> 16)
+                if entry.is_dir() or kind == stat.S_IFLNK:
+                    continue
+                check(kind in (0, stat.S_IFREG) and len(parts) > 1, "invalid-entry")
+                path = dest.joinpath(*parts[1:])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(entry) as src, path.open("xb") as out:
+                    shutil.copyfileobj(src, out, 65536)
+                check(path.stat().st_size == entry.file_size, "incomplete")
+                seen.add("/".join(parts[1:]))
+        check(database in seen and (dest / database).stat().st_size > 0, "missing-history")
+
+
+    def main(app):
+        os.umask(0o077)
+        box, live, previous = boot.inbox, boot.live, boot.previous
+        # Advertise the protocol only to user-authorized Files clients.
+        boot.atomic(box / "import-v1", app, 0o640)
+        request = box / "import.request"
+        if not request.exists() or (live.exists() and previous.exists()) or boot.archive.exists():
+            os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py", "receive", app])
+        check(request.is_file() and not request.is_symlink() and request.stat().st_size <= 96, "request")
+        token = request.read_text().strip()
+        check(re.fullmatch(r"[a-f0-9]{32}", token), "request-id")
+        check(not any(p.name.startswith(("restore-", "rollback-")) or p.name == "backup"
+                      for p in box.iterdir()), "conflicting-request")
+        check(not (boot.volume / ".restore-transaction.json").exists(), "restore-in-progress")
+        check(not live.is_symlink() and not previous.is_symlink(), "profile-link")
+        check(live.is_dir() != previous.is_dir(), "profile-conflict")
+        check(not (boot.volume / "rejected").exists(), "needs-recovery")
+        snapshot = box / ("snapshot-" + token + ".zip")
+        check(snapshot.is_file() and not snapshot.is_symlink()
+              and snapshot.stat().st_size <= boot.LIMIT, "invalid-snapshot")
+        folder, db = ("config", boot.AGENT_DB) if app == "oc" else ("home", "state.db")
+        with tempfile.TemporaryDirectory(dir=boot.scratch) as temp:
+            root = Path(temp)
+            boot.legacy = root / "source"
+            boot.legacy.mkdir()
+            extract(snapshot, boot.legacy, folder, db)
+            # Validate before parking the current profile. Retry with the same snapshot
+            # if the pod stops between rename and activation.
+            if live.exists():
+                boot.receive(app)
+                check(not (boot.scratch / "action").exists(), "busy")
+                with tempfile.TemporaryDirectory(dir=boot.scratch) as work:
+                    code = boot.capture(app, Path(work))
+                boot.atomic(boot.scratch / "action", "import-" + code)
+            else:
+                boot.receive(app)
+                code = (boot.scratch / "action").read_text().removeprefix("import-")
+            check(re.fullmatch(r"[a-f0-9]{64}", code), "invalid-snapshot-id")
+            boot.atomic(box / "import-receipt.json", json.dumps(dict(request=token, id=code)), 0o640)
+            if live.exists():
+                live.rename(previous)
+                boot.sync_dir(boot.volume)
+
+
+    if __name__ == "__main__":
+        try:
+            main(sys.argv[1])
+        except Exception as error:
+            boot.report("REJECTED", phase="cross-app", reason=type(error).__name__)
+            # Quarantine a bad request only before the first rename. Never bootstrap
+            # an empty profile over an interrupted activation.
+            if (boot.live.is_dir() and not boot.live.is_symlink()
+                    and not boot.previous.exists() and not boot.archive.exists()):
+                request = boot.inbox / "import.request"
+                if request.is_file() and not request.is_symlink():
+                    request.rename(boot.inbox / ("invalid-" + uuid.uuid4().hex))
+                    boot.sync_dir(boot.inbox)
+                    os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py",
+                                              "receive", sys.argv[1]])
+            raise SystemExit("Import stopped. Keep both profiles and check the snapshot.")
+
   transfer.py: |
     """Bounded, explicit, single-file exchange between designated folders."""
     import hashlib,os,re,shlex,stat,subprocess,sys
