@@ -405,10 +405,21 @@ spec:
                           if keep:
                               cfg.setdefault("plugins", {})[key] = keep
                               changed = True
-          skill_dirs = cfg.setdefault("skills", {}).setdefault("external_dirs", [])
-          if "/remote/skills" not in skill_dirs:
-              skill_dirs.append("/remote/skills")
-              changed = True
+          # Hermes accepts either a single directory or a list. Keep user order.
+          if cfg.get("skills") is None:
+              cfg["skills"] = {}
+          skills = cfg["skills"]
+          if isinstance(skills, dict):
+              raw_dirs = skills.get("external_dirs")
+              entries = [raw_dirs] if isinstance(raw_dirs, str) else raw_dirs
+              if not isinstance(entries, list):
+                  entries = []
+              dirs = list(dict.fromkeys(d.strip() for d in entries if isinstance(d, str) and d.strip()))
+              if "/remote/skills" not in dirs:
+                  dirs.append("/remote/skills")
+              if dirs != raw_dirs:
+                  skills["external_dirs"] = dirs
+                  changed = True
           if changed:
               with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
                   try:
