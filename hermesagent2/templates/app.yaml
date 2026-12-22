@@ -306,6 +306,7 @@ spec:
           requests: {cpu: 50m, memory: 64Mi}
           limits: {cpu: '2', memory: 768Mi}
         volumeMounts:
+        - {name: transfer, mountPath: /kit, readOnly: true}
         - {name: transfer, mountPath: /entry/request.py, subPath: request.py, readOnly: true}
         - {name: legacy, mountPath: /legacy, readOnly: true}
         - {name: trust, mountPath: /trust}
@@ -432,7 +433,7 @@ spec:
               os.replace(f.name, path)
               print("Updated Hermes profile settings")
           PY
-          exec /opt/hermes/.venv/bin/python -I -B /migration/validate.py
+          exec /opt/hermes/.venv/bin/python -I -B /check/validate.py
         env:
         - name: MIGRATE_API_SERVER_ENABLED
           valueFrom: {secretKeyRef: {name: bootstrap, key: API_SERVER_ENABLED}}
@@ -458,6 +459,7 @@ spec:
           requests: {cpu: 300m, memory: 768Mi}
           limits: {cpu: '4', memory: 4Gi}
         volumeMounts:
+        - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
         - {name: migration, mountPath: /migration, readOnly: true}
         - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
         - {name: inbox, mountPath: /inbox}
@@ -516,6 +518,8 @@ spec:
           exec /command/s6-svscan "$services"
         env:
         {{- if (index $oe "OPENAI_API_KEY") }}
+        - name: OPENAI_API_KEY
+          valueFrom: {secretKeyRef: {name: bootstrap, key: OPENAI_API_KEY}}
         - name: OLARES_OPENAI_KEY
           valueFrom: {secretKeyRef: {name: bootstrap, key: OPENAI_API_KEY}}
         {{- end }}
@@ -560,8 +564,6 @@ spec:
         - {"name": "TERMINAL_CWD", "value": "/home/sandbox/workspace"}
         - {"name": "HOME", "value": "/opt/data/live"}
         - {"name": "HERMES_HOME", "value": "/opt/data/live"}
-        - {"name": "OPENAI_API_KEY", "value": "olares"}
-        - {"name": "OPENAI_BASE_URL", "value": "https://router.{{ .Values.user.zone }}/v1"}
         - {"name": "HERMES_GATEWAY_NO_SUPERVISE", "value": "1"}
         - name: API_SERVER_ENABLED
           value: {{ $api | quote }}
@@ -671,6 +673,27 @@ apiVersion: v1
 kind: ConfigMap
 metadata: {name: sandbox-transfer, namespace: "{{ .Release.Namespace }}"}
 data:
+  README.md: |
+    仅支持 hermesagent → hermesagent2，仅在用户明确授权后操作。不要安装 Skill。
+    在 Lares 用 bash 执行下方完整代码块，超时设为 1200000 毫秒。默认迁移或重试，回退只把最后一行参数中的 migrate 换成 rollback，查询则改为 status。仅用户明确要求只暂存时在 --confirm 后追加 --stage-only。
+    密钥及数据不得输出。必须用 Olares 市场应用详情中的独立 SHA256 校验下载的脚本，失败即停止，不得跳过校验。
+    ```bash
+    set -eu
+    d=$(mktemp -d)
+    trap 'rm -f "$d/tool.py"; rmdir "$d"' EXIT
+    source=$(olares-cli market status hermesagent2 -a -o json | python3 -IB -c 'import json,sys;print(json.load(sys.stdin)["source"])')
+    case "$source" in market.olares|market.test|upload) ;; *) exit 1 ;; esac
+    sum=$(olares-cli market get hermesagent2 -s "$source" -o json | grep -oE 'MIGRATION_SHA256=[0-9a-f]{64}' | sort -u | cut -d= -f2)
+    test "${#sum}" = 64
+    olares-cli files cat drive/Data/hermesagent2/migration/migrate.py > "$d/tool.py"
+    echo "$sum  $d/tool.py" | sha256sum -c -
+    python3 -IB "$d/tool.py" hermes migrate --confirm
+    ```
+    IMPORTED 表示迁移成功，unchanged 表示未重复导入，ROLLED_BACK 表示已回退。旧版保持停止，导入不合并历史。只报告实际结果，不要额外启停应用。
+  migrate.py: |
+{{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
+  validate.py: |
+{{ .Files.Get "migration/validate.py" | indent 4 }}
   request.py: |
     """Offline receive hook. Only a completed, explicitly requested snapshot may replace live."""
     import json
@@ -722,6 +745,8 @@ data:
         box, live, previous = boot.inbox, boot.live, boot.previous
         # Advertise the protocol only to user-authorized Files clients.
         boot.atomic(box / "import-v1", app, 0o640)
+        for name in ("README.md", "migrate.py"):
+            boot.atomic(box / name, (Path("/kit") / name).read_text(), 0o640)
         request = box / "import.request"
         if not request.exists() or (live.exists() and previous.exists()) or boot.archive.exists():
             os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py", "receive", app])
@@ -743,6 +768,14 @@ data:
             boot.legacy = root / "source"
             boot.legacy.mkdir()
             extract(snapshot, boot.legacy, folder, db)
+            policy = box / ("acl-" + token + ".json")
+            check(policy.is_file() and not policy.is_symlink() and policy.stat().st_size < 65536, "missing-policy")
+            flags = json.loads(policy.read_text())
+            with (boot.legacy / ".env").open("a") as out:
+                for key,value in flags.items():
+                    check(key in ("TELEGRAM_ALLOWED_USERS","DISCORD_ALLOWED_USERS","GATEWAY_ALLOWED_USERS","GATEWAY_ALLOW_ALL_USERS"), "policy-key")
+                    check(re.fullmatch(r"[0-9,]+|true|[*]",value), "policy-value")
+                    out.write("\nMIGRATED_" + key + "=" + value + "\n")
             # Validate before parking the current profile. Retry with the same snapshot
             # if the pod stops between rename and activation.
             if live.exists():
