@@ -98,6 +98,35 @@ def verify():
     actual = scan(original, True)
     del actual["SHA256.json"]
     require(actual == expected and "db.sql" in expected, "Invalid snapshot manifest or checksums")
+    return expected
+
+
+def subtree(files, root):
+    prefix = root + "/"
+    return {k[len(prefix) :]: v for k, v in files.items() if k.startswith(prefix)}
+
+
+def retire(reason):
+    # Never rotate a snapshot after the write boundary. Retain all displaced copies.
+    require(not (base / "started").exists(), "Already committed")
+    expected = verify()
+    stamp = str(time.time_ns())
+    pairs = [(P("/index"), "es"), (P("/next"), "minio")]
+    for parent, root in pairs:
+        work = parent / "store"
+        if work.exists():
+            require(
+                not work.is_symlink() and scan(work, True) == subtree(expected, root),
+                "Unrecognized working data. Preserve for manual recovery.",
+            )
+    for parent, _ in pairs:
+        if (parent / "store").exists():
+            (parent / "store").rename(parent / ("previous-" + stamp))
+            sync_dir(parent)
+    original.rename(base / ("previous-" + stamp))
+    sync_dir(base)
+    (gate / "changed").touch()
+    raise RuntimeError(reason + ". Retained previous copies. Stop writers and recreate the pod.")
 
 
 def begin():
@@ -169,7 +198,9 @@ def begin():
     n = sum(map(len, files.values()))
     size = sum(((s + 4095) // 4096) * 4096 for r in files.values() for s, _ in r.values())
     if original.exists():
-        verify()
+        expected = verify()
+        if any(scan(P("/old") / r, True) != subtree(expected, r) for r in roots):
+            retire("Legacy files changed")
     checkspace(
         (1 if original.exists() else 2) * size
         + 6 * int((gate / "bytes").read_text())
@@ -181,21 +212,22 @@ def begin():
     return "legacy"
 
 
-def working(r, parent):
+def working(r, parent, expected):
     stage = parent / ".ragflow-copy"
     target = parent / "store"
     source = original / r
     require(not stage.is_symlink() and not target.is_symlink(), "Unexpected symbolic link")
     if stage.exists():
         shutil.rmtree(stage)
-    expected = scan(source, True)
     if target.exists():
         require(
             scan(target, True) == expected,
             "Unexpected working files. Keep the backup and restore.",
         )
         return
-    require(not any(parent.iterdir()), "Unexpected files in working directory")
+    require(
+        all(p.name.startswith("previous-") for p in parent.iterdir()), "Unexpected working files"
+    )
     try:
         shutil.copytree(source, stage, symlinks=True, copy_function=shutil.copyfile)
         require(scan(stage, True) == expected, "Working copy mismatch")
@@ -226,27 +258,32 @@ def snapshot():
             shutil.copyfile(seed, temp / "db.sql")
             sql_ok(temp / "db.sql")
             require(digest(seed) == digest(temp / "db.sql"), "SQL copy mismatch")
+            manifest = {"db.sql": [seed.stat().st_size, digest(seed)]}
             for r in roots:
                 src = P("/old") / r
                 shutil.copytree(src, temp / r, copy_function=shutil.copyfile, symlinks=True)
-                require(scan(src, True) == scan(temp / r, True), "Backup checksum mismatch")
+                entries = scan(src, True)
+                require(entries == scan(temp / r, True), "Backup checksum mismatch")
+                manifest.update({r + "/" + k: v for k, v in entries.items()})
             require(
                 state() == json.loads((gate / "inventory").read_text()), "Legacy files changed"
             )
-            (temp / "SHA256.json").write_text(json.dumps(scan(temp, True)))
+            (temp / "SHA256.json").write_text(json.dumps(manifest))
             commit(temp, "v0")
         finally:
             if temp.is_dir():
                 shutil.rmtree(temp)
-    verify()
+    expected = verify()
     seed.unlink(missing_ok=True)
     for r in roots:
-        require(scan(P("/old") / r, True) == scan(original / r, True), "Stale backup")
-    working("es", P("/index"))
-    working("minio", P("/next"))
+        if scan(P("/old") / r, True) != subtree(expected, r):
+            retire("Stale backup")
+    working("es", P("/index"), subtree(expected, "es"))
+    working("minio", P("/next"), subtree(expected, "minio"))
     print("verified backup and working copies", len(scan(original)))
 
 
+require(not (gate / "changed").exists(), "Source changed. Stop writers and recreate the pod.")
 if sys.argv[1] == "plan":
     mode = begin()
     (gate / "plan").write_text(mode)
@@ -255,10 +292,8 @@ elif (gate / "plan").read_text() == "legacy" and not (base / "started").exists()
     if sys.argv[1] == "snapshot":
         snapshot()
     elif sys.argv[1] == "commit":
-        require(
-            digest(base / "check.sql") == digest(original / "db.sql"),
-            "MySQL changed during snapshot",
-        )
+        if digest(base / "check.sql") != digest(original / "db.sql"):
+            retire("MySQL changed during snapshot")
         shutil.copyfile(gate / "before", base / "counts")
         (base / "check.sql").unlink()
         (base / "started").mkdir()

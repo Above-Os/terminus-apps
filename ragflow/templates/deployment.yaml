@@ -14,6 +14,7 @@ metadata:
   namespace: '{{ .Release.Namespace }}'
 spec:
   replicas: {{ .Values.workloads.ragflow.replicaCount }}
+  progressDeadlineSeconds: 3600
   strategy:
     type: Recreate
   selector:
@@ -149,6 +150,7 @@ spec:
           umask 077
           db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
           counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
+          if [ ! -s /test/start ]; then date +%s > /test/start; fi
           mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=database()" >/test/rows
           grep -qE "^[0-9]+$" /test/rows
           echo "metadata tables: $(cat /test/rows)"
@@ -161,7 +163,6 @@ spec:
            echo final >/test/version
           else
            db "SELECT value FROM system_settings WHERE name='mysql_migration.database.version'" >/test/version
-           test "$(db 'SELECT COUNT(*) FROM task t JOIN document d ON t.doc_id=d.id JOIN knowledgebase k ON d.kb_id=k.id WHERE d.status=1 AND k.status=1 AND d.run=1 AND t.progress>=0 AND t.progress<1')" = 0 || { echo "Finish active parsing jobs before upgrade";exit 1; }
            counts >/test/before
           fi
         env:
@@ -386,6 +387,21 @@ spec:
           )
           mkdir -p /test/checked
           fi
+          until [ -d /test/allow-rc ]; do sleep 2; done
+          if [ ! -d /test/quiesced ]; then
+           if [ "$(cat /test/plan)" = legacy ];then
+            # Only the isolated legacy database, after both dumps and the file manifest agree.
+            echo "Interrupted parses cancelled (reparse these documents after upgrading):"
+            mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "
+             START TRANSACTION;
+             UPDATE document d JOIN knowledgebase k ON k.id=d.kb_id
+             SET d.run='2', d.progress=0, d.progress_msg='Cancelled during upgrade. Please parse again.'
+             WHERE d.status='1' AND k.status='1' AND d.run='1';
+             SELECT ROW_COUNT();
+             COMMIT;"
+           fi
+           mkdir /test/quiesced
+          fi
           until [ -d /test/rc-ok ]; do sleep 2; done
           if [ ! -d /test/go ]; then
           (
@@ -551,7 +567,7 @@ spec:
             cpu: 100m
             memory: 256Mi
           limits:
-            memory: 3072Mi
+            memory: 5120Mi
             cpu: '3'
         command:
         - bash
@@ -560,6 +576,21 @@ spec:
           set -eu
           umask 077
           until [ -d /test/storage-ready ]; do sleep 2; done
+          # Reserve at least half of the nominal launch window before allowing schema writes.
+          if [ "$(cat /test/plan)" = legacy ] && [ ! -f /ragflow/logs/.rc-started/ok ];then
+           if [ -d /ragflow/logs/.rc-started ];then
+            echo "RC1 interrupted. Restore vault/v0 per recovery guide. Do not uninstall."
+            exit 1
+           fi
+           until (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null;do sleep 2;done
+           sleep 6
+           if (( $(date +%s) - $(cat /test/start) >= 1800 ));then
+            echo "Launch budget low. No RC1 writes. Stop and resume to continue. Do not uninstall."
+            exec sleep infinity
+           fi
+          fi
+          mkdir -p /test/allow-rc
+          until [ -d /test/quiesced ];do sleep 2;done
           if [ ! -d /test/rc-ok ]; then
           (
           set -eu
@@ -567,13 +598,16 @@ spec:
           test ! -f /ragflow/logs/.rc-started/ok || exit 0
           umask 077
           cp /cfg/rc.template /ragflow/conf/service_conf.yaml.template
-          for i in $(seq 1 120); do if (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null;then break;fi;sleep 2;done
-          sleep 6
           mkdir /ragflow/logs/.rc-started || { echo "RC1 interrupted. Restore vault/v0 per recovery guide. Do not uninstall."; exit 1; }
           log=/ragflow/logs/.rc-started/progress
           setsid ./entrypoint-go.sh --enable-adminserver --disable-datasync --disable-taskexecutor >"$log" 2>&1 &
           pid=$!
-          for i in $(seq 1 450);do
+          next_report=$((SECONDS + 60))
+          while true;do
+           if (( SECONDS >= next_report ));then
+            echo "Waiting for RC1 migrations and health, elapsed ${SECONDS}s"
+            next_report=$((SECONDS + 60))
+           fi
            kill -0 "$pid" || { echo "RC1 exited before validation";exit 1; }
            if grep -q 'Database migrations completed' "$log" && grep -q 'Conversation history migration completed' "$log" && curl -fs --max-time 4 http://127.0.0.1:9380/api/v1/system/healthz | grep -q '"status":"ok"' && (echo >/dev/tcp/127.0.0.1/9381) 2>/dev/null;then
             echo "RC1 migrations, admin and health verified"
@@ -589,8 +623,6 @@ spec:
            fi
            sleep 2
           done
-          echo "RC1 validation timed out. Restore the verified checkpoint."
-          exit 1
           )
           mkdir -p /test/rc-ok
           fi
@@ -703,6 +735,7 @@ spec:
           umask 077
           until (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null; do sleep 2; done
           sleep 5
+          until (echo >/dev/tcp/"$MYSQL_HOST"/"$MYSQL_PORT") 2>/dev/null;do sleep 2;done
           state=/ragflow/logs/.start-final
           plan=$(cat /test/plan)
           if [ "$plan" = fresh ]; then
