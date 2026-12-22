@@ -16,15 +16,6 @@
 {{- $registryDomainENV := split  ","  .Values.domain.registry -}}
 {{- $registryDomain := index $registryDomainENV "_0" -}}
 
-{{- $smartcardDomainENV := split  ","  .Values.domain.smartcard -}}
-{{- $smartcardDomain := index $smartcardDomainENV "_0" -}}
-
-{{- $projectspagesDomainENV := split  ","  .Values.domain.projectspages -}}
-{{- $projectspagesDomain := index $projectspagesDomainENV "_0" -}}
-
-{{- $pagesDomainENV := split  ","  .Values.domain.pages -}}
-{{- $pagesDomain := index $pagesDomainENV "_0" -}}
-
 {{- /* Self-signed TLS: use parent zone so *.base covers sibling subdomains (e.g. 843a20e00/01 under same parent). */ -}}
 {{- $domainBase := .Values.domain.base -}}
 {{- if not $domainBase -}}
@@ -207,7 +198,7 @@ spec:
       app: nginx-ingress
       release: gitlab
       component: "controller"
-  minAvailable: 1
+  maxUnavailable: 1
 ---
 # Source: gitlab/charts/registry/templates/pdb.yaml
 apiVersion: policy/v1
@@ -466,9 +457,6 @@ data:
     # note: no value will result in a `/tmp/gitlab-internal-*` path
     # internal_socket_dir = "/home/git"
 
-    # If metrics collection is enabled, inform gitaly about that
-    prometheus_listen_addr = ":9236"
-
     # Graceful shutdown timeout, how long to wait for in-flight requests to complete
     graceful_restart_timeout = "25s"
 
@@ -518,98 +506,6 @@ data:
     [hooks]
     # directory containing custom hooks
     custom_hooks_dir = "/home/git/custom_hooks"
----
-# Source: gitlab/charts/gitlab/charts/gitlab-exporter/templates/configmap.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: gitlab-gitlab-exporter
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: gitlab-exporter
-    chart: gitlab-exporter-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-data:
-  gitlab-exporter.yml.erb: |
-    server:
-      name: webrick
-      listen_address: "*"
-      listen_port: 9168
-      
-
-    probes:
-      db_common: &db_common
-        methods:
-          - probe_db
-        opts:
-          connection_string: dbname=gitlabhq_production user=gitlab host=gitlab-postgresql.{{ .Release.Namespace }}.svc.cluster.local port=5432 password='<%= File.read('/etc/gitlab/postgres/psql-password-main').strip.gsub(/[\'\\]/) { |esc| '\\' + esc } %>'
-      database:
-        multiple: true
-        ci_builds:
-          class_name: Database::CiBuildsProber
-          <<: *db_common
-        tuple_stats:
-          class_name: Database::TuplesProber
-          <<: *db_common
-        rows_count:
-          class_name: Database::RowCountProber
-          <<: *db_common
-      database_bloat:
-        class_name: Database::BloatProber
-        <<: *db_common
-
-      sidekiq: &sidekiq
-        methods:
-          - probe_queues
-          - probe_workers
-          - probe_retries
-          - probe_stats
-        opts:
-          redis_url: redis://:<%= ERB::Util::url_encode(File.read("/etc/gitlab/redis/redis-password").strip) %>@gitlab-redis-master.{{ .Release.Namespace }}.svc.cluster.local:6379/0
-          redis_enable_client: false
-          probe_non_namespaced: true
-
-      ruby: &ruby
-        methods:
-          - probe_gc
-        opts:
-          quantiles: false
-
-      metrics:
-        multiple: true
-        ruby:
-          <<: *ruby
-        sidekiq:
-          <<: *sidekiq
-        ci_builds:
-          class_name: Database::CiBuildsProber
-          <<: *db_common
-        tuple_stats:
-          class_name: Database::TuplesProber
-          <<: *db_common
-        rows_count:
-          class_name: Database::RowCountProber
-          <<: *db_common
-        pg_sequences:
-          class_name: Database::PgSequencesProber
-          <<: *db_common
-
-  configure: |
-    # BEGIN gitlab.scripts.configure.secrets
-    set -e
-    config_dir="/init-config"
-    secret_dir="/init-secrets"
-    # optional
-    for secret in redis redis-sentinel postgres gitlab-exporter ; do
-      if [ -e "${config_dir}/${secret}" ]; then
-        mkdir -p "${secret_dir}/${secret}"
-        cp -f -v -r -L "${config_dir}/${secret}/." "${secret_dir}/${secret}/"
-      fi
-    done
-    # END gitlab.scripts.configure.secrets
-# Leave this here - This line denotes end of block to the parser.
 ---
 # Source: gitlab/charts/gitlab/charts/gitlab-shell/templates/configmap-sshd.yml
 apiVersion: v1
@@ -913,7 +809,8 @@ metadata:
     heritage: Helm
     
 data:
-  pages_redirect_uri: https://{{ $projectspagesDomain }}/auth
+  {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a projectspages entrance and its domain here. */}}
+  pages_redirect_uri: https://projects.pages.example.com/auth
   installation_type: |
     gitlab-helm-chart
   database.yml.erb: |
@@ -1225,7 +1122,7 @@ data:
           wiki: true
           snippets: true
           builds: true
-          container_registry: true
+          container_registry: false
         graphql_timeout: 
         webhook_timeout: 
         trusted_proxies:
@@ -1346,7 +1243,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -1449,7 +1347,7 @@ data:
           - "127.0.0.0/8"
           - "::1/128"
         sidekiq_exporter:
-          enabled: true
+          enabled: false
           address: "*"
           port: 3807
           log_enabled: false
@@ -1589,7 +1487,7 @@ data:
           wiki: true
           snippets: true
           builds: true
-          container_registry: true
+          container_registry: false
         graphql_timeout: 
         webhook_timeout: 
         trusted_proxies:
@@ -1698,7 +1596,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -1977,7 +1876,7 @@ data:
           wiki: true
           snippets: true
           builds: true
-          container_registry: true
+          container_registry: false
         graphql_timeout: 
         webhook_timeout: 
         trusted_proxies:
@@ -2101,7 +2000,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -2192,7 +2092,7 @@ data:
           - "0.0.0.0/0"
           - "::/0"
         web_exporter:
-          enabled: true
+          enabled: false
           address: "0.0.0.0"
           port: 8083
         sidekiq_exporter:
@@ -2211,7 +2111,7 @@ data:
       smartcard:
         enabled: false
         ca_file: '/etc/gitlab/rails-secrets/smartcard-ca.crt'
-        client_certificate_required_host: {{ $smartcardDomain }}
+        client_certificate_required_host: smartcard.example.com
         client_certificate_required_port: 443
         san_extensions: false
         required_for_git_access: false
@@ -2305,46 +2205,6 @@ data:
         mkdir -p /init-secrets-workhorse/minio
         cp -v -r -L /init-config/minio/* /init-secrets-workhorse/minio/
       fi
-
-# Leave this here - This line denotes end of block to the parser.
----
-# Source: gitlab/charts/gitlab/charts/webservice/templates/tests/tests.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: gitlab-webservice-tests
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: webservice
-    chart: webservice-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-data:
-  test_login: |
-    set -e
-    echo 'Start Test'
-    endpoint="https://{{ $gitlabDomain }}"
-    cookie_read="-c /tmp/test_login.cookie"
-    cookie_readwrite="$cookie_read -b /tmp/test_login.cookie"
-
-    signin_url="$endpoint/users/sign_in"
-    echo "Login to create a session: $signin_url"
-    csrf=$(curl -L $signin_url --fail -s $cookie_read | grep -Po '<meta.*name="csrf-token".*content="\K[a-zA-Z0-9\+=\-\/]*')
-    curl -X POST $signin_url -s $cookie_readwrite -F "authenticity_token=$csrf" -F 'user[login]=root' -F "user[password]=$(cat /initial_root_password)"
-
-    profile_url="$endpoint/-/profile"
-    echo "Confirm session valid: $profile_url"
-    profile_status=$(curl -L -s -o /tmp/profile_output -w "%{http_code}" $cookie_readwrite $profile_url)
-
-    if [ "$profile_status" != "200" ]; then
-      echo "Error: Session Invalid"
-      cat /tmp/profile_output
-      exit 1
-    fi
-
-    echo 'Test Passed'
-    exit 0
 
 # Leave this here - This line denotes end of block to the parser.
 ---
@@ -3174,6 +3034,40 @@ subjects:
     name: gitlab-nginx-ingress
     namespace: "{{ .Release.Namespace }}"
 ---
+# Source: gitlab/charts/gitlab-runner/templates/role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: "Role"
+metadata:
+  name: gitlab-gitlab-runner
+  labels:
+    app: gitlab-gitlab-runner
+    chart: gitlab-runner-0.86.0
+    release: "gitlab"
+    heritage: "Helm"
+  namespace: {{ .Release.Namespace }}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["create","delete","get","list","watch"]
+- apiGroups: [""]
+  resources: ["pods/attach","pods/exec"]
+  verbs: ["create","delete","get","patch"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get","list"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create","delete","get","update"]
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["create","get"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["list"]
+---
 # Source: gitlab/charts/nginx-ingress/templates/controller-role.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -3343,37 +3237,8 @@ spec:
       # https://gitlab.com/gitlab-org/charts/gitlab/-/issues/3822
       name: tcp-gitaly
       targetPort: grpc-gitaly
-    - port: 9236
-      name: http-metrics
-      targetPort: http-metrics
   selector:
     app: gitaly
-    release: gitlab
----
-# Source: gitlab/charts/gitlab/charts/gitlab-exporter/templates/service.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: gitlab-gitlab-exporter
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: gitlab-exporter
-    chart: gitlab-exporter-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-    
-  annotations:
-    
-spec:
-  type: ClusterIP
-  ports:
-    - port: 9168
-      targetPort: http-metrics
-      protocol: TCP
-      name: http-metrics
-  selector:
-    app: gitlab-exporter
     release: gitlab
 ---
 # Source: gitlab/charts/gitlab/charts/gitlab-shell/templates/service.yaml
@@ -3467,10 +3332,6 @@ spec:
       targetPort: http-workhorse
       protocol: TCP
       name: http-workhorse
-    - port: 8083
-      targetPort: http-metrics-ws
-      protocol: TCP
-      name: http-metrics-ws
   selector:
     app: webservice
     release: gitlab
@@ -3502,41 +3363,6 @@ spec:
       port: 9000
       targetPort: 9000
       protocol: TCP
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-service-metrics.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  annotations: 
-    gitlab.com/prometheus_port: "10254"
-    gitlab.com/prometheus_scrape: "true"
-    prometheus.io/port: "10254"
-    prometheus.io/scrape: "true"
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress-controller-metrics
-  namespace: {{ .Release.Namespace }}
-spec:
-  type: ClusterIP
-  ports:
-    - name: metrics
-      port: 10254
-      protocol: TCP
-      targetPort: metrics
-  selector:
-    app: nginx-ingress
-    release: gitlab
-    component: "controller"
 ---
 # Source: gitlab/charts/nginx-ingress/templates/controller-service.yaml
 apiVersion: v1
@@ -3579,36 +3405,6 @@ spec:
     app: nginx-ingress
     release: gitlab
     component: "controller"
----
-# Source: gitlab/charts/postgresql/templates/primary/metrics-svc.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: gitlab-postgresql-metrics
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/instance: gitlab
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: postgresql
-    app.kubernetes.io/version: 16.1.0
-    helm.sh/chart: postgresql-13.4.4
-    app.kubernetes.io/component: metrics
-  annotations:
-    gitlab.com/prometheus_port: "9187"
-    gitlab.com/prometheus_scrape: "true"
-    prometheus.io/port: "9187"
-    prometheus.io/scrape: "true"
-spec:
-  type: ClusterIP
-  sessionAffinity: None
-  ports:
-    - name: http-metrics
-      port: 9187
-      targetPort: http-metrics
-  selector:
-    app.kubernetes.io/instance: gitlab
-    app.kubernetes.io/name: postgresql
-    app.kubernetes.io/component: primary
 ---
 # Source: gitlab/charts/postgresql/templates/primary/svc-headless.yaml
 apiVersion: v1
@@ -3721,30 +3517,6 @@ spec:
     app.kubernetes.io/name: redis
     app.kubernetes.io/component: master
 ---
-# Source: gitlab/charts/redis/templates/metrics-svc.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: gitlab-redis-metrics
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/instance: gitlab
-    app.kubernetes.io/managed-by: Helm
-    app.kubernetes.io/name: redis
-    app.kubernetes.io/version: 7.2.4
-    helm.sh/chart: redis-18.19.4
-    app.kubernetes.io/component: metrics
-spec:
-  type: ClusterIP
-  ports:
-    - name: http-metrics
-      port: 9121
-      protocol: TCP
-      targetPort: metrics
-  selector:
-    app.kubernetes.io/instance: gitlab
-    app.kubernetes.io/name: redis
----
 # Source: gitlab/charts/registry/templates/service.yaml
 apiVersion: v1
 kind: Service
@@ -3798,8 +3570,6 @@ spec:
       annotations:
         checksum/configmap: 7deca597e684b2954d18d4b5c856cfdd9eab0cefeeeac722ddc91f757d0442d7
         checksum/secrets: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-        gitlab.com/prometheus_port: "9252"
-        gitlab.com/prometheus_scrape: "true"
     spec:
       securityContext: 
         fsGroup: 65533
@@ -3895,260 +3665,6 @@ spec:
       - name: configmaps
         configMap:
           name: gitlab-gitlab-runner
----
-# Source: gitlab/charts/gitlab/charts/gitlab-exporter/templates/deployment.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: gitlab-gitlab-exporter
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: gitlab-exporter
-    chart: gitlab-exporter-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-    app.kubernetes.io/name: gitlab
-    app.kubernetes.io/version: v18.10.1
-  annotations:
-    
-spec:
-  replicas: {{ (index .Values.workloads "gitlab-gitlab-exporter").replicaCount }}
-  selector:
-    matchLabels:
-      app: gitlab-exporter
-      release: gitlab
-      
-  template:
-    metadata:
-      labels:
-        app: gitlab-exporter
-        chart: gitlab-exporter-9.10.1
-        release: gitlab
-        heritage: Helm
-        
-        app.kubernetes.io/name: gitlab
-        app.kubernetes.io/version: v18.10.1
-        
-      annotations:
-        checksum/config: 5bde1a10570d480cd5e2eb8bc57d654ffef66db480de3bfef93bc5c5a36da5bc
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "9168"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9168"
-        prometheus.io/path: /metrics
-
-    spec:
-      
-      securityContext:
-        runAsUser: 1000
-        fsGroup: 1000
-        seccompProfile:
-          type: RuntimeDefault
-      
-      affinity:
-          podAntiAffinity:
-            preferredDuringSchedulingIgnoredDuringExecution:
-              - weight: 1
-                podAffinityTerm:
-                  topologyKey: "kubernetes.io/hostname"
-                  labelSelector:
-                    matchLabels:
-                        app: gitlab-exporter
-                        release: gitlab
-                        
-                        
-      automountServiceAccountToken: false
-      
-      initContainers:
-        
-        - name: certificates
-          image: beclab/gitlab-org-build-cng-certificates:v18.10.1    
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            runAsNonRoot: true
-          env:
-          
-          - name: TZ
-            value: "UTC"
-          
-          - name: MALLOC_CONF
-            value: "dirty_decay_ms:0,muzzy_decay_ms:0"
-          - name: RUBY_GC_HEAP_FREE_SLOTS_MAX_RATIO
-            value: "0.111"
-          - name: RUBY_GC_HEAP_FREE_SLOTS_MIN_RATIO
-            value: "0.055"
-          - name: RUBY_GC_HEAP_INIT_SLOTS
-            value: "80000"
-          
-          volumeMounts:
-          - name: etc-ssl-certs
-            mountPath: /etc/ssl/certs
-            readOnly: false
-          - name: etc-pki-ca-trust-extracted-pem
-            mountPath: /etc/pki/ca-trust/extracted/pem
-            readOnly: false
-          - name: custom-ca-certificates
-            mountPath: /usr/local/share/ca-certificates
-            readOnly: true
-          resources:
-            requests:
-              cpu: 50m
-        - name: configure
-          command: ['sh', '/config/configure']
-          image: "beclab/gitlab-org-build-cng-gitlab-base:v18.10.1"                    
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            runAsNonRoot: true
-          env:
-          
-          - name: TZ
-            value: "UTC"
-          
-          - name: MALLOC_CONF
-            value: "dirty_decay_ms:0,muzzy_decay_ms:0"
-          - name: RUBY_GC_HEAP_FREE_SLOTS_MAX_RATIO
-            value: "0.111"
-          - name: RUBY_GC_HEAP_FREE_SLOTS_MIN_RATIO
-            value: "0.055"
-          - name: RUBY_GC_HEAP_INIT_SLOTS
-            value: "80000"
-          
-          volumeMounts:
-          
-          
-          - name: gitlab-exporter-config
-            mountPath: /config
-            readOnly: true
-          - name: init-gitlab-exporter-secrets
-            mountPath: /init-config
-            readOnly: true
-          - name: gitlab-exporter-secrets
-            mountPath: /init-secrets
-            readOnly: false
-          resources:
-            requests:
-              cpu: 50m      
-      containers:
-        
-        - name: gitlab-exporter
-          image: "beclab/gitlab-org-build-cng-gitlab-exporter:16.6.0"                    
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            runAsNonRoot: true
-            runAsUser: 1000
-          env:
-            
-            - name: TZ
-              value: "UTC"
-            - name: CONFIG_TEMPLATE_DIRECTORY
-              value: '/var/opt/gitlab-exporter/templates'
-            - name: CONFIG_DIRECTORY
-              value: '/etc/gitlab-exporter'
-            
-            - name: MALLOC_CONF
-              value: "dirty_decay_ms:0,muzzy_decay_ms:0"
-            - name: RUBY_GC_HEAP_FREE_SLOTS_MAX_RATIO
-              value: "0.111"
-            - name: RUBY_GC_HEAP_FREE_SLOTS_MIN_RATIO
-              value: "0.055"
-            - name: RUBY_GC_HEAP_INIT_SLOTS
-              value: "80000"
-            
-          ports:
-          - containerPort: 9168
-            name: http-metrics
-          volumeMounts:
-            - name: gitlab-exporter-config
-              mountPath: /var/opt/gitlab-exporter/templates/gitlab-exporter.yml.erb
-              subPath: gitlab-exporter.yml.erb
-            - name: gitlab-exporter-secrets
-              mountPath: '/etc/gitlab'
-              readOnly: true
-            
-            - name: etc-ssl-certs
-              mountPath: /etc/ssl/certs/
-              readOnly: true
-            - name: etc-pki-ca-trust-extracted-pem
-              mountPath: /etc/pki/ca-trust/extracted/pem
-              readOnly: true
-          livenessProbe:
-            exec:
-              command:
-                - pgrep
-                - -f
-                - gitlab-exporter
-          readinessProbe:
-            exec:
-              command:
-                - pgrep
-                - -f
-                - gitlab-exporter
-          lifecycle:
-            preStop:
-              exec:
-                command: ["/bin/bash", "-c", "pkill -f 'gitlab-exporter'"]
-          resources:
-            requests:
-              cpu: 75m
-              memory: 100M
-            limits:
-              cpu: 500m
-              memory: 256M
-      volumes:
-      
-      
-      - name: gitlab-exporter-config
-        configMap:
-          name: gitlab-gitlab-exporter
-      - name: init-gitlab-exporter-secrets
-        projected:
-          defaultMode: 0400
-          sources:
-          - secret:
-              name: "gitlab-postgresql-password"
-              items:
-                - key: "postgresql-password"
-                  path: postgres/psql-password-ci
-          - secret:
-              name: "gitlab-postgresql-password"
-              items:
-                - key: "postgresql-password"
-                  path: postgres/psql-password-main
-          - secret:
-              name: "gitlab-redis-secret"
-              items:
-                - key: "secret"
-                  path: redis/redis-password
-          
-          
-
-      - name: gitlab-exporter-secrets
-        emptyDir:
-          medium: "Memory"
-      
-      - name: etc-ssl-certs
-        emptyDir:
-          medium: "Memory"
-      - name: etc-pki-ca-trust-extracted-pem
-        emptyDir:
-          medium: "Memory"
-      - name: custom-ca-certificates
-        projected:
-          defaultMode: 0440
-          sources:
-          - secret:
-              name: gitlab-wildcard-tls-ca
 ---
 # Source: gitlab/charts/gitlab/charts/gitlab-shell/templates/deployment.yaml
 apiVersion: apps/v1
@@ -4419,12 +3935,6 @@ spec:
       annotations:
         checksum/config: b4a349b9a77ac8f39e532352c5a0b9264816dd3876bcf6f0e7fd1c59fc32d1aa
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "8151"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8151"
-        prometheus.io/path: /metrics
     spec:
       
       automountServiceAccountToken: false
@@ -4639,14 +4149,8 @@ spec:
         
         queue-pod-name: all-in-1
       annotations:
-        checksum/configmap: 798297e69a116542c6b1c5dccded51a574f1f1a664d43eae01311c22e035aae9
+        checksum/configmap: 689ebae52b1055b4d70dd4dbfe2d722b477f0a8c316a22e5336c8db187201b9d
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "3807"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "3807"
-        prometheus.io/path: /metrics
     spec:
       
       
@@ -4827,9 +4331,6 @@ spec:
             
             - name: TZ
               value: "UTC"
-          ports:
-          - containerPort: 3807
-            name: http-metrics
           volumeMounts:
           
           
@@ -5035,7 +4536,7 @@ spec:
         app.kubernetes.io/version: v18.10.1
         
       annotations:
-        checksum/config: eefafcc7589f078ea07f63fee767b3be33196ca9bee6f9c74bfcebb837e91d22
+        checksum/config: 2f0e98e705a6b5d6103da3e4d2ff737f6ddd0a1abaae5f29ddc2c1436d285cee
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
     spec:
       
@@ -5388,14 +4889,8 @@ spec:
         
         
       annotations:
-        checksum/config: 41e05dae4c44e90103ed5302dc28992bf6e789256d0055b91c886e2aae7e2c3b
+        checksum/config: 8dfd938bb3861ca5d77962576c27790e5455f5a7a22a0b2a613a95b36ab36bf3
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "8083"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8083"
-        prometheus.io/path: /metrics
     spec:
       
       
@@ -5550,8 +5045,6 @@ spec:
           ports:
             - containerPort: 8080
               name: http-webservice
-            - containerPort: 8083
-              name: http-metrics-ws
           env:
             
             - name: TZ
@@ -6074,7 +5567,7 @@ spec:
             - --configmap=$(POD_NAMESPACE)/gitlab-nginx-ingress-controller
             - --tcp-services-configmap={{ .Release.Namespace }}/gitlab-nginx-ingress-tcp
             - --watch-namespace=$(POD_NAMESPACE)
-            - --enable-metrics=true
+            - --enable-metrics=false
           securityContext: 
             runAsNonRoot: true
             runAsUser: 101
@@ -6128,9 +5621,6 @@ spec:
               protocol: TCP
             - name: https
               containerPort: 443
-              protocol: TCP
-            - name: metrics
-              containerPort: 10254
               protocol: TCP
             - name: gitlab-shell
               containerPort: 22
@@ -6416,12 +5906,6 @@ spec:
         
       annotations:
         checksum/config: d1891c65c1442c52ad8f921b829bc4722471e1628bafd83dd8d523f7de693edf
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "9236"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9236"
-        prometheus.io/path: /metrics
     spec:
       
       terminationGracePeriodSeconds: 30
@@ -6515,8 +5999,6 @@ spec:
           ports:
             - containerPort: 8075
               name: grpc-gitaly
-            - containerPort: 9236
-              name: http-metrics
           env:
             - name: CONFIG_TEMPLATE_DIRECTORY
               value: '/etc/gitaly/templates'
@@ -6807,59 +6289,6 @@ spec:
               name: registry-database-password
               readOnly: true
               subPath: database_password
-        - name: metrics
-          image: docker.io/bitnamilegacy/postgres-exporter:0.15.0-debian-11-r7
-          imagePullPolicy: "IfNotPresent"
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            privileged: false
-            readOnlyRootFilesystem: false
-            runAsNonRoot: true
-            runAsUser: 1001
-            seccompProfile:
-              type: RuntimeDefault
-          env:
-            - name: DATA_SOURCE_URI
-              value: 127.0.0.1:5432/gitlabhq_production?sslmode=disable
-            - name: DATA_SOURCE_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: "gitlab-postgresql-password"
-                  key: "postgresql-password"
-            - name: DATA_SOURCE_USER
-              value: "gitlab"
-          ports:
-            - name: http-metrics
-              containerPort: 9187
-          livenessProbe:
-            failureThreshold: 6
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 5
-            httpGet:
-              path: /
-              port: http-metrics
-          readinessProbe:
-            failureThreshold: 6
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 5
-            httpGet:
-              path: /
-              port: http-metrics
-          volumeMounts:
-          resources:
-            requests:
-              cpu: 100m
-              memory: 50Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
       volumes:
         - name: custom-init-scripts
           configMap:
@@ -6924,8 +6353,6 @@ spec:
         checksum/health: aff24913d801436ea469d8d374b2ddb3ec4c43ee7ab24663d5f8ff1a1b6991a9
         checksum/scripts: 560c33ff34d845009b51830c332aa05fa211444d1877d3526d3599be7543aaa5
         checksum/secret: 44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a
-        prometheus.io/port: "9121"
-        prometheus.io/scrape: "true"
     spec:
       
       securityContext:
@@ -7035,68 +6462,6 @@ spec:
             - name: empty-dir
               mountPath: /tmp
               subPath: tmp-dir
-        - name: metrics
-          image: docker.io/bitnamilegacy/redis-exporter:1.58.0-debian-12-r4
-          imagePullPolicy: "IfNotPresent"
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            readOnlyRootFilesystem: false
-            runAsGroup: 0
-            runAsNonRoot: true
-            runAsUser: 1001
-            seccompProfile:
-              type: RuntimeDefault
-          command:
-            - /bin/bash
-            - -c
-            - |
-              if [[ -f '/secrets/redis-password' ]]; then
-              export REDIS_PASSWORD=$(cat /secrets/redis-password)
-              fi
-              redis_exporter
-          env:
-            - name: REDIS_ALIAS
-              value: gitlab-redis
-            - name: REDIS_EXPORTER_WEB_LISTEN_ADDRESS
-              value: :9121
-            - name: REDIS_USER
-              value: default
-          ports:
-            - name: metrics
-              containerPort: 9121
-          resources:
-            requests:
-              cpu: 100m
-              memory: 50Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
-          livenessProbe:
-            failureThreshold: 5
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 5
-            tcpSocket:
-              port: metrics
-          readinessProbe:
-            failureThreshold: 3
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 1
-            httpGet:
-              path: /
-              port: metrics
-          volumeMounts:
-            - name: empty-dir
-              mountPath: /tmp
-              subPath: app-tmp-dir
-            - name: redis-password
-              mountPath: /secrets/
       volumes:
         - name: start-scripts
           configMap:
@@ -8063,45 +7428,6 @@ subjects:
   - kind: ServiceAccount
     name: gitlab-shared-secrets
     namespace: {{ .Release.Namespace }}
----
-# Source: gitlab/charts/gitlab/charts/webservice/templates/tests/test-runner.yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: gitlab-webservice-test-runner-tz1cu
-  namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/hook": test
-    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
-  labels:
-    app: webservice
-    chart: webservice-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-spec:
-  containers:
-  - name: test-runner
-    image: beclab/gitlab-org-build-cng-gitlab-webservice-ce:v18.10.1
-    command: ['sh', '/tests/test_login']
-    volumeMounts:
-      - name: tests
-        mountPath: '/tests'
-      - name: root-password
-        readOnly: true
-        mountPath: /initial_root_password
-        subPath: initial_root_password
-  volumes:
-  - name: tests
-    configMap:
-      name: gitlab-webservice-tests
-  - name: root-password
-    secret:
-      secretName: "gitlab-gitlab-initial-root-password"
-      items:
-        - key: "password"
-          path: initial_root_password
-  restartPolicy: Never
 ---
 # Source: gitlab/templates/shared-secrets/job.yaml
 apiVersion: batch/v1
