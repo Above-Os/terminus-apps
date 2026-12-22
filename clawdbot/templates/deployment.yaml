@@ -1,0 +1,768 @@
+# openclaw.json lifecycle:
+  # 1) init-data (UID 1000) prepares named directories and seeds missing defaults.
+  # 2) Runtime: app reads/writes openclaw.json on app-data-config; changes persist across restarts.
+  # 3) Helm upgrade: init only copies default when file is missing; never overwrites.
+{{- $openclawImage := "beclab/openclaw-openclaw:2026.12.3" -}}
+{{- $brewBaseImage := "beclab/harveyff-openclaw-brew-base:2026.10.28-cli.10-r1" -}}
+{{- $brewBinPath := "/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/linuxbrew/.linuxbrew/opt/unzip/bin" -}}
+{{- $containerPath := printf "/opt/olares/bin:%s:/home/node/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" $brewBinPath -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    io.kompose.service: clawdbot
+  name: "{{ .Release.Name }}"
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  replicas: {{ .Values.workloads.clawdbot.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: clawdbot
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        checksum/gateway-ipc: {{ include (print $.Template.BasePath "/configmap-gateway-ipc.yaml") . | sha256sum }}
+        checksum/openclaw-bin: {{ include (print $.Template.BasePath "/configmap-openclaw-bin.yaml") . | sha256sum }}
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: clawdbot
+        bytetrade.io/terminal: clawdbot
+    spec:
+      # Shared state ownership requires CLI and Gateway to see the same processes.
+      # Keep the recovery shell separate so it survives Gateway child restarts.
+      shareProcessNamespace: true
+      # Allow the Gateway's 85s drain/flush budget to finish before kubelet kills it.
+      terminationGracePeriodSeconds: 120
+      # Recommended: make mounted volumes writable/readable for UID/GID 1000 more reliably
+      securityContext:
+        fsGroup: 1000
+
+      initContainers:
+        - name: init-install-brew
+          image: "{{ $brewBaseImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              init_brew_started=$SECONDS
+              echo "[init-timing] phase=brew event=start"
+              for d in /home/linuxbrew /home/linuxbrew/.linuxbrew; do
+                if [ -L "$d" ]; then
+                  echo "[init-brew] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-brew] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
+              if [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && \
+                 cmp -s /brew-staging/.linuxbrew/.brew-base-build /home/linuxbrew/.linuxbrew/.brew-base-build 2>/dev/null; then
+                echo "[init-brew] brew base up to date, skip"
+              else
+                echo "[init-brew] updating brew base on volume..."
+                init_copy_started=$SECONDS
+                echo "[init-timing] phase=brew-copy event=start"
+                prefix=/home/linuxbrew/.linuxbrew
+                staging=/brew-staging/.linuxbrew
+                if [ -L "$prefix/share" ]; then
+                  echo "[init-brew] refusing symlink at $prefix/share" >&2
+                  exit 1
+                fi
+                # Homebrew expands a keg link into a shared directory when a
+                # second formula contributes files. Keep its links in place.
+                merge_keg_links() {
+                  local source=$1 dest=$2 child target
+                  for child in "$source"/*; do
+                    target="$dest/${child##*/}"
+                    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+                      ln -srT --no-dereference -- "$prefix/${child#"$staging"/}" "$target"
+                    elif [ -d "$child" ] && [ ! -L "$child" ] &&
+                         [ -d "$target" ] && [ ! -L "$target" ]; then
+                      merge_keg_links "$child" "$target"
+                    fi
+                  done
+                }
+                shopt -s dotglob nullglob
+                # Copy the managed base, then commit its marker last. A killed
+                # copy must never make the next initialization skip an incomplete base.
+                for entry in "$staging"/*; do
+                  [ "$(basename "$entry")" != ".brew-base-build" ] || continue
+                  if [ "$entry" = "$staging/share" ] && [ -d "$prefix/share" ]; then
+                    for item in "$entry"/*; do
+                      dest="$prefix/share/${item##*/}"
+                      if [ -L "$item" ] && [ -d "$dest" ] && [ ! -L "$dest" ]; then
+                        source_dir=$(realpath -e -- "$item")
+                        if [[ "$source_dir" != "$staging"/Cellar/* ]] || [ ! -d "$source_dir" ]; then
+                          echo "[init-brew] cannot merge $item into $dest" >&2
+                          exit 1
+                        fi
+                        merge_keg_links "$source_dir" "$dest"
+                      else
+                        cp -af -- "$item" "$prefix/share/"
+                      fi
+                    done
+                    continue
+                  fi
+                  # Homebrew bottles contain read-only files (0444/0555).
+                  # Replace those managed files through their writable parent.
+                  cp -af "$entry" /home/linuxbrew/.linuxbrew/
+                done
+                cp /brew-staging/.linuxbrew/.brew-base-build /home/linuxbrew/.linuxbrew/.brew-base-build.pending
+                mv -f /home/linuxbrew/.linuxbrew/.brew-base-build.pending /home/linuxbrew/.linuxbrew/.brew-base-build
+                echo "[init-brew] done"
+                echo "[init-timing] phase=brew-copy event=complete duration_seconds=$((SECONDS - init_copy_started))"
+              fi
+              # Homebrew 4.x tap trust: upstream skills (camsnap, nano-pdf, …) use steipete/tap.
+              export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:${PATH}"
+              export HOMEBREW_PREFIX=/home/linuxbrew/.linuxbrew
+              export HOMEBREW_NO_AUTO_UPDATE=1
+              if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+                brew trust steipete/tap 2>/dev/null || true
+                echo "[init-brew] steipete/tap trust seeded (idempotent)"
+              fi
+              # Record the CLI actually installed on the persistent brew volume.
+              /home/linuxbrew/.linuxbrew/bin/olares-cli --version
+              echo "[init-timing] phase=brew event=complete duration_seconds=$((SECONDS - init_brew_started))"
+          resources: {}
+          volumeMounts:
+            - mountPath: /home/linuxbrew
+              name: brew-volume
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          imagePullPolicy: IfNotPresent
+        - name: init-data
+          image: "beclab/aboveos-busybox:1.37.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command:
+            - sh
+            - "-c"
+            - |
+              set -eu
+              for d in /home/node /home/node/.openclaw /home/node/.npm-global \
+                       /home/node/.npm-global/bin /home/node/.config \
+                       /home/node/.config/letsencrypt /home/node/letsencrypt \
+                       /home/node/letsencrypt/config /home/node/letsencrypt/work \
+                       /home/node/letsencrypt/logs; do
+                if [ -L "$d" ]; then
+                  echo "[init-data] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-data] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
+              chmod 700 /home/node /home/node/.openclaw
+              umask 077
+              if [ ! -f /home/node/.openclaw/openclaw.json ]; then
+                config_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.init.XXXXXX)"
+                cp /default-openclaw/openclaw.json "$config_tmp"
+                chmod 600 "$config_tmp"
+                mv "$config_tmp" /home/node/.openclaw/openclaw.json
+              fi
+              cfg=/home/node/.openclaw/openclaw.json
+              if [ -L "$cfg" ]; then
+                echo "[init-data] refusing symlink at $cfg" >&2
+                exit 1
+              fi
+              # A root container sharing this volume (docker run -v) can leave the config owned by another UID.
+              # .openclaw belongs to UID 1000, so a same-directory rename replaces the file without root.
+              owner="$(stat -c %u "$cfg")"
+              if [ "$owner" = 1000 ]; then
+                if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then chmod u+rw "$cfg"; fi
+              elif [ -r "$cfg" ]; then
+                heal_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.heal.XXXXXX)"
+                cat "$cfg" > "$heal_tmp"
+                if ! cmp -s "$cfg" "$heal_tmp"; then
+                  rm -f "$heal_tmp"
+                  echo "[init-data] could not copy openclaw.json owned by UID $owner; it was left unchanged." >&2
+                  exit 1
+                fi
+                mv -f "$heal_tmp" "$cfg"
+                echo "[init-data] openclaw.json was owned by UID $owner; replaced it with an identical copy owned by UID 1000"
+              fi
+              if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then
+                echo "[init-data] openclaw.json is not readable/writable by UID 1000. In LarePass Files, open Data/{{ .Release.Name }}/config/openclaw.json, set Permission to User, then resume the app." >&2
+                exit 1
+              fi
+              if [ ! -f /home/node/.config/letsencrypt/cli.ini ]; then
+                certbot_tmp="$(mktemp /home/node/.config/letsencrypt/.cli.ini.init.XXXXXX)"
+                printf '%s\n' \
+                  '# Olares clawdbot: certbot paths for non-root use.' \
+                  'config-dir = /home/node/letsencrypt/config' \
+                  'work-dir = /home/node/letsencrypt/work' \
+                  'logs-dir = /home/node/letsencrypt/logs' \
+                  'key-type = rsa' \
+                  > "$certbot_tmp"
+                mv "$certbot_tmp" /home/node/.config/letsencrypt/cli.ini
+              fi
+              echo "[init-data] configuration ready; existing user files preserved"
+          resources: {}
+          volumeMounts:
+            - mountPath: /home/node/.openclaw
+              name: app-data-config
+            - mountPath: /home/node
+              name: app-data-node
+            - mountPath: /default-openclaw
+              name: default-openclaw
+              readOnly: true
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+          imagePullPolicy: IfNotPresent
+        - name: init-skills
+          image: "{{ $brewBaseImage }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cd /home/node/.openclaw
+              # Leave the original tree on the volume. After interruption, a
+              # missing live tree and a legacy backup resume the same copy.
+              legacy=.skills-before-uid1000
+              if [ -L skills ] || [ -L "$legacy" ]; then
+                echo "[init-skills] refusing symlink at migration root" >&2
+                exit 1
+              fi
+              if [ -d skills ] && [ ! -w skills ]; then
+                if [ -e "$legacy" ]; then
+                  echo "[init-skills] backup already exists beside a non-writable skills directory" >&2
+                  exit 1
+                fi
+                mv -T -- skills "$legacy"
+              fi
+              if [ ! -e skills ] && [ -d "$legacy" ]; then
+                staged=$(mktemp -d .skills-copy.XXXXXXXX)
+                trap 'rm -rf -- "$staged"' EXIT
+                cp -a --no-preserve=ownership -- "$legacy/." "$staged/"
+                chmod u+rwx "$staged"
+                mv -T -- "$staged" skills
+                trap - EXIT
+                echo "[init-skills] migrated existing skills as UID $(id -u)"
+              fi
+              mkdir -p skills
+              # Existing names can contain user edits, including names that
+              # also ship in the image. Seed only absent skills, atomically.
+              for d in /skills-staging/*/; do
+                [ -d "$d" ] || continue
+                name=$(basename "$d")
+                if [ -e "skills/$name" ] || [ -L "skills/$name" ]; then
+                  continue
+                fi
+                staged=$(mktemp -d .skills-seed.XXXXXXXX)
+                trap 'rm -rf -- "$staged"' EXIT
+                cp -a --no-preserve=ownership -- "$d." "$staged/"
+                mv -T -- "$staged" "skills/$name"
+                trap - EXIT
+              done
+          resources: {}
+          volumeMounts:
+            - mountPath: /home/node/.openclaw
+              name: app-data-config
+          terminationMessagePath: /dev/termination-log
+          terminationMessagePolicy: File
+        # Use the image's supported repair flow before Gateway/CLI writers start.
+        # Doctor owns schema discovery, backups, maintenance leases and resumption.
+        - name: init-openclaw-state
+          image: "{{ $openclawImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          workingDir: /app
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              {{- if eq (int .Values.workloads.clawdbot.replicaCount) 1 }}
+              # Recreate has terminated the previous pod, and only this pod
+              # writes the state. Owner records from OpenClaw releases before
+              # processNamespace (lock files and state leases) cannot be
+              # verified from a new pod, so Doctor refuses maintenance forever.
+              # Process start ticks are not usable here because they restart
+              # with every node boot.
+              /usr/local/bin/node --no-warnings=ExperimentalWarning --input-type=module <<'JS'
+              import fs from 'node:fs';
+              import { DatabaseSync } from 'node:sqlite';
+              const state = process.env.OPENCLAW_STATE_DIR;
+              const dir = state + '/tmp/openclaw-1000';
+              const legacyOwner = (owner) => owner !== null && typeof owner === 'object' &&
+                Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.processNamespace == null;
+              let backup;
+              const archive = () => {
+                if (!backup) {
+                  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+                  backup = fs.mkdtempSync(dir + '/gateway-owners.legacy-');
+                }
+                return backup;
+              };
+
+              const locks = [];
+              for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+                if (!/\.lock(\.gateway-restoration)?$/.test(name) || !fs.lstatSync(dir + '/' + name).isFile()) continue;
+                let lock;
+                try { lock = JSON.parse(fs.readFileSync(dir + '/' + name, 'utf8')); } catch { continue; }
+                if (legacyOwner(lock) && lock.configPath === state + '/openclaw.json' &&
+                    (lock.stateDir === undefined || lock.stateDir === state)) locks.push(name);
+              }
+              for (const name of locks) fs.renameSync(dir + '/' + name, archive() + '/' + name);
+              if (locks.length) console.log('[init-state] archived legacy owner locks to ' + backup + ': ' + locks.join(', '));
+
+              const dbPath = state + '/state/openclaw.sqlite';
+              if (fs.existsSync(dbPath)) {
+                const db = new DatabaseSync(dbPath);
+                db.exec('PRAGMA busy_timeout = 15000');
+                if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_leases'").get()) {
+                  const leases = db.prepare('SELECT * FROM state_leases').all().filter((row) => {
+                    try { return legacyOwner(JSON.parse(row.payload_json ?? '').owner); } catch { return false; }
+                  });
+                  if (leases.length) {
+                    fs.writeFileSync(archive() + '/state_leases.json', JSON.stringify(leases, null, 2), { mode: 0o600 });
+                    const drop = db.prepare('DELETE FROM state_leases WHERE scope = ? AND lease_key = ? AND owner = ?');
+                    db.exec('BEGIN IMMEDIATE');
+                    for (const row of leases) drop.run(row.scope, row.lease_key, row.owner);
+                    db.exec('COMMIT');
+                    console.log('[init-state] released legacy state leases (saved to ' + backup + '/state_leases.json): ' +
+                      leases.map((row) => row.scope + '/' + row.lease_key).join(', '));
+                  }
+                }
+                db.close();
+              }
+              JS
+              {{- end }}
+              exec /usr/local/bin/node /app/openclaw.mjs doctor --fix --non-interactive --no-workspace-suggestions
+          env:
+            - name: HOME
+              value: /home/node
+            - name: NPM_CONFIG_PREFIX
+              value: /home/node/.npm-global
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=3072"
+            - name: CUSTOM_API_KEY
+              value: "YOUR_CUSTOM_API_KEY"
+            - name: OLLAMA_API_KEY
+              value: "YOUR_OLLAMA_API_KEY"
+            - name: GOG_KEYRING_BACKEND
+              value: "file"
+            - name: GOG_KEYRING_PASSWORD
+              value: {{ index (.Values.olaresEnv | default dict) "GOG_KEYRING_PASSWORD" | default "olares" | quote }}
+            - name: OPENCLAW_HOME
+              value: /home/node
+            - name: OPENCLAW_STATE_DIR
+              value: /home/node/.openclaw
+            - name: OPENCLAW_WORKSPACE_DIR
+              value: /home/node/.openclaw/workspace
+            - name: PATH
+              value: "{{ $containerPath }}"
+          resources:
+            requests:
+              cpu: 300m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: app-data-config
+              mountPath: /home/node/.openclaw
+            - name: app-data-node
+              mountPath: /home/node
+            - name: brew-volume
+              mountPath: /home/linuxbrew
+            - name: openclaw-bin
+              mountPath: /opt/olares/bin
+              readOnly: true
+            {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
+            - name: olares-home-dir
+              mountPath: /home/userdata/home/
+            {{ end }}
+            {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
+            - name: olares-external-dir
+              mountPath: /home/userdata/external/
+            {{- end }}
+          terminationMessagePolicy: FallbackToLogsOnError
+        - name: init-docker-cli
+          image: "docker.io/beclab/docker:29.3.0-dind"
+          command: ["cp", "/usr/local/bin/docker", "/docker-cli/docker"]
+          resources: {}
+          volumeMounts:
+            - mountPath: /docker-cli
+              name: docker-cli-bin
+
+      containers:
+        # Workspace container: stable shell environment for terminal sessions.
+        # Gateway crashes do NOT affect this container, so users can always
+        # `kubectl exec` in to fix config / inspect logs even when gateway
+        # is broken. Mirrors the openclaw-cli service from docker-compose.
+        - image: "{{ $openclawImage }}"
+          name: clawdbot
+          command: ["/bin/bash", "-c", ". /usr/local/bin/openclaw-env-compat.sh; exec sleep infinity"]
+          env:
+            - name: HOME
+              value: /home/node
+            - name: TERM
+              value: xterm-256color
+            - name: NPM_CONFIG_PREFIX
+              value: /home/node/.npm-global
+            - name: HOMEBREW_PREFIX
+              value: /home/linuxbrew/.linuxbrew
+            - name: HOMEBREW_NO_AUTO_UPDATE
+              value: "1"
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=3072"
+            - name: DOCKER_HOST
+              value: "tcp://localhost:2375"
+            - name: PATH
+              value: "{{ $containerPath }}"
+            - name: OPENCLAW_HOME
+              value: /home/node
+            - name: OPENCLAW_STATE_DIR
+              value: /home/node/.openclaw
+            - name: OPENCLAW_WORKSPACE_DIR
+              value: /home/node/.openclaw/workspace
+            - name: OPENCLAW_ENV_COMPAT_KEEP_LEGACY
+              value: "1"
+            - name: CUSTOM_API_KEY
+              value: "YOUR_CUSTOM_API_KEY"
+            - name: OLLAMA_API_KEY
+              value: "YOUR_OLLAMA_API_KEY"
+            {{- $oe := .Values.olaresEnv | default dict }}
+            - name: GOG_KEYRING_BACKEND
+              value: "file"
+            - name: GOG_KEYRING_PASSWORD
+              value: {{ index $oe "GOG_KEYRING_PASSWORD" | default "olares" | quote }}
+          # Startup: wait for brew volume Python (readiness below is slow/low-flap).
+          startupProbe:
+            exec:
+              command:
+                - /home/linuxbrew/.linuxbrew/bin/python3
+                - -c
+                - "import sys; sys.exit(0)"
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /home/linuxbrew/.linuxbrew/bin/python3
+                - -c
+                - "import sys; sys.exit(0)"
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi
+            requests:
+              cpu: 300m
+              memory: 256Mi
+          volumeMounts:
+            - mountPath: /opt/olares/bin
+              name: openclaw-bin
+              readOnly: true
+            - mountPath: /home/node/.openclaw
+              name: app-data-config
+            - mountPath: /home/node/
+              name: app-data-node
+            # Helper script: `restart-gateway` writes a sentinel into the
+            # shared volume below to trigger gateway-only restart.
+            - mountPath: /usr/local/bin/restart-gateway
+              name: gateway-ipc
+              subPath: restart-gateway
+              readOnly: true
+            - mountPath: /usr/local/bin/openclaw-env-compat.sh
+              name: gateway-ipc
+              subPath: openclaw-env-compat.sh
+              readOnly: true
+            - mountPath: /usr/local/bin/docker
+              name: docker-cli-bin
+              subPath: docker
+              readOnly: true
+            - mountPath: /home/linuxbrew
+              name: brew-volume
+            {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/home/
+              name: olares-home-dir
+            {{ end }}
+            {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/external/
+              name: olares-external-dir
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+
+        # Gateway sidecar: runs the OpenClaw gateway as a CHILD of a
+        # bash wrapper (Hermes-style). The wrapper watches a sentinel
+        # file at /home/node/.openclaw/.gateway-restart-requested; when
+        # clawdbot's `restart-gateway` helper touches it, the wrapper
+        # SIGTERMs node and respawns it in-place (no container restart,
+        # no kubelet event, ~3s downtime). The same sentinel also
+        # short-circuits the 30s post-crash backoff so operators can
+        # immediately retry after fixing a bad config.
+        - image: "{{ $openclawImage }}"
+          name: gateway
+          command: ["/bin/bash", "/usr/local/bin/gateway-entrypoint.sh"]
+          ports:
+            - containerPort: 18789
+          env:
+            - name: HOME
+              value: /home/node
+            - name: TERM
+              value: xterm-256color
+            - name: NPM_CONFIG_PREFIX
+              value: /home/node/.npm-global
+            - name: HOMEBREW_PREFIX
+              value: /home/linuxbrew/.linuxbrew
+            - name: HOMEBREW_NO_AUTO_UPDATE
+              value: "1"
+            - name: DOCKER_HOST
+              value: "tcp://localhost:2375"
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=5120"
+            # Force supervised-respawn path inside gateway code: SIGUSR1 /
+            # config-set restart -> process.exit(0). Avoids the silent
+            # config wipe in openclaw issue #79947.
+            - name: OPENCLAW_SYSTEMD_UNIT
+              value: "openclaw-gateway.service"
+            - name: OPENCLAW_HOME
+              value: /home/node
+            - name: OPENCLAW_STATE_DIR
+              value: /home/node/.openclaw
+            - name: OPENCLAW_WORKSPACE_DIR
+              value: /home/node/.openclaw/workspace
+            - name: OPENCLAW_ENV_COMPAT_UNSET_LEGACY
+              value: "1"
+            - name: OPENCLAW_ENV_COMPAT_KEEP_LEGACY
+              value: "0"
+            - name: PATH
+              value: "{{ $containerPath }}"
+            - name: CUSTOM_API_KEY
+              value: "YOUR_CUSTOM_API_KEY"
+            - name: OLLAMA_API_KEY
+              value: "YOUR_OLLAMA_API_KEY"
+            {{- $oe := .Values.olaresEnv | default dict }}
+            - name: GOG_KEYRING_BACKEND
+              value: "file"
+            - name: GOG_KEYRING_PASSWORD
+              value: {{ index $oe "GOG_KEYRING_PASSWORD" | default "olares" | quote }}
+          startupProbe:
+            exec:
+              command:
+                - /home/linuxbrew/.linuxbrew/bin/python3
+                - -c
+                - "import sys; sys.exit(0)"
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/node
+                - -e
+                - const fs=require("fs");const c=JSON.parse(fs.readFileSync("/home/node/.openclaw/openclaw.json","utf8"));const headers=c.gateway?.auth?.token?{Authorization:"Bearer "+c.gateway.auth.token}:{};Promise.all([fetch("http://127.0.0.1:18789/olares-setup-ready").then(async r=>r.ok&&(await r.json()).phase==="awaiting-activation").catch(()=>false),fetch("http://127.0.0.1:18789/readyz",{headers}).then(r=>r.ok).catch(()=>false)]).then(a=>process.exit(a.some(Boolean)?0:1));
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            limits:
+              cpu: "3"
+              memory: 6Gi
+            requests:
+              cpu: 700m
+              memory: 768Mi
+          volumeMounts:
+            - mountPath: /opt/olares/bin
+              name: openclaw-bin
+              readOnly: true
+            - mountPath: /home/node/.openclaw
+              name: app-data-config
+            - mountPath: /home/node/
+              name: app-data-node
+            - mountPath: /home/linuxbrew
+              name: brew-volume
+            - mountPath: /usr/local/bin/docker
+              name: docker-cli-bin
+              subPath: docker
+              readOnly: true
+            - mountPath: /usr/local/bin/gateway-entrypoint.sh
+              name: gateway-ipc
+              subPath: gateway-entrypoint.sh
+              readOnly: true
+            - mountPath: /usr/local/bin/openclaw-env-compat.sh
+              name: gateway-ipc
+              subPath: openclaw-env-compat.sh
+              readOnly: true
+            {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/home/
+              name: olares-home-dir
+            {{ end }}
+            {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/external/
+              name: olares-external-dir
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_BIND_SERVICE
+
+        # Docker-in-Docker sidecar: provides a Docker daemon for OpenClaw sandbox.
+        # Gateway connects via DOCKER_HOST=tcp://localhost:2375 (shared network namespace).
+        - image: "docker.io/beclab/docker:29.3.0-dind"
+          name: docker-dind
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: true
+          env:
+            - name: DOCKER_TLS_CERTDIR
+              value: ""
+          command:
+            - sh
+            - -c
+            - |
+              dockerd --host tcp://0.0.0.0:2375 --host unix:///var/run/docker.sock &
+              DOCKERD_PID=$!
+              # Forward shutdown and wait for dockerd to release its persistent store.
+              trap 'kill -TERM "$DOCKERD_PID" 2>/dev/null || true; wait "$DOCKERD_PID" 2>/dev/null || true; exit 0' TERM INT
+              until docker info >/dev/null 2>&1; do
+                # Let Kubernetes retry if dockerd exits during startup.
+                kill -0 "$DOCKERD_PID" 2>/dev/null || { wait "$DOCKERD_PID"; exit 1; }
+                sleep 1
+              done
+              echo "[dind] dockerd ready, pre-pulling sandbox image..."
+              docker pull beclab/harveyff-openclaw-sandbox-common:2026.7.29 && echo "[dind] sandbox image ready" || echo "[dind] sandbox image pull failed" &
+              wait $DOCKERD_PID
+          ports:
+            - containerPort: 2375
+          # Startup: dockerd accepting clients. Readiness: same check, slow period to avoid flapping under load.
+          startupProbe:
+            exec:
+              command:
+                - docker
+                - info
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 10
+          readinessProbe:
+            exec:
+              command:
+                - docker
+                - info
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 15
+            failureThreshold: 5
+          resources:
+            limits:
+              cpu: "1500m"
+              memory: 3Gi
+            requests:
+              cpu: 300m
+              memory: 256Mi
+          volumeMounts:
+            - mountPath: /var/lib/docker
+              name: dind-storage
+            - mountPath: /home/node/.openclaw
+              name: app-data-config
+            - mountPath: /home/node
+              name: app-data-node
+            {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/home/
+              name: olares-home-dir
+            {{ end }}
+            {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
+            - mountPath: /home/userdata/external/
+              name: olares-external-dir
+            {{- end }}              
+      restartPolicy: Always
+      volumes:
+        - hostPath:
+            path: "{{ .Values.userspace.appData }}/config"
+            type: DirectoryOrCreate
+          name: app-data-config
+        - hostPath:
+            path: "{{ .Values.userspace.appData }}/node"
+            type: DirectoryOrCreate
+          name: app-data-node
+        - name: brew-volume
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/brew"
+            type: DirectoryOrCreate
+        - name: docker-cli-bin
+          emptyDir: {}
+        - name: dind-storage
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/docker"
+            type: DirectoryOrCreate
+
+        - name: default-openclaw
+          configMap:
+            name: clawdbot-default-openclaw
+            items:
+              - key: openclaw.json
+                path: openclaw.json
+        - name: openclaw-bin
+          configMap:
+            name: clawdbot-openclaw-bin
+            defaultMode: 0755
+        # Wrapper script (restart-gateway) + gateway entrypoint that
+        # implement Hermes-style sentinel-file gateway restart. The
+        # sentinel lives under /home/node/.openclaw which both containers
+        # already mount via the app-data-config hostPath volume.
+        - name: gateway-ipc
+          configMap:
+            name: clawdbot-gateway-ipc
+            defaultMode: 0755
+        {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
+        - name: olares-home-dir
+          hostPath:
+            path: "{{ .Values.userspace.userData }}"
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
+        - name: olares-external-dir
+          hostPath:
+            path: "{{ .Values.sharedlib }}"
+            type: DirectoryOrCreate
+        {{- end }}
+        
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    io.kompose.service: clawdbot
+  name: clawdbot
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  ports:
+    - name: gateway
+      port: 18789
+      targetPort: 18789
+    # gog OAuth callback (workspace container); ingress nginx proxies location = /oauth2/callback here.
+    - name: gog-oauth
+      port: 8080
+      targetPort: 8080
+  selector:
+    io.kompose.service: clawdbot
