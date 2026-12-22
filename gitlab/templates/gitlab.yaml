@@ -16,15 +16,6 @@
 {{- $registryDomainENV := split  ","  .Values.domain.registry -}}
 {{- $registryDomain := index $registryDomainENV "_0" -}}
 
-{{- $smartcardDomainENV := split  ","  .Values.domain.smartcard -}}
-{{- $smartcardDomain := index $smartcardDomainENV "_0" -}}
-
-{{- $projectspagesDomainENV := split  ","  .Values.domain.projectspages -}}
-{{- $projectspagesDomain := index $projectspagesDomainENV "_0" -}}
-
-{{- $pagesDomainENV := split  ","  .Values.domain.pages -}}
-{{- $pagesDomain := index $pagesDomainENV "_0" -}}
-
 {{- /* Self-signed TLS: use parent zone so *.base covers sibling subdomains (e.g. 843a20e00/01 under same parent). */ -}}
 {{- $domainBase := .Values.domain.base -}}
 {{- if not $domainBase -}}
@@ -207,7 +198,7 @@ spec:
       app: nginx-ingress
       release: gitlab
       component: "controller"
-  minAvailable: 1
+  maxUnavailable: 1
 ---
 # Source: gitlab/charts/registry/templates/pdb.yaml
 apiVersion: policy/v1
@@ -465,9 +456,6 @@ data:
     # Directory where internal sockets reside
     # note: no value will result in a `/tmp/gitlab-internal-*` path
     # internal_socket_dir = "/home/git"
-
-    # If metrics collection is enabled, inform gitaly about that
-    prometheus_listen_addr = ":9236"
 
     # Graceful shutdown timeout, how long to wait for in-flight requests to complete
     graceful_restart_timeout = "25s"
@@ -821,7 +809,8 @@ metadata:
     heritage: Helm
     
 data:
-  pages_redirect_uri: https://{{ $projectspagesDomain }}/auth
+  {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a projectspages entrance and its domain here. */}}
+  pages_redirect_uri: https://projects.pages.example.com/auth
   installation_type: |
     gitlab-helm-chart
   database.yml.erb: |
@@ -1254,7 +1243,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -1606,7 +1596,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -2009,7 +2000,8 @@ data:
         access_control: false
         artifacts_server: true
         path: /srv/gitlab/shared/pages
-        host: {{ $pagesDomain }}
+        {{- /* Placeholder while GitLab Pages is disabled; enabling Pages requires a pages entrance and its domain here. */}}
+        host: pages.example.com
         port: 443
         https: true
         secret_file: /etc/gitlab/pages/secret
@@ -2119,7 +2111,7 @@ data:
       smartcard:
         enabled: false
         ca_file: '/etc/gitlab/rails-secrets/smartcard-ca.crt'
-        client_certificate_required_host: {{ $smartcardDomain }}
+        client_certificate_required_host: smartcard.example.com
         client_certificate_required_port: 443
         san_extensions: false
         required_for_git_access: false
@@ -3245,9 +3237,6 @@ spec:
       # https://gitlab.com/gitlab-org/charts/gitlab/-/issues/3822
       name: tcp-gitaly
       targetPort: grpc-gitaly
-    - port: 9236
-      name: http-metrics
-      targetPort: http-metrics
   selector:
     app: gitaly
     release: gitlab
@@ -3581,8 +3570,6 @@ spec:
       annotations:
         checksum/configmap: 7deca597e684b2954d18d4b5c856cfdd9eab0cefeeeac722ddc91f757d0442d7
         checksum/secrets: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-        gitlab.com/prometheus_port: "9252"
-        gitlab.com/prometheus_scrape: "true"
     spec:
       securityContext: 
         fsGroup: 65533
@@ -3948,12 +3935,6 @@ spec:
       annotations:
         checksum/config: b4a349b9a77ac8f39e532352c5a0b9264816dd3876bcf6f0e7fd1c59fc32d1aa
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "8151"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8151"
-        prometheus.io/path: /metrics
     spec:
       
       automountServiceAccountToken: false
@@ -5586,7 +5567,7 @@ spec:
             - --configmap=$(POD_NAMESPACE)/gitlab-nginx-ingress-controller
             - --tcp-services-configmap={{ .Release.Namespace }}/gitlab-nginx-ingress-tcp
             - --watch-namespace=$(POD_NAMESPACE)
-            - --enable-metrics=true
+            - --enable-metrics=false
           securityContext: 
             runAsNonRoot: true
             runAsUser: 101
@@ -5640,9 +5621,6 @@ spec:
               protocol: TCP
             - name: https
               containerPort: 443
-              protocol: TCP
-            - name: metrics
-              containerPort: 10254
               protocol: TCP
             - name: gitlab-shell
               containerPort: 22
@@ -5928,12 +5906,6 @@ spec:
         
       annotations:
         checksum/config: d1891c65c1442c52ad8f921b829bc4722471e1628bafd83dd8d523f7de693edf
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "9236"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9236"
-        prometheus.io/path: /metrics
     spec:
       
       terminationGracePeriodSeconds: 30
@@ -6027,8 +5999,6 @@ spec:
           ports:
             - containerPort: 8075
               name: grpc-gitaly
-            - containerPort: 9236
-              name: http-metrics
           env:
             - name: CONFIG_TEMPLATE_DIRECTORY
               value: '/etc/gitaly/templates'
