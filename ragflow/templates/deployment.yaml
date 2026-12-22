@@ -38,8 +38,6 @@ spec:
         volumeMounts:
         - name: conf
           mountPath: /seed
-        - name: runtime
-          mountPath: /cfg
         resources:
           requests:
             memory: 64Mi
@@ -50,8 +48,13 @@ spec:
         command:
         - bash
         - -ec
-        - cp -R /ragflow/conf/. /seed/; cp /cfg/template /seed/service_conf.yaml.template
-        env: []
+        - |
+          cp -R /ragflow/conf/. /seed/
+          cfg=/seed/service_conf.yaml.template
+          sed -i '/^mysql:$/,/^[^ ]/s/^  max_connections: 900$/  max_connections: 40/' "$cfg"
+          grep -qx '  max_connections: 40' "$cfg"
+          sed -i '/^mysql:$/,/^[^ ]/s/^  port: 3306$/  port: $MYSQL_PORT/' "$cfg"
+          grep -Fxq '  port: $MYSQL_PORT' "$cfg"
       - name: rc-files
         image: docker.io/infiniflow/ragflow:v1.0.0-rc1
         securityContext:
@@ -67,6 +70,8 @@ spec:
           mountPath: /seed
         - name: sites
           mountPath: /sites
+        - name: bpe
+          mountPath: /target
         resources:
           requests:
             memory: 64Mi
@@ -77,45 +82,15 @@ spec:
         command:
         - bash
         - -ec
-        - cp -R /ragflow/conf/. /seed/; cp /etc/nginx/conf.d/ragflow.conf.golang /sites/
-        env: []
-      - name: vocab
-        image: docker.io/library/python:3.12-slim
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: tokens
-          mountPath: /packed
-        - name: bpe
-          mountPath: /target
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 160Mi
-            cpu: '1'
-        command:
-        - python
-        - -c
         - |
-          import hashlib,base64,lzma,io
-          f=io.BytesIO(lzma.decompress(open('/packed/words','rb').read()))
-          out=bytearray()
-          w=[]
-          for i in range(100256):
-           w.append(f.read(1) if i<256 else w[int.from_bytes(f.read(3),'little')]+w[int.from_bytes(f.read(3),'little')])
-           out+=base64.b64encode(w[-1])+b' '+str(i).encode()+b'\n'
-          if hashlib.sha256(out).hexdigest()!='223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7':raise ValueError('BPE table checksum')
-          open('/target/table','wb').write(out)
-          print('verified',len(out))
-        env: []
+          cp -R /ragflow/conf/. /seed/
+          cfg=/seed/service_conf.yaml.template
+          sed -i '/^mysql:$/,/^[^ ]/s/^  max_connections: 900$/  max_connections: 40/' "$cfg"
+          grep -qx '  max_connections: 40' "$cfg"
+          cp /etc/nginx/conf.d/ragflow.conf.golang /sites/
+          # RC1 ships the same vocabulary as 1.1.0, readable by UID 1000.
+          cp /ragflow/ragflow_deps/cl100k_base.tiktoken /target/table
+          echo '223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7  /target/table' | sha256sum -c -
       - name: verify-metadata
         image: docker.io/library/mysql:8.0.42
         securityContext:
@@ -208,7 +183,6 @@ spec:
         - -js
         - -sd
         - /data
-        env: []
         restartPolicy: Always
       - name: rocks
         image: docker.io/apache/kvrocks:2.16.0
@@ -253,7 +227,7 @@ spec:
             drop:
             - ALL
         volumeMounts:
-        - name: runtime
+        - name: migration
           mountPath: /cfg
         - name: check
           mountPath: /test
@@ -315,7 +289,6 @@ spec:
           mkdir -p /test/storage-ready
           fi
           exec sleep infinity
-        env: []
       - name: backup-db
         image: docker.io/library/mysql:8.0.42
         securityContext:
@@ -557,9 +530,7 @@ spec:
           mountPath: /var/log/nginx
         - name: check
           mountPath: /test
-        - name: runtime
-          mountPath: /cfg
-        - name: runtime
+        - name: nginx
           mountPath: /etc/nginx/nginx.conf
           subPath: rc.conf
         resources:
@@ -597,7 +568,6 @@ spec:
           [ "$(cat /test/plan)" = legacy ] || exit 0
           test ! -f /ragflow/logs/.rc-started/ok || exit 0
           umask 077
-          cp /cfg/rc.template /ragflow/conf/service_conf.yaml.template
           mkdir /ragflow/logs/.rc-started || { echo "RC1 interrupted. Restore vault/v0 per recovery guide. Do not uninstall."; exit 1; }
           log=/ragflow/logs/.rc-started/progress
           setsid ./entrypoint-go.sh --enable-adminserver --disable-datasync --disable-taskexecutor >"$log" 2>&1 &
@@ -707,7 +677,7 @@ spec:
           mountPath: /ragflow/logs
         - name: conf
           mountPath: /ragflow/conf
-        - name: runtime
+        - name: nginx
           mountPath: /etc/nginx/nginx.conf
           subPath: nginx.conf
         - name: bpe
@@ -855,12 +825,12 @@ spec:
           type: DirectoryOrCreate
       - name: conf
         emptyDir: {}
-      - name: runtime
+      - name: migration
         configMap:
-          name: runtime
-      - name: tokens
+          name: migration
+      - name: nginx
         configMap:
-          name: tokens
+          name: nginx
       - name: bpe
         emptyDir: {}
       - name: nglog
