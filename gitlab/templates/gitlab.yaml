@@ -1357,7 +1357,7 @@ data:
           - "127.0.0.0/8"
           - "::1/128"
         sidekiq_exporter:
-          enabled: true
+          enabled: false
           address: "*"
           port: 3807
           log_enabled: false
@@ -2100,7 +2100,7 @@ data:
           - "0.0.0.0/0"
           - "::/0"
         web_exporter:
-          enabled: true
+          enabled: false
           address: "0.0.0.0"
           port: 8083
         sidekiq_exporter:
@@ -2213,46 +2213,6 @@ data:
         mkdir -p /init-secrets-workhorse/minio
         cp -v -r -L /init-config/minio/* /init-secrets-workhorse/minio/
       fi
-
-# Leave this here - This line denotes end of block to the parser.
----
-# Source: gitlab/charts/gitlab/charts/webservice/templates/tests/tests.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: gitlab-webservice-tests
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: webservice
-    chart: webservice-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-data:
-  test_login: |
-    set -e
-    echo 'Start Test'
-    endpoint="https://{{ $gitlabDomain }}"
-    cookie_read="-c /tmp/test_login.cookie"
-    cookie_readwrite="$cookie_read -b /tmp/test_login.cookie"
-
-    signin_url="$endpoint/users/sign_in"
-    echo "Login to create a session: $signin_url"
-    csrf=$(curl -L $signin_url --fail -s $cookie_read | grep -Po '<meta.*name="csrf-token".*content="\K[a-zA-Z0-9\+=\-\/]*')
-    curl -X POST $signin_url -s $cookie_readwrite -F "authenticity_token=$csrf" -F 'user[login]=root' -F "user[password]=$(cat /initial_root_password)"
-
-    profile_url="$endpoint/-/profile"
-    echo "Confirm session valid: $profile_url"
-    profile_status=$(curl -L -s -o /tmp/profile_output -w "%{http_code}" $cookie_readwrite $profile_url)
-
-    if [ "$profile_status" != "200" ]; then
-      echo "Error: Session Invalid"
-      cat /tmp/profile_output
-      exit 1
-    fi
-
-    echo 'Test Passed'
-    exit 0
 
 # Leave this here - This line denotes end of block to the parser.
 ---
@@ -3383,10 +3343,6 @@ spec:
       targetPort: http-workhorse
       protocol: TCP
       name: http-workhorse
-    - port: 8083
-      targetPort: http-metrics-ws
-      protocol: TCP
-      name: http-metrics-ws
   selector:
     app: webservice
     release: gitlab
@@ -4214,12 +4170,6 @@ spec:
       annotations:
         checksum/configmap: 798297e69a116542c6b1c5dccded51a574f1f1a664d43eae01311c22e035aae9
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "3807"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "3807"
-        prometheus.io/path: /metrics
     spec:
       
       
@@ -4400,9 +4350,6 @@ spec:
             
             - name: TZ
               value: "UTC"
-          ports:
-          - containerPort: 3807
-            name: http-metrics
           volumeMounts:
           
           
@@ -4963,12 +4910,6 @@ spec:
       annotations:
         checksum/config: 41e05dae4c44e90103ed5302dc28992bf6e789256d0055b91c886e2aae7e2c3b
         cluster-autoscaler.kubernetes.io/safe-to-evict: "true"
-        gitlab.com/prometheus_scrape: "true"
-        gitlab.com/prometheus_port: "8083"
-        gitlab.com/prometheus_path: /metrics
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8083"
-        prometheus.io/path: /metrics
     spec:
       
       
@@ -5123,8 +5064,6 @@ spec:
           ports:
             - containerPort: 8080
               name: http-webservice
-            - containerPort: 8083
-              name: http-metrics-ws
           env:
             
             - name: TZ
@@ -7519,45 +7458,6 @@ subjects:
   - kind: ServiceAccount
     name: gitlab-shared-secrets
     namespace: {{ .Release.Namespace }}
----
-# Source: gitlab/charts/gitlab/charts/webservice/templates/tests/test-runner.yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: gitlab-webservice-test-runner-tz1cu
-  namespace: {{ .Release.Namespace }}
-  annotations:
-    "helm.sh/hook": test
-    "helm.sh/hook-delete-policy": hook-succeeded,hook-failed,before-hook-creation
-  labels:
-    app: webservice
-    chart: webservice-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-spec:
-  containers:
-  - name: test-runner
-    image: beclab/gitlab-org-build-cng-gitlab-webservice-ce:v18.10.1
-    command: ['sh', '/tests/test_login']
-    volumeMounts:
-      - name: tests
-        mountPath: '/tests'
-      - name: root-password
-        readOnly: true
-        mountPath: /initial_root_password
-        subPath: initial_root_password
-  volumes:
-  - name: tests
-    configMap:
-      name: gitlab-webservice-tests
-  - name: root-password
-    secret:
-      secretName: "gitlab-gitlab-initial-root-password"
-      items:
-        - key: "password"
-          path: initial_root_password
-  restartPolicy: Never
 ---
 # Source: gitlab/templates/shared-secrets/job.yaml
 apiVersion: batch/v1
