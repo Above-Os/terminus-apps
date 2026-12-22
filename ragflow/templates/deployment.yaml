@@ -131,6 +131,9 @@ spec:
         - name: vault
           mountPath: /vault
           readOnly: false
+        - name: logs
+          mountPath: /logs
+          readOnly: true
         resources:
           requests:
             memory: 64Mi
@@ -151,13 +154,14 @@ spec:
           echo "metadata tables: $(cat /test/rows)"
 
           db 'SELECT COALESCE(SUM(data_length+index_length),0) FROM information_schema.tables WHERE table_schema=database()' >/test/bytes
-          if [ "$(cat /test/rows)" = 0 ];then echo new >/test/version
+          if [ -d /vault/fresh ] && [ ! -f /logs/.start-final/ready ]; then echo bootstrap >/test/version
+          elif [ "$(cat /test/rows)" = 0 ];then echo new >/test/version
           elif [ "$(db "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=database() AND table_name='database_version'")" = 1 ];then
            db 'SELECT COUNT(*) FROM conversation_message' >/dev/null
            echo final >/test/version
           else
            db "SELECT value FROM system_settings WHERE name='mysql_migration.database.version'" >/test/version
-           test "$(db 'SELECT COUNT(*) FROM task WHERE progress>=0 AND progress<1')" = 0 || { echo "Finish active parsing jobs before upgrade";exit 1; }
+           test "$(db 'SELECT COUNT(*) FROM task t JOIN document d ON t.doc_id=d.id JOIN knowledgebase k ON d.kb_id=k.id WHERE d.status=1 AND k.status=1 AND d.run=1 AND t.progress>=0 AND t.progress<1')" = 0 || { echo "Finish active parsing jobs before upgrade";exit 1; }
            counts >/test/before
           fi
         env:
@@ -176,384 +180,6 @@ spec:
           value: '{{ .Values.mysql.databases.rag_flow }}'
         - name: MYSQL_PORT
           value: '{{ .Values.mysql.port }}'
-      - name: preflight
-        image: docker.io/library/python:3.12-slim
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: runtime
-          mountPath: /cfg
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-        - name: logs
-          mountPath: /logs
-        - name: objects
-          mountPath: /next
-        - name: index
-          mountPath: /index
-        - name: es
-          mountPath: /old/es
-          readOnly: true
-        - name: minio
-          mountPath: /old/minio
-          readOnly: true
-        - name: infinity
-          mountPath: /old/infinity
-          readOnly: true
-        - name: redis
-          mountPath: /old/redis
-          readOnly: true
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 384Mi
-            cpu: '1'
-        command:
-        - python
-        - -I
-        - /cfg/migrate.py
-        - plan
-        env: []
-      - name: backup-db
-        image: docker.io/library/mysql:8.0.42
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-          readOnly: false
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 256Mi
-            cpu: '1'
-        command:
-        - sh
-        - -ec
-        - |
-          set -eu
-          umask 077
-          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
-          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
-
-          [ "$(cat /test/plan)" = legacy ] || exit 0
-          test ! -d /vault/v0 || exit 0
-          dest=/vault/pending/db.sql
-          trap 'rm -f "$dest.part"' EXIT
-          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
-          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
-          grep -q 'CREATE TABLE .document.' "$dest.part"
-          mv "$dest.part" "$dest"
-          echo "SQL snapshot complete"
-        env:
-        - name: HOME
-          value: /tmp
-        - name: MYSQL_PWD
-          valueFrom:
-            secretKeyRef:
-              name: ragflow-secrets
-              key: MYSQL_PASSWORD
-        - name: MYSQL_HOST
-          value: '{{ .Values.mysql.host }}'
-        - name: MYSQL_USER
-          value: '{{ .Values.mysql.username }}'
-        - name: MYSQL_DBNAME
-          value: '{{ .Values.mysql.databases.rag_flow }}'
-        - name: MYSQL_PORT
-          value: '{{ .Values.mysql.port }}'
-      - name: snapshot
-        image: docker.io/library/python:3.12-slim
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: runtime
-          mountPath: /cfg
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-        - name: logs
-          mountPath: /logs
-        - name: objects
-          mountPath: /next
-        - name: index
-          mountPath: /index
-        - name: es
-          mountPath: /old/es
-          readOnly: true
-        - name: minio
-          mountPath: /old/minio
-          readOnly: true
-        - name: infinity
-          mountPath: /old/infinity
-          readOnly: true
-        - name: redis
-          mountPath: /old/redis
-          readOnly: true
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 384Mi
-            cpu: '1'
-        command:
-        - python
-        - -I
-        - /cfg/migrate.py
-        - snapshot
-        env: []
-      - name: check-db
-        image: docker.io/library/mysql:8.0.42
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-          readOnly: false
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 256Mi
-            cpu: '1'
-        command:
-        - sh
-        - -ec
-        - |
-          set -eu
-          umask 077
-          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
-          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
-
-          [ "$(cat /test/plan)" = legacy ] || exit 0
-
-          dest=/vault/check.sql
-          trap 'rm -f "$dest.part"' EXIT
-          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
-          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
-          grep -q 'CREATE TABLE .document.' "$dest.part"
-          mv "$dest.part" "$dest"
-          echo "SQL snapshot complete"
-        env:
-        - name: HOME
-          value: /tmp
-        - name: MYSQL_PWD
-          valueFrom:
-            secretKeyRef:
-              name: ragflow-secrets
-              key: MYSQL_PASSWORD
-        - name: MYSQL_HOST
-          value: '{{ .Values.mysql.host }}'
-        - name: MYSQL_USER
-          value: '{{ .Values.mysql.username }}'
-        - name: MYSQL_DBNAME
-          value: '{{ .Values.mysql.databases.rag_flow }}'
-        - name: MYSQL_PORT
-          value: '{{ .Values.mysql.port }}'
-      - name: seal
-        image: docker.io/library/python:3.12-slim
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: runtime
-          mountPath: /cfg
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-        - name: logs
-          mountPath: /logs
-        - name: objects
-          mountPath: /next
-        - name: index
-          mountPath: /index
-        - name: es
-          mountPath: /old/es
-          readOnly: true
-        - name: minio
-          mountPath: /old/minio
-          readOnly: true
-        - name: infinity
-          mountPath: /old/infinity
-          readOnly: true
-        - name: redis
-          mountPath: /old/redis
-          readOnly: true
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 384Mi
-            cpu: '1'
-        command:
-        - python
-        - -I
-        - /cfg/migrate.py
-        - commit
-        env: []
-      - name: copy-objects
-        image: docker.io/library/python:3.12-slim
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: minio
-          mountPath: /previous
-          readOnly: true
-        - name: objects
-          mountPath: /next
-        - name: check
-          mountPath: /test
-          readOnly: true
-        - name: index
-          mountPath: /index
-          readOnly: true
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 256Mi
-            cpu: '1'
-        command:
-        - python
-        - -I
-        - -c
-        - |
-          if open('/test/plan').read()=='legacy':raise SystemExit(0)
-          from pathlib import Path
-          plan=Path('/test/plan').read_text()
-          if plan=='fresh':
-           Path('/next/store').mkdir(mode=0o700,exist_ok=True)
-          elif plan!='resume':
-           raise RuntimeError('Invalid startup plan')
-        env: []
-      - name: elastic
-        image: docker.io/beclab/elasticsearch-elasticsearch:8.11.3
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: index
-          mountPath: /usr/share/elasticsearch/data
-        resources:
-          requests:
-            memory: 1536Mi
-            cpu: 500m
-          limits:
-            memory: 3072Mi
-            cpu: '3'
-        env:
-        - name: ELASTIC_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: ragflow-secrets
-              key: ELASTIC_PASSWORD
-        - name: ES_JAVA_OPTS
-          value: -Xms1g -Xmx1g
-        - name: discovery.type
-          value: single-node
-        - name: xpack.security.enabled
-          value: 'true'
-        - name: xpack.security.http.ssl.enabled
-          value: 'false'
-        - name: xpack.security.transport.ssl.enabled
-          value: 'false'
-        - name: network.host
-          value: 127.0.0.1
-        - name: node.name
-          value: es01
-        restartPolicy: Always
-      - name: objects
-        image: docker.io/beclab/minio-minio:RELEASE.2023-12-20T01-00-02Z
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: objects
-          mountPath: /data
-        resources:
-          requests:
-            memory: 256Mi
-            cpu: 150m
-          limits:
-            memory: 1024Mi
-            cpu: '1'
-        command:
-        - minio
-        - server
-        - --address
-        - 127.0.0.1:9000
-        - /data/store
-        env:
-        - name: HOME
-          value: /tmp
-        - name: MINIO_ROOT_USER
-          value: rag_flow
-        - name: MINIO_ROOT_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: ragflow-secrets
-              key: MINIO_PASSWORD
-        restartPolicy: Always
       - name: bus
         image: docker.io/library/nats:2.14.2
         securityContext:
@@ -614,6 +240,286 @@ spec:
               name: ragflow-secrets
               key: REDIS_PASSWORD
         restartPolicy: Always
+      containers:
+      - name: preflight
+        image: docker.io/library/python:3.12-slim
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: runtime
+          mountPath: /cfg
+        - name: check
+          mountPath: /test
+        - name: vault
+          mountPath: /vault
+        - name: logs
+          mountPath: /logs
+        - name: objects
+          mountPath: /next
+        - name: index
+          mountPath: /index
+        - name: es
+          mountPath: /old/es
+          readOnly: true
+        - name: minio
+          mountPath: /old/minio
+          readOnly: true
+        - name: infinity
+          mountPath: /old/infinity
+          readOnly: true
+        - name: redis
+          mountPath: /old/redis
+          readOnly: true
+        resources:
+          requests:
+            memory: 64Mi
+            cpu: 100m
+          limits:
+            memory: 384Mi
+            cpu: '1'
+        command:
+        - sh
+        - -ec
+        - |-
+          set -eu
+          umask 077
+          if [ ! -d /test/planned ]; then
+          (
+          python -I /cfg/migrate.py plan
+          )
+          mkdir -p /test/planned
+          fi
+          until [ -d /test/sql-ready ]; do sleep 2; done
+          if [ ! -d /test/copied ]; then
+          (
+          if [ "$(cat /test/plan)" = legacy ];then
+           python -I /cfg/migrate.py snapshot
+          elif [ "$(cat /test/plan)" = fresh ];then
+           mkdir -p /next/store
+          fi
+          )
+          mkdir -p /test/copied
+          fi
+          until [ -d /test/checked ]; do sleep 2; done
+          if [ ! -d /test/storage-ready ]; then
+          (
+          python -I /cfg/migrate.py commit
+          )
+          mkdir -p /test/storage-ready
+          fi
+          exec sleep infinity
+        env: []
+      - name: backup-db
+        image: docker.io/library/mysql:8.0.42
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: check
+          mountPath: /test
+        - name: vault
+          mountPath: /vault
+          readOnly: false
+        resources:
+          requests:
+            memory: 64Mi
+            cpu: 100m
+          limits:
+            memory: 256Mi
+            cpu: '1'
+        command:
+        - sh
+        - -ec
+        - |-
+          set -eu
+          umask 077
+          until [ -d /test/planned ]; do sleep 2; done
+          if [ ! -d /test/sql-ready ]; then
+          (
+          set -eu
+          umask 077
+          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
+          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
+
+          [ "$(cat /test/plan)" = legacy ] || exit 0
+          test ! -d /vault/v0 || exit 0
+          dest=/vault/seed.sql
+          trap 'rm -f "$dest.part"' EXIT
+          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
+          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
+          grep -q 'CREATE TABLE .document.' "$dest.part"
+          mv "$dest.part" "$dest"
+          if [ "$dest" = /vault/seed.sql ];then sha256sum "$dest" >/test/seed.sha;fi
+          echo "SQL snapshot complete"
+          )
+          mkdir -p /test/sql-ready
+          fi
+          until [ -d /test/copied ]; do sleep 2; done
+          if [ ! -d /test/checked ]; then
+          (
+          set -eu
+          umask 077
+          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
+          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
+
+          [ "$(cat /test/plan)" = legacy ] || exit 0
+
+          dest=/vault/check.sql
+          trap 'rm -f "$dest.part"' EXIT
+          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
+          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
+          grep -q 'CREATE TABLE .document.' "$dest.part"
+          mv "$dest.part" "$dest"
+          if [ "$dest" = /vault/seed.sql ];then sha256sum "$dest" >/test/seed.sha;fi
+          echo "SQL snapshot complete"
+          )
+          mkdir -p /test/checked
+          fi
+          until [ -d /test/rc-ok ]; do sleep 2; done
+          if [ ! -d /test/go ]; then
+          (
+          set -eu
+          umask 077
+          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
+          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
+
+          case "$(cat /test/plan)" in legacy|checkpoint) ;; *) exit 0;; esac
+          counts >/test/after;test "$(cat /test/before)" = "$(cat /test/after)" || { echo "RC1 record count mismatch";exit 1; }
+          dest=/vault/rc1.sql
+          trap 'rm -f "$dest.part"' EXIT
+          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
+          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
+          grep -q 'CREATE TABLE .document.' "$dest.part"
+          mv "$dest.part" "$dest"
+          if [ "$dest" = /vault/seed.sql ];then sha256sum "$dest" >/test/seed.sha;fi
+          echo "SQL snapshot complete"
+          )
+          mkdir -p /test/go
+          fi
+          exec sleep infinity
+        env:
+        - name: HOME
+          value: /tmp
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: ragflow-secrets
+              key: MYSQL_PASSWORD
+        - name: MYSQL_HOST
+          value: '{{ .Values.mysql.host }}'
+        - name: MYSQL_USER
+          value: '{{ .Values.mysql.username }}'
+        - name: MYSQL_DBNAME
+          value: '{{ .Values.mysql.databases.rag_flow }}'
+        - name: MYSQL_PORT
+          value: '{{ .Values.mysql.port }}'
+      - name: elastic
+        image: docker.io/beclab/elasticsearch-elasticsearch:8.11.3
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: index
+          mountPath: /usr/share/elasticsearch/data
+        - name: check
+          mountPath: /test
+          readOnly: true
+        resources:
+          requests:
+            memory: 1536Mi
+            cpu: 500m
+          limits:
+            memory: 3072Mi
+            cpu: '3'
+        env:
+        - name: ELASTIC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflow-secrets
+              key: ELASTIC_PASSWORD
+        - name: ES_JAVA_OPTS
+          value: -Xms1g -Xmx1g
+        - name: discovery.type
+          value: single-node
+        - name: xpack.security.enabled
+          value: 'true'
+        - name: xpack.security.http.ssl.enabled
+          value: 'false'
+        - name: xpack.security.transport.ssl.enabled
+          value: 'false'
+        - name: network.host
+          value: 127.0.0.1
+        - name: node.name
+          value: es01
+        - name: path.data
+          value: /usr/share/elasticsearch/data/store
+        - name: cluster.routing.allocation.disk.watermark.low
+          value: 5gb
+        - name: cluster.routing.allocation.disk.watermark.high
+          value: 3gb
+        - name: cluster.routing.allocation.disk.watermark.flood_stage
+          value: 2gb
+        command:
+        - sh
+        - -ec
+        - |-
+          until [ -d /test/storage-ready ]; do sleep 2; done
+          exec /bin/tini -- /usr/local/bin/docker-entrypoint.sh eswrapper
+      - name: objects
+        image: docker.io/beclab/minio-minio:RELEASE.2023-12-20T01-00-02Z
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: objects
+          mountPath: /data
+        - name: check
+          mountPath: /test
+          readOnly: true
+        resources:
+          requests:
+            memory: 256Mi
+            cpu: 150m
+          limits:
+            memory: 1024Mi
+            cpu: '1'
+        command:
+        - sh
+        - -ec
+        - |-
+          until [ -d /test/storage-ready ]; do sleep 2; done
+          exec minio server --address 127.0.0.1:9000 /data/store
+        env:
+        - name: HOME
+          value: /tmp
+        - name: MINIO_ROOT_USER
+          value: rag_flow
+        - name: MINIO_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflow-secrets
+              key: MINIO_PASSWORD
       - name: bridge
         image: docker.io/infiniflow/ragflow:v1.0.0-rc1
         securityContext:
@@ -642,36 +548,53 @@ spec:
           subPath: rc.conf
         resources:
           requests:
-            memory: 1024Mi
-            cpu: 600m
+            cpu: 100m
+            memory: 256Mi
           limits:
-            memory: 5120Mi
+            memory: 3072Mi
             cpu: '3'
         command:
         - bash
         - -ec
         - |-
           set -eu
+          umask 077
+          until [ -d /test/storage-ready ]; do sleep 2; done
+          if [ ! -d /test/rc-ok ]; then
+          (
+          set -eu
           [ "$(cat /test/plan)" = legacy ] || exit 0
-          mkdir /ragflow/logs/.rc-started || { echo "Bridge interrupted. Restore checkpoint before retry"; exit 1; }
+          test ! -f /ragflow/logs/.rc-started/ok || exit 0
           umask 077
           cp /cfg/rc.template /ragflow/conf/service_conf.yaml.template
           for i in $(seq 1 120); do if (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null;then break;fi;sleep 2;done
           sleep 6
+          mkdir /ragflow/logs/.rc-started || { echo "RC1 interrupted. Restore vault/v0 per recovery guide. Do not uninstall."; exit 1; }
           log=/ragflow/logs/.rc-started/progress
-          ./entrypoint-go.sh --enable-adminserver >"$log" 2>&1 &
+          setsid ./entrypoint-go.sh --enable-adminserver --disable-datasync --disable-taskexecutor >"$log" 2>&1 &
           pid=$!
           for i in $(seq 1 450);do
            kill -0 "$pid" || { echo "RC1 exited before validation";exit 1; }
            if grep -q 'Database migrations completed' "$log" && grep -q 'Conversation history migration completed' "$log" && curl -fs --max-time 4 http://127.0.0.1:9380/api/v1/system/healthz | grep -q '"status":"ok"' && (echo >/dev/tcp/127.0.0.1/9381) 2>/dev/null;then
             echo "RC1 migrations, admin and health verified"
-            sleep 4
+            nginx -s quit || true
+            kill -TERM -- "-$pid" || true
+            sleep 3
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            for port in 9380 9381; do
+             if (echo >/dev/tcp/127.0.0.1/$port) 2>/dev/null;then echo "RC1 still listening";exit 1;fi
+            done
+            touch /ragflow/logs/.rc-started/ok
             exit 0
            fi
            sleep 2
           done
           echo "RC1 validation timed out. Restore the verified checkpoint."
           exit 1
+          )
+          mkdir -p /test/rc-ok
+          fi
+          exec sleep infinity
         env:
         - name: HOME
           value: /tmp
@@ -737,64 +660,6 @@ spec:
           value: {{ $embeddingBatchSize | quote }}
         - name: TOKENIZER_EMBEDDING_BATCH_SIZE
           value: {{ $embeddingBatchSize | quote }}
-      - name: checkpoint
-        image: docker.io/library/mysql:8.0.42
-        securityContext:
-          runAsUser: 1000
-          runAsGroup: 1000
-          runAsNonRoot: true
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-        volumeMounts:
-        - name: check
-          mountPath: /test
-        - name: vault
-          mountPath: /vault
-          readOnly: false
-        resources:
-          requests:
-            memory: 64Mi
-            cpu: 100m
-          limits:
-            memory: 256Mi
-            cpu: '1'
-        command:
-        - sh
-        - -ec
-        - |
-          set -eu
-          umask 077
-          db(){ mysql --connect-timeout=10 -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" -N -e "$1"; }
-          counts(){ db 'SELECT (SELECT COUNT(*) FROM knowledgebase),(SELECT COUNT(*) FROM document),(SELECT COUNT(*) FROM conversation),(SELECT COUNT(*) FROM user)'; }
-
-          [ "$(cat /test/plan)" = legacy ] || exit 0
-          counts >/test/after;test "$(cat /test/before)" = "$(cat /test/after)" || { echo "RC1 record count mismatch";exit 1; }
-          dest=/vault/rc1.sql
-          trap 'rm -f "$dest.part"' EXIT
-          mysqldump --single-transaction --no-tablespaces --set-gtid-purged=OFF --hex-blob --skip-comments --skip-dump-date -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" "$MYSQL_DBNAME" >"$dest.part"
-          grep -q 'CREATE TABLE .knowledgebase.' "$dest.part"
-          grep -q 'CREATE TABLE .document.' "$dest.part"
-          mv "$dest.part" "$dest"
-          echo "SQL snapshot complete"
-        env:
-        - name: HOME
-          value: /tmp
-        - name: MYSQL_PWD
-          valueFrom:
-            secretKeyRef:
-              name: ragflow-secrets
-              key: MYSQL_PASSWORD
-        - name: MYSQL_HOST
-          value: '{{ .Values.mysql.host }}'
-        - name: MYSQL_USER
-          value: '{{ .Values.mysql.username }}'
-        - name: MYSQL_DBNAME
-          value: '{{ .Values.mysql.databases.rag_flow }}'
-        - name: MYSQL_PORT
-          value: '{{ .Values.mysql.port }}'
-      containers:
       - name: engine
         image: docker.io/infiniflow/ragflow:v1.1.0
         securityContext:
@@ -819,6 +684,9 @@ spec:
           readOnly: true
         - name: nglog
           mountPath: /var/log/nginx
+        - name: check
+          mountPath: /test
+          readOnly: true
         resources:
           requests:
             memory: 1024Mi
@@ -829,7 +697,26 @@ spec:
         command:
         - bash
         - -ec
-        - until (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null; do sleep 2; done; sleep 5; if ! test -f /ragflow/logs/.start-final/ready; then mkdir /ragflow/logs/.start-final || { echo "Migration interrupted. Verify logs and restore checkpoint before retrying."; exit 1; }; fi; umask 077; exec > >(tee -a /ragflow/logs/launch-final.log) 2>&1; exec ./entrypoint.sh
+        - |-
+          until [ -d /test/go ]; do sleep 2; done
+          set -eu
+          umask 077
+          until (echo >/dev/tcp/127.0.0.1/9200) 2>/dev/null; do sleep 2; done
+          sleep 5
+          state=/ragflow/logs/.start-final
+          plan=$(cat /test/plan)
+          if [ "$plan" = fresh ]; then
+           mkdir -p "$state"
+          elif [ ! -f "$state/ready" ] && ! mkdir "$state" 2>/dev/null; then
+           if ! grep -q 'ragflow_standalone.*Database migrations completed' "$state/launch.log";then
+            echo "Interrupted final migration. Preserve vault/v0 and restore per recovery guide. Do not uninstall."
+            exit 1
+           fi
+          fi
+          if [ ! -f "$state/ready" ];then
+           exec > >(tee -a "$state/launch.log") 2>&1
+          fi
+          exec ./entrypoint.sh
         env:
         - name: HOME
           value: /tmp
