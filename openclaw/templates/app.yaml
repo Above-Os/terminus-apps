@@ -347,6 +347,7 @@ spec:
           requests: {cpu: 50m, memory: 64Mi}
           limits: {cpu: '2', memory: 768Mi}
         volumeMounts:
+        - {name: transfer, mountPath: /kit, readOnly: true}
         - {name: transfer, mountPath: /entry/request.py, subPath: request.py, readOnly: true}
         - {name: legacy, mountPath: /legacy, readOnly: true}
         - {name: trust, mountPath: /trust}
@@ -373,7 +374,7 @@ spec:
         args:
         - |
           umask 077
-          python3 -I -B /migration/validate.py
+          python3 -I -B /check/validate.py
           # Sync only Olares-managed endpoints. Never recreate a user profile.
           exec python3 -I -B - <<'PY'
           import json, os, re, tempfile
@@ -424,6 +425,7 @@ spec:
           requests: {cpu: 500m, memory: 1408Mi}
           limits: {cpu: '4', memory: 4Gi}
         volumeMounts:
+        - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
         - {name: migration, mountPath: /migration, readOnly: true}
         - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
         - {name: inbox, mountPath: /inbox}
@@ -573,6 +575,27 @@ apiVersion: v1
 kind: ConfigMap
 metadata: {name: sandbox-transfer, namespace: "{{ .Release.Namespace }}"}
 data:
+  README.md: |
+    仅支持 clawdbot → openclaw，仅在用户明确授权后操作。不要安装 Skill。
+    在 Lares 用 bash 执行下方完整代码块，超时设为 1200000 毫秒。默认迁移或重试，回退只把最后一行参数中的 migrate 换成 rollback，查询则改为 status。仅用户明确要求只暂存时在 --confirm 后追加 --stage-only。
+    密钥及数据不得输出。必须用 Olares 市场应用详情中的独立 SHA256 校验下载的脚本，失败即停止，不得跳过校验。
+    ```bash
+    set -eu
+    d=$(mktemp -d)
+    trap 'rm -f "$d/tool.py"; rmdir "$d"' EXIT
+    source=$(olares-cli market status openclaw -a -o json | python3 -IB -c 'import json,sys;print(json.load(sys.stdin)["source"])')
+    case "$source" in market.olares|market.test|upload) ;; *) exit 1 ;; esac
+    sum=$(olares-cli market get openclaw -s "$source" -o json | grep -oE 'MIGRATION_SHA256=[0-9a-f]{64}' | sort -u | cut -d= -f2)
+    test "${#sum}" = 64
+    olares-cli files cat drive/Data/openclaw/migration/migrate.py > "$d/tool.py"
+    echo "$sum  $d/tool.py" | sha256sum -c -
+    python3 -IB "$d/tool.py" openclaw migrate --confirm
+    ```
+    IMPORTED 表示迁移成功，unchanged 表示未重复导入，ROLLED_BACK 表示已回退。旧版保持停止，导入不合并历史。只报告实际结果，不要额外启停应用。
+  migrate.py: |
+{{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
+  validate.py: |
+{{ .Files.Get "migration/validate.py" | indent 4 }}
   request.py: |
     """Offline receive hook. Only a completed, explicitly requested snapshot may replace live."""
     import json
@@ -624,6 +647,8 @@ data:
         box, live, previous = boot.inbox, boot.live, boot.previous
         # Advertise the protocol only to user-authorized Files clients.
         boot.atomic(box / "import-v1", app, 0o640)
+        for name in ("README.md", "migrate.py"):
+            boot.atomic(box / name, (Path("/kit") / name).read_text(), 0o640)
         request = box / "import.request"
         if not request.exists() or (live.exists() and previous.exists()) or boot.archive.exists():
             os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py", "receive", app])
