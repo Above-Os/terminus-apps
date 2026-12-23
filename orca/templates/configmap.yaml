@@ -1,0 +1,307 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orca-bridge
+  namespace: {{ .Release.Namespace }}
+data:
+  server.mjs: |
+    import {createGzip} from "node:zlib";
+    import {installOlares,checkLogin} from "./olares.mjs";
+    import http from "node:http";
+    import net from "node:net";
+    import fs from "node:fs";
+    import {extname,resolve} from "node:path";
+    import {spawn,execFile} from "node:child_process";
+    import {promisify} from "node:util";
+    const run=promisify(execFile);
+    if(process.getuid()!==1000) throw Error("Requires uid 1000");
+    process.umask(0o077);
+    const {HOME,ROUTER,OWNER,ZONE}=process.env;
+    const local=ZONE==="localhost";
+    if(!OWNER||!ZONE||!ROUTER) throw Error("Missing Olares identity");
+    const model="default-chat";
+    for(const name of ["workspace",".config/opencode",".codex",".claude",".local/bin"]) fs.mkdirSync(HOME+"/"+name,{recursive:true});
+    function seed(file,data){
+     try {fs.writeFileSync(HOME+"/"+file,data,{flag:"wx",mode:0o600})}catch(e){if(e.code!=="EEXIST")throw e}
+    }
+    seed(".profile",'export PATH="$HOME/.local/bin:/opt/orca/bin:$PATH"\n');
+    seed(".config/opencode/opencode.json",JSON.stringify({model:"olares/"+model,small_model:"olares/"+model,autoupdate:false,provider:{olares:{npm:"@ai-sdk/openai-compatible",name:"Olares Router",options:{baseURL:ROUTER,apiKey:"olares"},models:{[model]:{name:"Olares Default Chat",tool_call:true}}}}},null,2));
+    seed(".codex/config.toml",'model_provider = "olares"\nmodel = "default-chat"\n[model_providers.olares]\nname = "Olares Router"\nbase_url = "'+ROUTER+'"\nwire_api = "responses"\nrequires_openai_auth = false\n');
+    seed(".claude/settings.json",JSON.stringify({env:{ANTHROPIC_BASE_URL:ROUTER.replace(/\/v1$/,""),ANTHROPIC_AUTH_TOKEN:"olares",ANTHROPIC_MODEL:model,ANTHROPIC_DEFAULT_OPUS_MODEL:model,ANTHROPIC_DEFAULT_SONNET_MODEL:model,ANTHROPIC_DEFAULT_HAIKU_MODEL:model,DISABLE_AUTOUPDATER:"1"}},null,2));
+    const tools=HOME+"/.local/orca-agents-0.180.0-2.1.357";
+    const bins=tools+"/node_modules";
+    process.env.PATH=HOME+"/.local/bin:"+process.env.PATH;
+    installOlares().catch(e=>console.error("Olares tools setup failed",e.code||e.name));
+    async function installAgent(pkg,name,target,prefix=tools){
+     const dest=HOME+"/.local/bin/"+name;
+     if(fs.existsSync(dest))return;
+     try{
+      if(!fs.existsSync(target))await run("npm",["install","--prefix",prefix,"--ignore-scripts","--no-fund","--no-audit","--fetch-retries=3",pkg],{timeout:900000});
+      fs.accessSync(target,fs.constants.X_OK);
+      fs.symlinkSync(target,dest);
+      console.log(name,"installed");
+     }catch(e){console.error(name,"installation failed",e.code)}
+    }
+    async function agents(){
+     await installAgent("@openai/codex@0.180.0","codex",bins+"/.bin/codex");
+     await installAgent("@anthropic-ai/claude-code@2.1.357","claude",bins+"/@anthropic-ai/claude-code-linux-x64/claude");
+    }
+    agents();
+    // Keep the modern app-server. Terminal users have a separate workspace-write CLI on kernels without user namespaces.
+    const landlock=HOME+"/.local/orca-landlock-0.110";
+    installAgent("@openai/codex@0.110.0","codex-landlock",landlock+"/node_modules/.bin/codex",landlock);
+    const cli="/opt/orca/bin/orca-ide";
+    const runtime=spawn(cli,["serve","--bind","127.0.0.1","--port","6768","--no-pairing","--refuse-public"],{cwd:HOME+"/workspace",stdio:["ignore","ignore","inherit"]});
+    runtime.once("exit",code=>process.exit(code??1));
+    for(const sig of ["SIGINT","SIGTERM"]) process.on(sig,()=>runtime.kill(sig));
+    const types={".html":"text/html; charset=utf-8",".js":"text/javascript",".mjs":"text/javascript",".css":"text/css",".json":"application/json",".wasm":"application/wasm",".svg":"image/svg+xml",".webp":"image/webp",".woff":"font/woff",".woff2":"font/woff2",".png":"image/png",".ttf":"font/ttf",".jpg":"image/jpeg"};
+    const root="/opt/web";
+    const html=fs.readFileSync(root+"/web-index.html","utf8").replace('<div id="root"></div>','<div id="root"><div role="status" style="display:grid;place-items:center;min-height:90vh;font:16px system-ui;color:#617086">Orca · 正在连接工作区…</div></div>').replace(/<script type="module" crossorigin src="([^"]+)"><\/script>/,'<link rel="modulepreload" href="$1"><script type="module" src="/start.mjs?v=012" data-app="$1"></script>');
+    if(!html.includes("data-app="))throw Error("Web entry changed");
+    function authorized(req){
+     const h=req.headers;
+     if(local)return h.host==="127.0.0.1:14173" && h.origin==="http://127.0.0.1:14173";
+     return h["x-bfl-user"]===OWNER && h.origin==="https://"+h.host && h.host?.endsWith("."+ZONE);
+    }
+    let busy=false;
+    const server=http.createServer(async(req,res)=>{
+     res.setHeader("Cache-Control","no-store");
+     res.setHeader("Referrer-Policy","no-referrer");
+     res.setHeader("X-Content-Type-Options","nosniff");
+     const end=(status,body="")=>{res.writeHead(status);res.end(body)};
+     const path=req.url.split("?")[0];
+     if(path==="/healthz"){
+      const s=net.connect(6768,"127.0.0.1",()=>{s.destroy();end(200,"OK")});s.on("error",()=>end(503));return
+     }
+     if(path==="/cli-login-hint"){
+      if(req.method!=="POST"||req.headers["x-orca-hint"]!=="1"||!authorized(req))return end(403);
+      try{
+       const hint=await checkLogin(HOME,OWNER,ZONE);
+       if(!hint)return end(204);
+       res.setHeader("Content-Type","application/json");
+       return end(200,JSON.stringify(hint));
+      }catch{return end(503)}
+     }
+     if(path==="/pair"){
+      if(req.method!=="POST"||req.headers["x-orca-pair"]!=="1"||!authorized(req))return end(403);
+      if(busy)return end(429);
+      busy=true;
+      try{
+       const {stdout}=await run(cli,["pair","--address","127.0.0.1","--json"],{timeout:12000});
+       const code=stdout.match(/orca:\/\/pair\?code=([^"\s]+)/)?.[1];
+       if(!code)throw Error("offer");
+       const offer=JSON.parse(Buffer.from(decodeURIComponent(code),"base64url").toString());
+       if(!offer.deviceToken||offer.scope!=="runtime")throw Error("scope");
+       offer.endpoint=(local?"ws://":"wss://")+req.headers.host+"/runtime";
+       end(200,Buffer.from(JSON.stringify(offer)).toString("base64url"));
+      }catch(e){console.error("Pair unavailable",e.code??e.name);end(503)}finally{busy=false}
+      return
+     }
+     if(!["GET","HEAD"].includes(req.method))return end(405);
+     if(path==="/"||path==="/web-index.html"||path==="/reconnect"){res.setHeader("Content-Type",types[".html"]);return end(200,html)}
+     const file=path==="/start.mjs"?"/opt/bridge/start.mjs":resolve(root,"."+path);
+     if(file!=="/opt/bridge/start.mjs"&&!file.startsWith(root+"/"))return end(404);
+     const stat=fs.statSync(file,{throwIfNoEntry:false});
+     if(!stat?.isFile())return end(404);
+     res.setHeader("Content-Type",types[extname(file)]||"application/octet-stream");
+     const compress=stat.size>1400 && /\.(?:m?js|css|json|svg|wasm)$/.test(file) && /\bgzip\b/.test(req.headers["accept-encoding"]||"");
+     res.setHeader("Vary","Accept-Encoding");
+     if(compress)res.setHeader("Content-Encoding","gzip");
+     else res.setHeader("Content-Length",stat.size);
+     if(path.startsWith("/assets/"))res.setHeader("Cache-Control","private, max-age=31536000, immutable");
+     if(req.method==="HEAD")return res.end();
+     const stream=fs.createReadStream(file).on("error",()=>res.destroy());
+     res.on("close",()=>stream.destroy());
+     if(compress)stream.pipe(createGzip({level:4})).on("error",()=>res.destroy()).pipe(res);
+     else stream.pipe(res);
+    });
+    server.on("upgrade",(req,s,head)=>{
+     if(req.url.split("?")[0]!=="/runtime"||!authorized(req)||req.headers.upgrade?.toLowerCase()!=="websocket")return s.destroy();
+     const upstream=net.connect(6768,"127.0.0.1",()=>{
+      upstream.write("GET /"+req.url.slice(8)+" HTTP/1.1\r\nHost: 127.0.0.1:6768\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: "+req.headers["sec-websocket-key"]+"\r\n\r\n");
+      if(head.length)upstream.write(head);
+      s.pipe(upstream).pipe(s);
+     });
+     for(const [a,b] of [[upstream,s],[s,upstream]]){a.on("error",()=>b.destroy());a.on("close",()=>b.destroy())}
+    });
+    server.listen(8080,"0.0.0.0");
+  start.mjs: |
+    function fixBrand(){
+     for(const el of document.querySelectorAll('img[alt^="Orca "],img[alt^="Orca标"],img[class*="size-12"]')){
+      if(el.dataset.brand || !(el.alt?.startsWith("Orca ") || el.parentElement?.nextElementSibling?.textContent==="ORCA"))continue;
+      if(!el.classList.contains("size-12") || !el.parentElement?.classList.contains("size-20"))continue;
+      const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg"),path=document.createElementNS(ns,"path");
+      svg.setAttribute("viewBox","6.666667 70.666669 318.60232 202.66667");
+      svg.setAttribute("role","img");
+      svg.setAttribute("aria-label",el.alt);
+      svg.setAttribute("class",el.className);
+      path.setAttribute("fill","white");
+      path.setAttribute("d","m 177.81311,248.33334 c 23.82304,-41.29793 40.54045,-66.84626 49.51207,-75.66667 6.81685,-6.70196 10.07373,-8.7374 20.07265,-12.54475 34.57822,-13.16655 61.04674,-26.78733 72.37222,-37.24295 9.62924,-8.88966 9.34286,-9.01142 -23.43671,-9.964 -35.71756,-1.03796 -43.72989,0.42119 -62.17546,11.323 -16.72118,9.88265 -34.20103,30.11225 -42.74704,49.47157 -2.57353,5.82985 -14.81294,44.3056 -27.96399,87.90747 -2.86036,9.48343 -3.02466,11.71633 -0.86213,11.71633 0.44382,0 7.29659,-11.25 15.22839,-25 z m -65.14644,-8.32267 C 120,239.3326 130.5,237.50979 136,235.95998 c 5.5,-1.5498 12.25,-3.13783 15,-3.52895 2.75,-0.39111 5,-0.95485 5,-1.25275 0,-0.29789 2.15135,-7.58487 4.78078,-16.19328 8.49209,-27.80201 12.21334,-40.41629 21.13747,-71.65166 4.81891,-16.86667 11.23502,-39.185 14.25802,-49.596301 5.12803,-17.66103 5.74763,-23.07037 2.64253,-23.07037 -1.84887,0 -4.07048,6.908293 -16.72243,52.000001 -21.78975,77.65896 -20.80806,74.74393 -26.84794,79.72251 -7.5925,6.25838 -25.03916,14.82524 -36.10856,17.73044 -17.0947,4.48656 -33.410599,3.86724 -53.116765,-2.01622 -18.569242,-5.54403 -23.142662,-5.80284 -33.639754,-1.9037 -5.875424,2.18242 -9.864152,5.04363 -16.716684,11.99127 -4.95,5.0187 -9.0000001,10.02884 -9.0000001,11.13364 0,1.75174 5.9276921,2.00299 46.3333351,1.96383 25.483334,-0.0247 52.333338,-0.59969 59.666668,-1.27777 z M 252.69513,104.63708 c 12.18267,-3.48651 15.77304,-7.895503 9.63821,-11.835773 -10.19296,-6.546726 -36.19849,-1.77301 -41.19436,7.561863 -1.2556,2.3461 -0.98698,3.2037 1.68353,5.375 2.69471,2.19098 4.59991,2.47691 12.53928,1.88189 5.14899,-0.3859 12.94899,-1.72824 17.33334,-2.98298 z");
+      svg.appendChild(path);
+      el.dataset.brand="true";
+      el.style.display="none";
+      el.after(svg);
+     }
+    }
+    const brandObserver=new MutationObserver(items=>{
+     if(items.some(item=>Array.from(item.addedNodes).some(n=>n.nodeType===1 && (n.tagName==="IMG" || n.querySelector("img")))))fixBrand();
+    });
+    brandObserver.observe(document.body,{childList:true,subtree:true});
+    const app=document.querySelector("script[data-app]").dataset.app;
+    async function start(){
+     if(!localStorage.getItem("orca.web.runtimeEnvironment.v1")||location.pathname==="/reconnect"){
+       const r=await fetch("/pair",{method:"POST",headers:{"X-Orca-Pair":"1"},cache:"no-store"});
+       if(!r.ok)throw Error(String(r.status));
+       history.replaceState(null,"","/#pairing="+encodeURIComponent(await r.text()));
+     }
+     await import(app);
+     loginGuide().catch(()=>{});
+    }
+    async function loginGuide(){
+     let card, timer, pending=false, failures=0;
+     const key="orca.cli.later.v1";
+     if(sessionStorage.getItem(key))return;
+     function stop(){
+      clearTimeout(timer);
+      window.removeEventListener("focus",check);
+      card?.remove();
+     }
+     function show(id){
+      card=document.createElement("aside");
+      card.setAttribute("aria-label","Olares CLI 登录引导");
+      card.style.cssText="position:fixed;z-index:1000;right:14px;bottom:36px;max-width:calc(100vw - 28px)";
+      const shadow=card.attachShadow({mode:"open"});
+      shadow.innerHTML=`<style>
+       section{font:14px/1.55 system-ui,sans-serif;width:354px;max-width:100%;box-sizing:border-box;border:1px solid #d6dfeb;background:#fff;color:#19273a;border-radius:14px;padding:17px;box-shadow:0 8px 30px #081d3920}
+       strong{font-size:16px} p{margin:7px 0;color:#526177}
+       code{display:block;overflow-wrap:anywhere;user-select:all;background:#f1f5fa;padding:10px;border-radius:7px;font:13px/1.5 monospace}
+       footer{display:flex;justify-content:flex-end;gap:6px;margin-top:14px}
+       button{border:0;background:transparent;color:inherit;cursor:pointer;padding:7px 11px;font:inherit;border-radius:7px}
+       button:hover{background:#e9eff9} #copy,#mini{background:#235bc9;color:white} #copy:hover,#mini:hover{background:#16469e}
+       [hidden]{display:none}
+       @media(prefers-color-scheme:dark){section{background:#20252d;color:#eef3ff;border-color:#414b59}p{color:#c2cede}code,button:hover{background:#303a48}}
+      </style><section>
+       <strong>登录 Olares CLI</strong>
+       <p>要在 Orca 中管理应用或集群，请在工作区终端粘贴以下命令并按回车，按提示输入密码。</p>
+       <code></code>
+       <p>登录后，工作区内的编程助手也能使用你的 CLI 权限。仅制作 Chart 可以跳过。</p>
+       <footer><button id="later">稍后再说</button><button id="copy">复制登录命令</button></footer>
+      </section><button id="mini" hidden>已复制 · 查看登录步骤</button>`;
+      const el=s=>shadow.querySelector(s);
+      const command="olares-cli profile login --olares-id "+id;
+      el("code").textContent=command;
+      el("#later").onclick=()=>{stop();sessionStorage.setItem(key,"1")};
+      el("#copy").onclick=async()=>{
+       try{
+        await navigator.clipboard.writeText(command);
+        el("section").hidden=true;el("#mini").hidden=false;
+       }catch{el("#copy").textContent="请手动复制上方命令"}
+      };
+      el("#mini").onclick=()=>{el("section").hidden=false;el("#mini").hidden=true};
+      document.body.append(card);
+     }
+     async function check(){
+      if(pending)return;
+      clearTimeout(timer);
+      pending=true;
+      try{
+       if(!document.hidden){
+        const r=await fetch("/cli-login-hint",{method:"POST",headers:{"X-Orca-Hint":"1"},cache:"no-store"});
+        if(r.status===204)return stop();
+        if(!r.ok)throw Error();
+        const {id}=await r.json();
+        if(!card)show(id);
+        failures=0;
+       }
+      }catch{if(++failures>30)return stop()}
+      finally{pending=false}
+      timer=setTimeout(check,card?10000:5000);
+     }
+     window.addEventListener("focus",check);
+     await check();
+    }
+    start().catch(e=>{
+     document.body.textContent="Orca 暂时无法连接 ("+e.message+")  ";
+     const retry=document.createElement("button");
+     retry.textContent="重新连接";
+     retry.onclick=()=>location.reload();
+     document.body.append(retry);
+    });
+  olares.mjs: |
+    import fs from "node:fs";
+    import {createHash} from "node:crypto";
+    import {execFile} from "node:child_process";
+    import {promisify} from "node:util";
+
+    const run = promisify(execFile);
+    export function loginHint(owner,zone,output) {
+      const labels=zone.toLowerCase().split(".");
+      if (labels.length<3 || labels.some(x=>! /^(?!-)[a-z0-9-]{1,63}(?<!-)$/.test(x)) ||
+          labels.shift()!==owner) return null;
+      const id=owner+"@"+labels.join(".");
+      if (/^no profiles configured\./im.test(output)) return {id};
+      if (!/NAME\s+OLARES-ID\s+STATUS/i.test(output)) return null;
+      const rows=output.split(/\r?\n/).filter(line=>line.includes("@"));
+      if (!rows.length) return null;
+      for (const row of rows) {
+        const fields=row.trim().split(/\s+/);
+        const index=fields.findLastIndex(s=>s.includes("@"));
+        if (fields[index].toLowerCase()===id || fields[0]==="*") {
+          if (!["never","invalidated"].includes(fields[index+1])) return null;
+        }
+      }
+      return {id};
+    }
+
+    export async function checkLogin(home,owner,zone) {
+      const {stdout,stderr}=await run(home+"/.local/bin/olares-cli",["profile","list"],{timeout:5000});
+      return loginHint(owner,zone,stdout+"\n"+stderr);
+    }
+    const version = "1.12.7-cli.10";
+    const digest = "490836839867ca5e812f763bb1202e40fee06c1edf6f2cee3ef986025eac09be";
+
+    function link(source, target) {
+      try { fs.symlinkSync(source, target); }
+      catch (err) {
+        if (err.code !== "EEXIST") throw err;
+        if (!fs.lstatSync(target).isSymbolicLink() || fs.readlinkSync(target) !== source)
+          console.warn("Olares tools: preserving existing entry", target);
+      }
+    }
+
+    export async function installOlares() {
+      const home = process.env.HOME;
+      if (process.getuid() !== 1000 || home !== "/home/node" || process.arch !== "x64")
+        throw new Error("Unexpected Olares tools runtime");
+      const base = home + "/.local/share/orca-olares";
+      const dir = base + "/" + version;
+      fs.mkdirSync(base, {recursive:true});
+      if (!fs.existsSync(dir)) {
+        const tmp = fs.mkdtempSync(base + "/stage-");
+        try {
+          const archive = tmp + "/cli.tgz";
+          await run("curl", ["-q","-fsSL","--proto","=https","--retry","5","--retry-all-errors",
+            "--connect-timeout","15","--max-time","120","--retry-max-time","300",
+            "-o",archive,"https://cdn.olares.com/olares-cli-v"+version+"_linux_amd64.tar.gz"]);
+          if (createHash("sha256").update(fs.readFileSync(archive)).digest("hex") !== digest)
+            throw Object.assign(new Error("CLI checksum mismatch"), {code:"CHECKSUM"});
+          await run("tar", ["-xzf",archive,"-C",tmp,"olares-cli"]);
+          fs.unlinkSync(archive);
+          fs.chmodSync(tmp+"/olares-cli",0o755);
+          // Keep the bundled installer away from user-managed skill directories.
+          await run(tmp+"/olares-cli", ["skills","install"], {env:{HOME:tmp,PATH:process.env.PATH}});
+          fs.renameSync(tmp,dir);
+        } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+      }
+      const skills = dir + "/.agents/skills";
+      const names = fs.readdirSync(skills).filter(n=>n.startsWith("olares-") && fs.existsSync(skills+"/"+n+"/SKILL.md"));
+      if (!names.includes("olares-chart")) throw new Error("Olares skills unavailable");
+      fs.mkdirSync(home+"/.local/bin",{recursive:true});
+      link(dir+"/olares-cli",home+"/.local/bin/olares-cli");
+      for (const folder of [".agents",".codex",".claude",".config/opencode"]) {
+        const target = home+"/"+folder+"/skills";
+        fs.mkdirSync(target,{recursive:true});
+        for (const name of names) link(skills+"/"+name,target+"/"+name);
+      }
+      console.log("Olares tools ready",version,names.length,"skills");
+    }
