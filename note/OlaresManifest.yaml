@@ -7,19 +7,21 @@ metadata:
   title: Note
   description: Local meeting transcripts with speaker identities, glossary and AI minutes, with its own accounts
   icon: https://app.cdn.olares.com/appstore/note/icon.png
-  version: 0.7.1
+  version: 0.7.2
   categories:
   - workspace  
 
 spec:
-  versionName: "0.7.1"
+  versionName: "0.7.2"
   runAsUser: true
   upgradeDescription: |
-    - Note 0.7.1 — You can now highlight passages in a transcript, copy transcripts or meeting minutes, and generate visual summaries. You can also resize the meeting panes, track progress by stage, and manage multiple meetings at once in the library and trash.
+    - Note 0.7.2 — Update speaker labels while keeping the transcript, timestamps and manual edits, or choose to resegment and transcribe the recording again.
+    - Translate only missing or edited passages, or retranslate the entire transcript. You can still view earlier versions of the meeting minutes after regenerating them.
+    - Note again uses Qwen3-ASR 1.7B for transcription and Nemotron 3 to distinguish speakers. Fixed an issue where using hotwords could leave the transcript empty or insert prompt text.
   fullDescription: |
     Note turns recordings into local, verifiable transcripts: who spoke, when each word was said, and which source passage supports an action item. Personal and project glossaries keep important names consistent.
 
-    Speech recognition with diarization (MOSS-Transcribe-Diarize), forced alignment, voice activity detection and speaker embeddings run inside Note. Translation and minutes go through Olares Router to models installed on this Olares — nothing is sent to a third party.
+    Speech recognition (Qwen3-ASR 1.7B), speaker diarization (Nemotron 3), forced alignment, voice activity detection and speaker embeddings run inside Note. Translation and minutes go through Olares Router to models installed on this Olares — nothing is sent to a third party.
 
     **Key features**
 
@@ -33,7 +35,7 @@ spec:
     - Keep Note's own accounts: the owner adds admins and members, each with their own password and optional two-factor sign-in.
     - Create personal API keys for restricted external audio uploads and progress checks.
 
-    This app needs Olares 1.12.9 or later on amd64, Router running, and an NVIDIA GPU with 16Gi of free GPU memory or an Intel Arc discrete GPU. Translation needs a dedicated translation model and minutes need a chat model; both are optional. Each Olares user installs their own copy, and people without an Olares account can use it with an account from its owner. Importing from Files and the in-cluster agent API are not available.
+    This app needs Olares 1.12.9 or later on amd64, Router running, and an NVIDIA GPU or an Intel Arc discrete GPU. Translation needs a dedicated translation model and minutes need a chat model; both are optional. Each Olares user installs their own copy, and people without an Olares account can use it with an account from its owner. Importing from Files and the in-cluster agent API are not available.
   developer: Olares
   submitter: Olares
   locale:
@@ -91,18 +93,15 @@ middleware:
     databases:
       - name: note
         distributed: false
-# Every workload of the chart. moss and aligner are the GPU consumers, their
-# engine containers given a GPU in the mode chosen at install. A consumer's
-# modes carry the resources of the whole application, as spec carries none:
-# moss's those of note, vad and embed too, each workload's engine plus its
-# Model Console (llm-init, 200m/256Mi requested, 1/4Gi limited).
+# The ASR envelope also covers the app, VAD and embeddings. Each model
+# includes its own Model Console (200m/256Mi requested, 1 CPU/4Gi limited).
 workloadOptions:
   note:
     replicas: 1
     allow:
       - type: device.bluetooth
         containers: [note]
-  moss:
+  asr:
     replicas: 1
     accelerator:
       containers: [engine]
@@ -110,22 +109,44 @@ workloadOptions:
         - mode: nvidia
           requiredCpu: 2000m
           limitedCpu: "17"
-          requiredMemory: 7424Mi
-          limitedMemory: 46Gi
+          requiredMemory: 6400Mi
+          limitedMemory: 38Gi
           requiredDisk: 2Gi
           limitedDisk: 300Gi
-          requiredGPUMemory: 16Gi
-          limitedGPUMemory: 16Gi
-        # Intel Arc only: integrated graphics cannot run MOSS.
+          requiredGPUMemory: 12Gi
+          limitedGPUMemory: 12Gi
         - mode: intel-gpu
           requiredCpu: 2000m
           limitedCpu: "17"
-          requiredMemory: 7424Mi
-          limitedMemory: 46Gi
+          requiredMemory: 6400Mi
+          limitedMemory: 38Gi
           requiredDisk: 2Gi
           limitedDisk: 300Gi
-          requiredGPUMemory: 16Gi
-          limitedGPUMemory: 16Gi
+          requiredGPUMemory: 5Gi
+          limitedGPUMemory: 5Gi
+  nemotron:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 1200m
+          limitedCpu: "4"
+          requiredMemory: 3328Mi
+          limitedMemory: 10Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 2Gi
+          limitedGPUMemory: 2Gi
+        - mode: intel-gpu
+          requiredCpu: 1200m
+          limitedCpu: "4"
+          requiredMemory: 8448Mi
+          limitedMemory: 16Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
   aligner:
     replicas: 1
     accelerator:

@@ -54,6 +54,9 @@ cpu
 {{- $m := index $.Values.builtinModels $name }}
 {{- $mode := include "note.modelMode" (dict "root" $ "name" $name) }}
 {{- $gpu := ne $mode "cpu" }}
+{{- with index ($m.modes | default dict) $mode }}
+{{- $m = mustMergeOverwrite (deepCopy $m) . }}
+{{- end }}
 {{- $supports := list }}
 {{- range $c := $m.supports }}{{- $supports = append $supports (printf "supports_%s" $c) }}{{- end }}
 {{- $supports = join "," $supports }}
@@ -217,6 +220,12 @@ spec:
         {{- if $engineArgs }}
         - name: ENGINE_ARGS
           value: {{ $engineArgs | quote }}
+        {{- end }}
+        {{- if and (eq $name "asr") (eq $mode "nvidia") }}
+        - name: VLLM_USE_V1
+          value: "0"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: spawn
         {{- end }}
         {{- if $gpu }}
         - name: REQUIRED_GPU_MEMORY

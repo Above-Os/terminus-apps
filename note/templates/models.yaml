@@ -3,9 +3,9 @@ The audio models Note runs itself (values builtinModels). Each runs in a pod of
 its own: an init container that clears what the last run derived, llm-init
 (Model Console, ENGINE_KIND=audio), which downloads the model and serves /v1
 on :8090, and the engine. llm-init always proxies to http://audio-engine:8000,
-so the pod resolves that name to itself and four engines can share the
+so the pod resolves that name to itself and five engines can share the
 namespace. The server reaches each at <name>-svc:8090 (note.builtinModels).
-The GPU of a consumer (moss, aligner), Intel device nodes included, is added
+The GPU of a consumer (asr, nemotron, aligner), Intel device nodes included, is added
 to the engine container by the platform (HAMi) at admission, from the mode
 chosen at install: nothing here requests or mounts one.
 */ -}}
@@ -42,43 +42,100 @@ data:
     export HF_HUB_OFFLINE=1
     export PYTHONUNBUFFERED=1
 
+    # Only the OpenVINO Nemotron decoder needs the frame-aligned PCM below.
+    if [ "$ENGINE:$OLARES_GPU_MODE" = "nemotron:intel-gpu" ]; then
+        NOTE_FFMPEG=$(command -v ffmpeg)
+        export NOTE_FFMPEG
+        export PATH="/wrappers:$PATH"
+    fi
+
     run_audio() {
         log "starting engine offline (audio-python -m wrapper.app)"
         exec audio-python -m wrapper.app "$@"
     }
 
     supervise_engine run_audio "$@"
+
+  # Nemotron OpenVINO v1.1.32 reshapes eight 10 ms frames together. Pad the
+  # decoded 16 kHz PCM stream to 1280 samples so an incomplete final group
+  # cannot fail the whole meeting. Leave probes and other decodes unchanged.
+  ffmpeg: |
+    #!/bin/sh
+    set -eu
+    case "$*" in
+        "-nostdin -v error -i "*" -vn -ac 1 -ar 16000 -f s16le -")
+            src=$5
+            shift 5
+            set -- -nostdin -v error -i "$src" -af "aresample=16000,asetnsamples=n=1280:p=1" "$@"
+            ;;
+    esac
+    exec "$NOTE_FFMPEG" "$@"
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: moss
+  name: asr
   namespace: {{ .Release.Namespace }}
   labels:
     app: note-model
-    note.model: moss
+    note.model: asr
 spec:
-  replicas: {{ .Values.workloads.moss.replicaCount }}
+  replicas: {{ .Values.workloads.asr.replicaCount }}
   selector:
     matchLabels:
-      note.model: moss
+      note.model: asr
   # The run directory and the engine's GPU are not shared with a second pod.
   strategy:
     type: Recreate
   template:
-    {{- include "note.modelPod" (dict "root" $ "name" "moss") | nindent 4 }}
+    {{- include "note.modelPod" (dict "root" $ "name" "asr") | nindent 4 }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: moss-svc
+  name: asr-svc
   namespace: {{ .Release.Namespace }}
   labels:
     app: note-model
-    note.model: moss
+    note.model: asr
 spec:
   selector:
-    note.model: moss
+    note.model: asr
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nemotron
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: nemotron
+spec:
+  replicas: {{ .Values.workloads.nemotron.replicaCount }}
+  selector:
+    matchLabels:
+      note.model: nemotron
+  # The run directory and the engine's GPU are not shared with a second pod.
+  strategy:
+    type: Recreate
+  template:
+    {{- include "note.modelPod" (dict "root" $ "name" "nemotron") | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nemotron-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: note-model
+    note.model: nemotron
+spec:
+  selector:
+    note.model: nemotron
   ports:
     - name: http
       port: 8090
