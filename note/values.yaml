@@ -1,4 +1,4 @@
-image: docker.io/beclab/note:0.7.1
+image: docker.io/beclab/note:0.7.2
 imagePullPolicy: IfNotPresent
 
 # What Router's usage names this app by; the manifest's appid.
@@ -78,7 +78,9 @@ workloads:
   note:
     # Must stay 1; the chart refuses anything else (templates/deployment.yaml).
     replicaCount: 1
-  moss:
+  asr:
+    replicaCount: 1
+  nemotron:
     replicaCount: 1
   aligner:
     replicaCount: 1
@@ -89,7 +91,7 @@ workloads:
 
 # The audio models Note runs itself (templates/models.yaml), each in a pod of
 # its own with a Model Console (llm-init) in front of its engine. Keys are
-# workload names: moss and aligner are the GPU consumers of OlaresManifest's
+# workload names: asr, nemotron and aligner are the GPU consumers of the
 # workloadOptions, and images is keyed by the mode chosen for each at install;
 # a model with only a cpu image is not a consumer. Translation and the chat
 # model are not here: they are applications of their own, reached through
@@ -97,29 +99,45 @@ workloads:
 modelConsole:
   image: docker.io/beclab/llm-init:v1.7.21
 builtinModels:
-  moss:
-    id: Note/OpenMOSS-Team/MOSS-Transcribe-Diarize
-    name: MOSS-Transcribe-Diarize
-    model: OpenMOSS-Team/MOSS-Transcribe-Diarize
-    # The model, then the DFlash2 draft NVIDIA decodes speculatively with
-    # (Intel Arc ignores it).
-    source: "hf://OpenMOSS-Team/MOSS-Transcribe-Diarize,hf://wilsonzheng0327/MOSS-Transcribe-Diarize-dflash2 --revision 201410d4b9c89e86d97af160658766206959ad40"
-    supports: [stt, diar]
+  asr:
+    id: Note/Qwen/Qwen3-ASR-1.7B
+    name: Qwen3-ASR 1.7B
+    model: Qwen/Qwen3-ASR-1.7B
+    source: hf://Qwen/Qwen3-ASR-1.7B
+    supports: [stt]
     images:
-      nvidia: docker.io/beclab/audio-diarasr-sgl:v1.1.47
-      intel-gpu: docker.io/beclab/audio-diarasr-sgl-xpu:v1.1.47
-    # Sizes the KV cache for the longest recording the engine accepts; a
-    # larger value needs more than requiredGPUMemory.
-    engineArgs: "--max-audio-seconds 1800"
-    maxConcurrency: 1
-    requiredGPUMemory: 16Gi
-    shm: 1Gi
-    # Under HAMi time slicing the driver can move the whole GPU quota into
-    # host memory charged to this container: the limit covers the quota plus
-    # the ~6Gi the processes use.
+      nvidia: docker.io/beclab/audio-qwen:v1.1.53
+      intel-gpu: docker.io/beclab/audio-qwen-ov:v1.1.53
+    engineArgs: "--max-model-len 8192 --enforce-eager --repetition-detection"
+    maxConcurrency: 3
+    requiredGPUMemory: 12Gi
+    shm: 2Gi
     resources:
-      requests: {cpu: 500m, memory: 5Gi}
-      limits: {cpu: "6", memory: 24Gi}
+      requests: {cpu: 500m, memory: 4Gi}
+      limits: {cpu: "6", memory: 16Gi}
+    modes:
+      intel-gpu:
+        requiredGPUMemory: 5Gi
+  nemotron:
+    id: Note/nvidia/Nemotron-3-Diarization
+    name: Nemotron 3 Diarization
+    model: nvidia/Nemotron-3-Diarization
+    source: "hf://nvidia/Nemotron-3-Diarization --include Nemotron-3-Diarization.nemo"
+    supports: [diar]
+    images:
+      nvidia: docker.io/beclab/audio-nemotron:v1.1.32
+      intel-gpu: docker.io/beclab/audio-nemotron-ov:v1.1.32
+    engineArgs: "--min-duration-off 1.25"
+    requiredGPUMemory: 2Gi
+    resources:
+      requests: {cpu: "1", memory: 3Gi}
+      limits: {cpu: "3", memory: 6Gi}
+    modes:
+      intel-gpu:
+        requiredGPUMemory: 4Gi
+        resources:
+          requests: {memory: 8Gi}
+          limits: {memory: 12Gi}
   aligner:
     id: Note/Qwen/Qwen3-ForcedAligner-0.6B
     name: Qwen3 Forced Aligner
