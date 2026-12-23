@@ -32,6 +32,13 @@ def copy_entry(source, dest):
         raise ValueError(f"Unsupported entry: {source}")
 
 
+def space_needed(path):
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode):
+        return 4096 + sum(space_needed(child) for child in path.iterdir())
+    return 4096 + (info.st_size if stat.S_ISREG(info.st_mode) else 0)
+
+
 def migrate(root):
     # The journal and staged copy live on the same filesystem as the data.
     work = root / ".radicale-ownership-v1"
@@ -71,6 +78,8 @@ def migrate(root):
         backup = path.with_name(path.name + BACKUP)
         if os.path.lexists(backup):
             backup = path.with_name(backup.name + "." + uuid.uuid4().hex)
+        if shutil.disk_usage(root).free < space_needed(path) + 64 * 1024 * 1024:
+            raise RuntimeError("Insufficient space for a working copy. Free space and retry.")
         pending = work / "pending"
         pending.write_bytes(os.fsencode(path.relative_to(root)) + b"\0" + os.fsencode(backup.name))
         pending.replace(record)
@@ -95,6 +104,7 @@ def migrate(root):
 
 
 if __name__ == "__main__":
+    print(f"Collection migration UID={os.getuid()}", flush=True)
     root = Path("/data")
     migrate(root)
     (root / "collections").mkdir(exist_ok=True)
