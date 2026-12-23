@@ -49,10 +49,18 @@ spec:
       initContainers:
         - name: migrate-run-state
           image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - sh
             - -ec
             - |
+              echo "Configuration migration UID=$(id -u)"
               mkdir -p /run/llm-init
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
@@ -60,7 +68,9 @@ spec:
               if [ -f /legacy-run-state/model-spec.json ]; then
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
+                # Discard only interrupted staging files before retrying.
+                rm -rf "$stage"
+                mkdir "$stage"
                 cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
                 cp -R "$stage/." /run/llm-init/
@@ -73,14 +83,19 @@ spec:
               readOnly: true
             - name: run-state
               mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 1000
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:{{ $llmInitTag }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           env:
             - name: ENGINE_KIND
