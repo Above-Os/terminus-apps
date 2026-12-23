@@ -162,7 +162,10 @@ def grants(old):
     return json.dumps(result, sort_keys=True)
 
 
-TITLES = "Hermes Agent", "Hermes Agent 2"
+# Check names against the exact app ID. The old title is now the new app's title.
+LEGACY_TITLES = ("Hermes Agent (Legacy)", "Hermes Agent（旧版）")
+PREVIOUS_TITLES = ("Hermes Agent", "Hermes Agent 2")
+MARKET_TITLES = ((*LEGACY_TITLES, PREVIOUS_TITLES[0]), PREVIOUS_TITLES)
 HISTORY = "state.db"
 
 
@@ -236,9 +239,14 @@ def classify(text, app):
         require("迁移到" not in s or "之前" in s, "Conflicting operations")
         return "rollback"
     require(re.search(MOVE, s), "Ask whether the user wants data migration.")
-    s = s.replace(norm(TITLES[1]), "新版")
-    if "新版" in s and norm(TITLES[0]) in s and not re.search(OLD, s) and not s.startswith("新版"):
-        s = s.replace(norm(TITLES[0]), "旧版")
+    named_legacy = any(norm(title) in s for title in LEGACY_TITLES)
+    for title in LEGACY_TITLES:
+        s = s.replace(norm(title), "旧版")
+    s = s.replace(norm(PREVIOUS_TITLES[1]), "新版")
+    if named_legacy:
+        s = s.replace(norm(PREVIOUS_TITLES[0]), "新版")
+    if "新版" in s and norm(PREVIOUS_TITLES[0]) in s and not re.search(OLD, s) and not s.startswith("新版"):
+        s = s.replace(norm(PREVIOUS_TITLES[0]), "旧版")
     s = re.sub("(?:" + FAMILIES[app] + r")2(?!\d)", "新版", s)
     old, new = re.search(OLD, s), re.search(NEW, s)
     require(not (new and old and new.start() < old.start()), "Reverse direction is unsupported.")
@@ -310,7 +318,8 @@ def user_request(history, action, app):
 def verify_pair(old, new):
     installed = json.loads(cli("market", "list", "--mine", "-a", "-o", "json"))
     selected = []
-    for app, title in zip((old, new), TITLES):
+    for app, titles in zip((old, new), MARKET_TITLES):
+        title = titles[0]
         matches = [r for r in installed if r.get("name") == app]
         require(
             len(matches) == 1,
@@ -318,12 +327,12 @@ def verify_pair(old, new):
         )
         row = matches[0]
         require(
-            row.get("title") == title
+            row.get("title") in titles
             and row.get("source") in ("market.olares", "market.test", "upload")
             and valid_installation(app, row),
             f"Check {title} ({app}) in Market. Select the original source and its supported standalone destination. Do not downgrade.",
         )
-        selected.append([app, title, row["version"], row["source"], row["state"]])
+        selected.append([app, row["title"], row["version"], row["source"], row["state"]])
     info = cli("market", "get", new, "-s", selected[1][3], "-o", "json")
     actual = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     require(
@@ -338,15 +347,17 @@ def selected_app(label, old, new):
     # Prefer a standalone ID, then an exact display name. Never match a clone by prefix.
     value = unicodedata.normalize("NFKC", label).strip()
     matches = set()
-    for app, title in zip((old, new), TITLES):
+    for app in (old, new):
         if re.search(r"(?<![\w-])" + re.escape(app) + r"(?![\w-])", value):
             matches.add(app)
     require(len(matches) <= 1, "Select a single app per field. Check both IDs.")
     if matches:
         return next(iter(matches))
-    for app, title in zip((old, new), TITLES):
-        if norm(value) == norm(title):
-            return app
+    # Bare "Hermes Agent" is ambiguous during rollout. Require IDs in that case.
+    if norm(value) in {norm(title) for title in LEGACY_TITLES}:
+        return old
+    if norm(value) == norm(PREVIOUS_TITLES[1]):
+        return new
     return None
 
 
@@ -383,7 +394,10 @@ def requested_pair(history, users, confirmed, action, old, new):
     if choices:
         return new in choices and (old in choices or action == "rollback")
     # Only explicit, complete text selections can substitute for a card.
-    src, dst = map(norm, TITLES)
+    for title in LEGACY_TITLES:
+        if text == norm(title + "→" + PREVIOUS_TITLES[0]):
+            return True
+    src, dst = map(norm, PREVIOUS_TITLES)
     if text in (norm(old + "→" + new), norm(src + "→" + dst)):
         return True
     if action == "rollback" and dst in text and not re.search(r"克隆|副本|clone|copy", text):
