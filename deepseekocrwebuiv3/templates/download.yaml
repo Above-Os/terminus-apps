@@ -46,23 +46,36 @@ spec:
             type: DirectoryOrCreate
       initContainers:
         - name: migrate-run-state
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
             - sh
             - -ec
             - |
               mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
+              echo "Configuration migration UID=$(id -u)"
               if [ -f /run/llm-init/model-spec.json ]; then
                 exit 0
               fi
+              if [ ! -x /legacy-run-state ]; then
+                echo "Cannot inspect legacy configuration. Check Cache directory permissions." >&2
+                exit 1
+              fi
               if [ -f /legacy-run-state/model-spec.json ]; then
+                test -s /legacy-run-state/model-spec.json
                 # Publish the config last so an interrupted copy can be retried.
                 stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
+                rm -rf "$stage"
+                mkdir "$stage"
+                cp -R /legacy-run-state/. "$stage/"
                 mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
+                cp -R "$stage/." /run/llm-init/
                 rm -rf "$stage"
                 mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
               fi
@@ -72,27 +85,18 @@ spec:
               readOnly: true
             - name: run-state
               mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # v1.2.4: nullengine download-only, default LFS (hf_xet off unless
           # HF_ENABLE_XET=true) for stable download memory.
           image: docker.io/beclab/llm-init:v1.7.21
@@ -153,6 +157,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
