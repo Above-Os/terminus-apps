@@ -136,7 +136,9 @@ def finish(box, receipt, pending):
         cli("files", "delete", box + "import.request", "--force")
 
 
-TITLES = "OpenClaw", "OpenClaw 2"
+# The original source name is now the destination name. Bind each alias to its app ID.
+TITLES = "OpenClaw (Legacy)", "OpenClaw"
+PREVIOUS_TITLES = "OpenClaw", "OpenClaw 2"
 HISTORY = "agents/main/agent/openclaw-agent.sqlite"
 
 
@@ -210,9 +212,12 @@ def classify(text, app):
         require("迁移到" not in s or "之前" in s, "Conflicting operations")
         return "rollback"
     require(re.search(MOVE, s), "Ask whether the user wants data migration.")
-    s = s.replace(norm(TITLES[1]), "新版")
-    if "新版" in s and norm(TITLES[0]) in s and not re.search(OLD, s) and not s.startswith("新版"):
-        s = s.replace(norm(TITLES[0]), "旧版")
+    s = s.replace(norm(PREVIOUS_TITLES[1]), "新版")
+    if norm(TITLES[0]) in s or "clawdbot" in s:
+        s = s.replace(norm(TITLES[0]), "旧版").replace("clawdbot", "旧版")
+        s = s.replace(norm(TITLES[1]), "新版")
+    elif norm(PREVIOUS_TITLES[1]) in norm(text) and not re.search(OLD, s):
+        s = s.replace(norm(PREVIOUS_TITLES[0]), "旧版")
     s = re.sub("(?:" + FAMILIES[app] + r")2(?!\d)", "新版", s)
     old, new = re.search(OLD, s), re.search(NEW, s)
     require(not (new and old and new.start() < old.start()), "Reverse direction is unsupported.")
@@ -284,7 +289,7 @@ def user_request(history, action, app):
 def verify_pair(old, new):
     installed = json.loads(cli("market", "list", "--mine", "-a", "-o", "json"))
     selected = []
-    for app, title in zip((old, new), TITLES):
+    for app, title, previous in zip((old, new), TITLES, PREVIOUS_TITLES):
         matches = [r for r in installed if r.get("name") == app]
         require(
             len(matches) == 1,
@@ -292,12 +297,12 @@ def verify_pair(old, new):
         )
         row = matches[0]
         require(
-            row.get("title") == title
+            row.get("title") in (title, previous)
             and row.get("source") in ("market.olares", "market.test", "upload")
             and valid_installation(app, row),
             f"Check {title} ({app}) in Market. Select the original source and its supported standalone destination. Do not downgrade.",
         )
-        selected.append([app, title, row["version"], row["source"], row["state"]])
+        selected.append([app, row["title"], row["version"], row["source"], row["state"]])
     info = cli("market", "get", new, "-s", selected[1][3], "-o", "json")
     actual = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     require(
@@ -309,18 +314,20 @@ def verify_pair(old, new):
 
 
 def selected_app(label, old, new):
-    # Prefer a standalone ID, then an exact display name. Never match a clone by prefix.
+    # Distinct titles also contain the destination ID. Match those before scanning for IDs.
     value = unicodedata.normalize("NFKC", label).strip()
+    # "OpenClaw" alone may refer to either installation. Ask for the exact ID.
+    if norm(value) == norm(TITLES[0]):
+        return old
+    if norm(value) == norm(PREVIOUS_TITLES[1]):
+        return new
     matches = set()
-    for app, title in zip((old, new), TITLES):
+    for app in (old, new):
         if re.search(r"(?<![\w-])" + re.escape(app) + r"(?![\w-])", value):
             matches.add(app)
     require(len(matches) <= 1, "Select a single app per field. Check both IDs.")
     if matches:
         return next(iter(matches))
-    for app, title in zip((old, new), TITLES):
-        if norm(value) == norm(title):
-            return app
     return None
 
 
@@ -357,9 +364,17 @@ def requested_pair(history, users, confirmed, action, old, new):
     if choices:
         return new in choices and (old in choices or action == "rollback")
     # Only explicit, complete text selections can substitute for a card.
-    src, dst = map(norm, TITLES)
-    if text in (norm(old + "→" + new), norm(src + "→" + dst)):
+    if text in (norm(old + "→" + new), norm("→".join(TITLES))):
         return True
+    if norm(TITLES[0]) in text:
+        # The destination name alone is also a substring of the source title.
+        return False
+    # Keep explicit selections using both pre-rename titles working.
+    src, dst = map(norm, PREVIOUS_TITLES)
+    if text == norm(src + "→" + dst):
+        return True
+    if "→" in text:
+        return False
     if action == "rollback" and dst in text and not re.search(r"克隆|副本|clone|copy", text):
         return True
     return dst in text and src in text.replace(dst, "") and not re.search(r"克隆|副本|clone|copy", text)
