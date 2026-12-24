@@ -32,6 +32,25 @@ http {
   server {
     listen 3000;
     root /usr/share/selkies/selkies-dashboard;
+    location = /manifest.json {
+      default_type application/manifest+json;
+      return 200 '{"name":"Concat","short_name":"Concat","display":"fullscreen","start_url":"/","background_color":"#000000","theme_color":"#000000","icons":[{"src":"icon.png","type":"image/png","sizes":"180x180"}]}';
+    }
+    location = /icon.png { alias /usr/share/selkies/www/icon.png; }
+    location = /favicon.ico { alias /usr/share/selkies/www/icon.png; default_type image/png; types {} }
+    location = /files { absolute_redirect off; return 301 /files/; }
+    location ^~ /files/ {
+      alias /config/Projects/;
+      autoindex on;
+      disable_symlinks on;
+      add_header X-Content-Type-Options nosniff always;
+      add_header Content-Security-Policy "default-src 'none'; sandbox allow-downloads" always;
+      if (-f $request_filename) {
+        add_header Content-Disposition attachment;
+        add_header X-Content-Type-Options nosniff;
+        add_header Content-Security-Policy "default-src 'none'; sandbox allow-downloads";
+      }
+    }
     location /websocket {
       proxy_http_version 1.1;
       proxy_set_header Upgrade $http_upgrade;
