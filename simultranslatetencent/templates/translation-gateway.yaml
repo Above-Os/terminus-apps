@@ -55,11 +55,23 @@ http {
             proxy_read_timeout 3s;
         }
 
+        location = /__translation_model_ready {
+            internal;
+            proxy_pass http://translator-model:8000/readyz;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 3s;
+        }
+
         location = /__translation_ready {
             add_header Cache-Control "no-store" always;
             content_by_lua_block {
-                local voice = ngx.location.capture("/__translation_live")
-                return ngx.exit(voice.status == 200 and ngx.HTTP_NO_CONTENT or ngx.HTTP_SERVICE_UNAVAILABLE)
+                local ui, model = ngx.location.capture_multi({
+                    {"/__translation_live"},
+                    {"/__translation_model_ready"}
+                })
+                return ngx.exit(ui.status == 200 and model.status == 200 and ngx.HTTP_NO_CONTENT or ngx.HTTP_SERVICE_UNAVAILABLE)
             }
         }
 
