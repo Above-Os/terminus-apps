@@ -1,6 +1,6 @@
 # Orca for Olares
 
-Orca Web 1.4.321 · Chart 0.1.13 · amd64 · Olares 1.12.7+ · Router 1.0.0+
+Orca Web 1.4.321 · Chart 0.1.14 · amd64 · Olares 1.12.7+ · Router 1.0.0+
 
 [English](#quick-start) · [简体中文](#快速开始)
 
