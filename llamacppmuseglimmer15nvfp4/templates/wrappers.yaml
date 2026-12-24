@@ -21,6 +21,37 @@ data:
     cd "$serverdir"
     "$serverdir/llama-server" --version
 
+    # Derive limits after each handoff, including hot reloads of a 1.0.6 card.
+    # Match llama.cpp's split-mode 256-token padding, then size the shared
+    # pool so that all parallel requests can actually reach their limit.
+    kv_args() {
+        total=0 slots=4
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -c|--ctx-size) total=${2:-}; shift ;;
+                -c=*|--ctx-size=*) total=${1#*=} ;;
+                -np|--parallel) slots=${2:-}; shift ;;
+                -np=*|--parallel=*) slots=${1#*=} ;;
+                --kv-unified-per-slot|--kv-unified-per-slot=*) return 0 ;;
+            esac
+            shift
+        done
+        case "$slots" in -1) slots=4 ;; esac
+        case "$total" in
+            *[kK]) scale=1024; total=${total%?} ;;
+            *[mM]) scale=1048576; total=${total%?} ;;
+            *) scale=1 ;;
+        esac
+        # Auto context, invalid or unsupported input stays with the engine.
+        case "$total" in ''|0*|*[!0-9]*) return 0 ;; esac
+        case "$slots" in ''|0*|*[!0-9]*) return 0 ;; esac
+        [ "$total" -le $((2147483647 / scale)) ] && [ "$slots" -le 65536 ] || return 0
+        padded=$(( (total * scale + 255) / 256 * 256 ))
+        limit=$(( (padded / slots + 255) / 256 * 256 ))
+        [ "$limit" -gt 0 ] || return 0
+        printf '%s %s' "$((limit * slots))" "$limit"
+    }
+
     run_llamacpp() {
         load_engine_args_from_handoff
         main=$(read_model_path)
@@ -34,6 +65,21 @@ data:
         done
         # The preset contains plain tokens. Do not evaluate shell expressions.
         set -- $ENGINE_ARGS
+        limits=$(kv_args "$@")
+        if [ -n "$limits" ]; then
+            # Replace only the old pool options. Keep the saved card intact.
+            skip=0
+            for arg do
+                shift
+                if [ "$skip" = 1 ]; then skip=0; continue; fi
+                case "$arg" in
+                    -c|--ctx-size) skip=1 ;;
+                    -c=*|--ctx-size=*|--no-kv-unified|-no-kvu) ;;
+                    *) set -- "$@" "$arg" ;;
+                esac
+            done
+            set -- "$@" -c "${limits% *}" --kv-unified --kv-unified-per-slot "${limits#* }"
+        fi
         exec "$serverdir/llama-server" -m "$main" -md "$draft" --mmproj "$vision" \
             --alias "$MODEL_NAME" --host 0.0.0.0 --port 8081 --metrics "$@"
     }
