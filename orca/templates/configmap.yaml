@@ -4,6 +4,44 @@ metadata:
   name: orca-bridge
   namespace: {{ .Release.Namespace }}
 data:
+  codex: |
+    #!/bin/sh
+    # Orca launches the native chat server with app-server as the last argument.
+    # Keep the current CLI for all other uses, including interactive terminals.
+    set -eu
+    for last do :; done
+    cli="$HOME/.local/bin/codex"
+    if [ "${last:-}" = app-server ] && [ -x "$HOME/.local/bin/codex-landlock" ] &&
+       [ "$(readlink "$cli")" = "$HOME/.local/orca-agents-0.180.0-2.1.357/node_modules/.bin/codex" ]; then
+      exec node /opt/bridge/chat.mjs "$@"
+    fi
+    exec "$cli" "$@"
+  chat.mjs: |
+    import {spawn} from "node:child_process";
+    import {createInterface} from "node:readline";
+    import {once} from "node:events";
+    // 0.110 accepts fast and flex only. An omitted tier means the provider default.
+    function compatible(line){
+      if(!line.includes("serviceTier"))return line;
+      const request=JSON.parse(line);
+      if(["turn/start","thread/start","thread/resume","thread/fork"].includes(request.method)
+         && request.params?.serviceTier==="default"){
+        delete request.params.serviceTier;
+        return JSON.stringify(request);
+      }
+      return line;
+    }
+    const child=spawn(process.env.HOME+"/.local/bin/codex-landlock",process.argv.slice(2),
+      {stdio:["pipe","inherit","inherit"]});
+    for(const signal of ["SIGINT","SIGTERM"])process.on(signal,()=>child.kill(signal));
+    child.on("error",()=>process.exit(1));
+    child.on("exit",code=>process.exit(code??1));
+    child.stdin.on("error",()=>child.kill());
+    const input=createInterface({input:process.stdin,crlfDelay:Infinity});
+    for await(const line of input){
+      if(!child.stdin.write(compatible(line)+"\n"))await once(child.stdin,"drain");
+    }
+    child.stdin.end();
   server.mjs: |
     import {createGzip} from "node:zlib";
     import {installOlares,checkLogin} from "./olares.mjs";
@@ -24,13 +62,23 @@ data:
     function seed(file,data){
      try {fs.writeFileSync(HOME+"/"+file,data,{flag:"wx",mode:0o600})}catch(e){if(e.code!=="EEXIST")throw e}
     }
-    seed(".profile",'export PATH="$HOME/.local/bin:/opt/orca/bin:$PATH"\n');
+    // Native Chat resolves commands through a login shell. Migrate only our exact seed.
+    const oldProfile='export PATH="$HOME/.local/bin:/opt/orca/bin:$PATH"\n';
+    const loginProfile='export PATH="/opt/bridge:$HOME/.local/bin:/opt/orca/bin:$PATH"\n';
+    seed(".profile", loginProfile);
+    const profile=HOME+"/.profile";
+    if(fs.lstatSync(profile).isFile() && fs.readFileSync(profile,"utf8")===oldProfile){
+      const stage=fs.mkdtempSync(HOME+"/.profile-orca-");
+      fs.writeFileSync(stage+"/profile",loginProfile,{flag:"wx",mode:0o600});
+      fs.renameSync(stage+"/profile",profile);
+      fs.rmdirSync(stage);
+    }
     seed(".config/opencode/opencode.json",JSON.stringify({model:"olares/"+model,small_model:"olares/"+model,autoupdate:false,provider:{olares:{npm:"@ai-sdk/openai-compatible",name:"Olares Router",options:{baseURL:ROUTER,apiKey:"olares"},models:{[model]:{name:"Olares Default Chat",tool_call:true}}}}},null,2));
     seed(".codex/config.toml",'model_provider = "olares"\nmodel = "default-chat"\n[model_providers.olares]\nname = "Olares Router"\nbase_url = "'+ROUTER+'"\nwire_api = "responses"\nrequires_openai_auth = false\n');
     seed(".claude/settings.json",JSON.stringify({env:{ANTHROPIC_BASE_URL:ROUTER.replace(/\/v1$/,""),ANTHROPIC_AUTH_TOKEN:"olares",ANTHROPIC_MODEL:model,ANTHROPIC_DEFAULT_OPUS_MODEL:model,ANTHROPIC_DEFAULT_SONNET_MODEL:model,ANTHROPIC_DEFAULT_HAIKU_MODEL:model,DISABLE_AUTOUPDATER:"1"}},null,2));
     const tools=HOME+"/.local/orca-agents-0.180.0-2.1.357";
     const bins=tools+"/node_modules";
-    process.env.PATH=HOME+"/.local/bin:"+process.env.PATH;
+    process.env.PATH="/opt/bridge:"+HOME+"/.local/bin:"+process.env.PATH;
     installOlares().catch(e=>console.error("Olares tools setup failed",e.code||e.name));
     async function installAgent(pkg,name,target,prefix=tools){
      const dest=HOME+"/.local/bin/"+name;
@@ -47,7 +95,7 @@ data:
      await installAgent("@anthropic-ai/claude-code@2.1.357","claude",bins+"/@anthropic-ai/claude-code-linux-x64/claude");
     }
     agents();
-    // Keep the modern app-server. Terminal users have a separate workspace-write CLI on kernels without user namespaces.
+    // Native chat and codex-landlock share the compatible sandbox on this host.
     const landlock=HOME+"/.local/orca-landlock-0.110";
     installAgent("@openai/codex@0.110.0","codex-landlock",landlock+"/node_modules/.bin/codex",landlock);
     const cli="/opt/orca/bin/orca-ide";
@@ -56,7 +104,7 @@ data:
     for(const sig of ["SIGINT","SIGTERM"]) process.on(sig,()=>runtime.kill(sig));
     const types={".html":"text/html; charset=utf-8",".js":"text/javascript",".mjs":"text/javascript",".css":"text/css",".json":"application/json",".wasm":"application/wasm",".svg":"image/svg+xml",".webp":"image/webp",".woff":"font/woff",".woff2":"font/woff2",".png":"image/png",".ttf":"font/ttf",".jpg":"image/jpeg"};
     const root="/opt/web";
-    const html=fs.readFileSync(root+"/web-index.html","utf8").replace('<div id="root"></div>','<div id="root"><div role="status" style="display:grid;place-items:center;min-height:90vh;font:16px system-ui;color:#617086">Orca · 正在连接工作区…</div></div>').replace(/<script type="module" crossorigin src="([^"]+)"><\/script>/,'<link rel="modulepreload" href="$1"><script type="module" src="/start.mjs?v=012" data-app="$1"></script>');
+    const html=fs.readFileSync(root+"/web-index.html","utf8").replace('<div id="root"></div>','<div id="root"><div role="status" style="display:grid;place-items:center;min-height:90vh;font:16px system-ui;color:#617086">Orca · 正在连接工作区…</div></div>').replace(/<script type="module" crossorigin src="([^"]+)"><\/script>/,'<link rel="modulepreload" href="$1"><script type="module" src="/start.mjs?v=014" data-app="$1"></script>');
     if(!html.includes("data-app="))throw Error("Web entry changed");
     function authorized(req){
      const h=req.headers;
@@ -227,6 +275,73 @@ data:
      retry.onclick=()=>location.reload();
      document.body.append(retry);
     });
+  tools.mjs: |
+    import fs from "node:fs";
+    import {createHash} from "node:crypto";
+    import {execFileSync as exec} from "node:child_process";
+    import {createInterface} from "node:readline";
+    import {fileURLToPath} from "node:url";
+    const home=process.env.HOME;
+    function status(){return {uid:process.getuid(),gh:fs.existsSync(home+"/.local/bin/gh"),files:fs.existsSync(home+"/.local/bin/olares-cli")}}
+    function mcp(){
+     const tools=["runtime_status","working_tree"].map((name,i)=>({name,description:i?"Count changes in the current Git worktree without exposing paths or file contents":"Check Orca non-root UID and CLI availability",inputSchema:{type:"object",properties:{},additionalProperties:false}}));
+     createInterface({input:process.stdin}).on("line",line=>{
+      let q;try{q=JSON.parse(line)}catch{return}
+      if(q?.id===undefined)return;
+      const reply=obj=>console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,...obj}));
+      try{
+       let result;
+       switch(q.method){
+        case "initialize": result={protocolVersion:["2024-11-05","2025-03-26","2025-06-18","2025-11-25"].includes(q.params?.protocolVersion)?q.params.protocolVersion:"2025-06-18",capabilities:{tools:{}},serverInfo:{name:"orca-local",version:"1.0.0"}};break;
+        case "ping": result={};break;
+        case "tools/list":result={tools};break;
+        case "tools/call":{
+         const name=q.params?.name;
+         if(!tools.some(t=>t.name===name)||Object.keys(q.params?.arguments||{}).length)return reply({error:{code:-32602,message:"Invalid tool or arguments"}});
+         const data=name==="runtime_status"?status():{changes:exec("/usr/bin/git",["--no-optional-locks","-c","core.fsmonitor=false","status","--porcelain","--no-renames","-z"],{timeout:4000,stdio:["ignore","pipe","ignore"]}).toString().split("\0").filter(Boolean).length};
+         result={content:[{type:"text",text:JSON.stringify(data)}]};break
+        }
+        default:return reply({error:{code:-32601,message:"Unknown method"}})
+       }
+       reply({result})
+      }catch{reply({result:{isError:true,content:[{type:"text",text:"Workspace unavailable"}]}})}
+     })
+    }
+    function gh(){
+     const tmp=fs.mkdtempSync("/tmp/orca-gh-"),target=home+"/.local/bin/gh";
+     try{
+      exec("curl",["-fsSL","--proto","=https","--proto-redir","=https","--retry","2","--max-time","240","-o",tmp+"/gh.tgz","https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz"],{stdio:"inherit"});
+      if(createHash("sha256").update(fs.readFileSync(tmp+"/gh.tgz")).digest("hex")!=="09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e")throw Error("gh checksum mismatch");
+      exec("tar",["-xzf",tmp+"/gh.tgz","-C",tmp,"gh_2.108.0_linux_amd64/bin/gh"]);
+      fs.copyFileSync(tmp+"/gh_2.108.0_linux_amd64/bin/gh",target,fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(target,0o755);console.log("GitHub CLI installed")
+     }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+    }
+    if(process.argv[1]&&fs.realpathSync(process.argv[1])===fileURLToPath(import.meta.url)){
+     const [cmd,...args]=process.argv.slice(2);
+     try{
+      switch(cmd){
+       case "mcp":mcp();break;
+       case "setup-mcp":{
+        for(const agent of ["codex","claude"]){
+         try{exec(agent,["mcp","get","orca-local"],{stdio:"ignore",timeout:15000});console.log(agent+" already configured");continue}catch{}
+         exec(agent,["mcp","add",...(agent==="claude"?["--scope","user"]:[]),"orca-local","--","node","/opt/bridge/tools.mjs","mcp"],{stdio:"inherit",timeout:30000})
+        }break
+       }
+       case "install-gh":gh();break;
+       case "files":exec(home+"/.local/bin/olares-cli",["files",...(args.length?args:["ls","drive/Home/"])],{stdio:"inherit"});break;
+       case "review":{
+        const [agent,tree]=args;
+        if(!["codex","claude"].includes(agent)||!tree)throw Error("review codex|claude <worktree>");
+        exec("orca-ide",["agent","launch","--agent",agent,"--surface","chat","--worktree","path:"+fs.realpathSync(tree),"--model","default-chat","--prompt","Read-only code review. Inspect Git changes and relevant tests. Do not edit, commit, push or contact external services. Report risks with paths, severity and suggested tests."],{stdio:"inherit"});break
+       }
+       default:console.log("orca-tools files [args] | install-gh | setup-mcp | review codex|claude WORKTREE | mcp")
+      }
+     }catch(e){console.error(e.message);process.exitCode=1}
+    }
+  orca-tools: |
+    #!/bin/sh
+    exec node /opt/bridge/tools.mjs "$@"
   olares.mjs: |
     import fs from "node:fs";
     import {createHash} from "node:crypto";
