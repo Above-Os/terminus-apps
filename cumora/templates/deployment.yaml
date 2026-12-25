@@ -22,6 +22,7 @@ spec:
       labels:
         app: cumora
       annotations:
+        checksum/codex: {{ include (print $.Template.BasePath "/codex.yaml") . | sha256sum }}
         checksum/secrets: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
@@ -222,7 +223,36 @@ spec:
             - name: app-data
               mountPath: /app/server/uploads
               subPath: uploads
+        - name: codex-gateway
+          image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
+          command: ["nginx", "-g", "daemon off;"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: codex
+              containerPort: 5182
+          readinessProbe:
+            tcpSocket:
+              port: codex
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: codex-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
       volumes:
+        - name: codex-config
+          configMap:
+            name: cumora-codex
         - name: app-data
           hostPath:
             path: "{{ .Values.userspace.appData }}"
