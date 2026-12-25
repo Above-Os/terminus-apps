@@ -1,0 +1,123 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: anythingmcp
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.anythingmcp.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: anythingmcp
+  template:
+    metadata:
+      labels:
+        app: anythingmcp
+      annotations:
+        checksum/proxy: {{ include (print $.Template.BasePath "/proxy.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: anythingmcp
+          image: {{ .Values.image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1001
+            runAsGroup: 1001
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: anythingmcp-auth
+                  key: DATABASE_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: anythingmcp-auth
+                  key: JWT_SECRET
+            - name: ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: anythingmcp-auth
+                  key: ENCRYPTION_KEY
+            - name: NODE_ENV
+              value: "production"
+            - name: PORT
+              value: "4000"
+            - name: SERVER_URL
+              value: "https://{{ .Values.domain.anythingmcp }}"
+            - name: FRONTEND_URL
+              value: "https://{{ .Values.domain.anythingmcp }}"
+            - name: CORS_ORIGIN
+              value: "https://{{ .Values.domain.anythingmcp }}"
+            - name: MCP_AUTH_MODE
+              value: "both"
+            - name: MCP_ALLOW_ANONYMOUS
+              value: "false"
+            - name: ALLOW_OPEN_REGISTRATION
+              value: "false"
+          ports:
+            - name: backend
+              containerPort: 4000
+            - name: web
+              containerPort: 3000
+          startupProbe:
+            httpGet:
+              port: backend
+              path: /health
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              port: backend
+              path: /health
+            periodSeconds: 10
+            timeoutSeconds: 4
+          resources:
+            requests:
+              cpu: 250m
+              memory: 960Mi
+            limits:
+              cpu: 2800m
+              memory: 3968Mi
+        - name: proxy
+          image: {{ .Values.proxyImage }}
+          command: ["nginx", "-g", "daemon off;"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          ports:
+            - name: console
+              containerPort: 8080
+            - name: mcp
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              port: console
+              path: /
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: proxy
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: proxy
+          configMap:
+            name: anythingmcp-proxy

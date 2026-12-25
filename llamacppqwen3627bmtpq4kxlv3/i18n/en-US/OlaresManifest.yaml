@@ -4,11 +4,17 @@ metadata:
 
 spec:
   upgradeDescription: |
-    v1.0.28: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
+    **1.0.30**
 
-    v1.0.27: Model Console (llm-init) updated to v1.7.26.
+    Only the Intel discrete GPU engine runs as root to access the GPU. The Model Console and other compute modes run as a regular user.
 
-    v1.0.25: Add Intel discrete GPU mode using server-intel-b11718. Upgrade the NVIDIA/Spark CUDA image to server-cuda13-b11718. Set the default MTP depth to 3 while retaining the 128K context; migrate exact previous presets and preserve other custom arguments. Intel loads offline after Model Console downloads the weights.
+    Requires Olares 1.12.7 or later. Olares prepares the model directories. The app reuses settings in Common and no longer imports older settings from Cache. Back up any settings stored only in Cache before upgrading.
+
+    Adds support for Intel discrete GPUs with 26 GiB of video memory. The NVIDIA and GB10 engine now uses llama.cpp b11718 with CUDA 13. The default MTP depth remains 2. Custom arguments are preserved.
+
+    v1.0.25: Updated Model Console (llm-init) to v1.7.26. The model card now lists the supported reasoning effort levels and the default level.
+
+    v1.0.24: Store Model Console runtime state in Common so the console and inference engine can run on different nodes. Use existing Common configuration first; otherwise migrate configuration from the local legacy Cache directory, or initialize new state in Common. Retry shared helper reads during engine startup to tolerate cross-node file updates.
 
     v1.0.23: Model Console (llm-init) updated to v1.7.21.
 
@@ -19,31 +25,23 @@ spec:
     v1.0.15: Lower the NVIDIA host-memory reservation so 1.12.6 timeslice nodes can install more easily (engine request 21Gi→6Gi, chart requiredMemory 22Gi→7Gi). GPU quota unchanged.
 
     v1.0.11: bump llm-init to v1.3.8.
-
     v1.0.10: bump llama.cpp to `server-cuda12-b10068`; HF_TOKEN via Secret + OLARES_SYSTEM_HUGGINGFACE_*.
 
     v1.0.9: Move `HF_TOKEN` into Kubernetes Secret (`secretKeyRef`); map HF env from `OLARES_SYSTEM_HUGGINGFACE_*`.
 
     v1.0.8: LLAMACPP_MEMORY_LIMIT 30Gi; llm-init limit 2Gi; limitedMemory 32Gi (30+2).
-
     v1.0.7: nvidia host memory — requiredMemory 22Gi, LLAMACPP_MEMORY_REQUEST 21Gi, LLAMACPP_MEMORY_LIMIT 26Gi, limitedMemory 30Gi.
-
     v1.0.6: nvidia host memory — requiredMemory 16Gi, LLAMACPP_MEMORY_REQUEST 15Gi, LLAMACPP_MEMORY_LIMIT 19Gi, limitedMemory 26Gi.
-
     v1.0.5: bump engine args to -c 131072.
-
     v1.0.5: align nvidia and nvidia-gb10 requiredCpu=1300m.
-
     v1.0.4: bump llama.cpp to server-cuda12-b10068.
-
     v1.0.4: bump llm-init to v1.3.1.
-
     v1.0.4: align nvidia requiredMemory=12Gi and LLAMACPP_MEMORY_REQUEST=11Gi (qwopus pattern).
   fullDescription: |
     **Intel acceleration**
     - `intel-gpu`: Intel discrete GPU, 26Gi VRAM and 6Gi system-memory reservation (40Gi limit).
     - Engine image: `beclab/ggml-org-llama.cpp:server-intel-b11718`.
-    - Intel preset: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 3 -b 512 -ub 256 --offline`. Custom engine arguments are preserved.
+    - Intel preset: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2 -b 512 -ub 256 --offline`. Custom engine arguments are preserved.
 
     **Model Overview**
     Qwen3.6-27B MTP is a text model variant with built-in Multi-Token Prediction (MTP) heads from the Qwen series (Alibaba). MTP draft decoding predicts multiple tokens per step for higher generation throughput. It supports thinking and tool calling. This app serves the `UD-Q4_K_XL` GGUF build from `unsloth/Qwen3.6-27B-MTP-GGUF` via llama.cpp (text-only preset, no vision/mmproj).
@@ -53,7 +51,7 @@ spec:
     **Preset Configuration**
     - Model: `unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL`
     - Capabilities: thinking, tools
-    - Engine args: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 3` (128K context, MTP draft-3, full GPU offload, q8_0 KV cache)
+    - Engine args: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2` (128K context, MTP draft-2, full GPU offload, q8_0 KV cache)
     - MTP adds modest VRAM overhead; if OOM at full 128K context, reduce `-c` (e.g. `-c 65536`).
     - Required GPU memory: `23Gi`
 

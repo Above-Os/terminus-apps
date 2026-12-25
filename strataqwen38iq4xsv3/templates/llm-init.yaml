@@ -70,21 +70,6 @@ spec:
         io.kompose.service: llm-init
     spec:
       restartPolicy: Always
-      # Both pods share run-state and model hostPath mounts; follow the engine onto its node.
-      # Keep the target instance label off this Pod to prevent self-affinity
-      # from allowing llm-init to schedule before the engine on another node.
-      affinity:
-        podAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-          - topologyKey: kubernetes.io/hostname
-            labelSelector:
-              matchExpressions:
-              - key: app.kubernetes.io/instance
-                operator: In
-                values:
-                - '{{ .Release.Name }}'
-            namespaces:
-            - {{ .Release.Namespace }}
       enableServiceLinks: false
       securityContext:
         runAsUser: 1000
@@ -98,32 +83,15 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-      initContainers:
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              hub={{ include "strata.hfPath" . | quote }}
-              repo="$hub/models--unsloth--Qwen3.8-Flash-Next-GGUF"
-              # The engine's nested mtp hostPath can create this parent as root.
-              # Fix only these known directories, never recursively chown shared models.
-              mkdir -p "$hub/.locks/models--unsloth--Qwen3.8-Flash-Next-GGUF" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-              chown 1000:1000 "$hub" "$hub/.locks" "$hub/.locks/models--unsloth--Qwen3.8-Flash-Next-GGUF" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots" /run/llm-init
-          volumeMounts:
-            - name: hf-cache
-              mountPath: {{ include "strata.hfPath" . }}
-            - name: run-state
-              mountPath: /run/llm-init
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # Upgrade to an image built with native ENGINE_KIND=strata support.
           image: {{ .Values.images.llmInit | quote }}
           imagePullPolicy: IfNotPresent
@@ -195,6 +163,16 @@ spec:
               mountPath: {{ include "strata.hfPath" . }}
             - name: run-state
               mountPath: /run/llm-init
+            # Olares prepares these fixed subpaths, including repository parents
+            # that the engine may have created while mounting its working directory.
+            - {name: hf-cache, mountPath: /prepare/locks, subPath: .locks}
+{{- range $repo := list "models--unsloth--Qwen3.8-Flash-Next-GGUF" }}
+            - {name: hf-cache, mountPath: /prepare/repos/{{ $repo }}, subPath: {{ $repo }}}
+            - {name: hf-cache, mountPath: /prepare/repo-locks/{{ $repo }}, subPath: .locks/{{ $repo }}}
+{{- range $dir := list "blobs" "refs" "snapshots" }}
+            - {name: hf-cache, mountPath: /prepare/{{ $dir }}/{{ $repo }}, subPath: {{ $repo }}/{{ $dir }}}
+{{- end }}
+{{- end }}
           resources:
             requests:
               cpu: 200m
@@ -202,7 +180,7 @@ spec:
             limits:
               # The GGUF shards stream to disk with a bounded footprint,
               # but `hf download` still runs a python subprocess in this cgroup;
-              # 2Gi gives the huggingface_hub CLI headroom on a 3-shard repo.
+              # 2Gi gives the huggingface_hub CLI headroom on a 4-shard repo.
               cpu: "1"
               memory: 2Gi
 ---

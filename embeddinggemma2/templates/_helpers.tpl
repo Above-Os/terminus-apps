@@ -1,10 +1,32 @@
-{{- /* Immutable tags built by CI from the merged main commits validated for this release. */ -}}
-{{- define "embeddinggemma2.embedTag" -}}4e80c4e-onnx-cpu{{- end -}}
+{{- /* Immutable release used for every ONNX execution-provider image. */ -}}
+{{- define "embeddinggemma2.embedVersion" -}}v0.2.2{{- end -}}
 {{- define "embeddinggemma2.llmInitTag" -}}3c3f14b{{- end -}}
 {{- define "embeddinggemma2.modelRepo" -}}onnx-community/embeddinggemma-2-ONNX{{- end -}}
 {{- define "embeddinggemma2.modelRevision" -}}daa72c51243991dfcaf9f9137d2c573d8f7790c0{{- end -}}
 {{- define "embeddinggemma2.logicalModelName" -}}embeddinggemma-2{{- end -}}
 {{- define "embeddinggemma2.modelId" -}}embeddinggemma-2{{- end -}}
+
+{{- /* Olares accelerator mode supplied by the platform; default to CPU. */ -}}
+{{- define "embeddinggemma2.gpuType" -}}
+{{- $gpuObj := .Values.GPU | default dict -}}
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}
+{{- $gpuType = $gpuObj.Type | default "cpu" -}}
+{{- end -}}
+{{- $gpuType -}}
+{{- end -}}
+
+{{- /* Normalize GPU memory to the bare MiB value expected by HAMi. */ -}}
+{{- define "embeddinggemma2.gpuMiB" -}}
+{{- $value := trim . -}}
+{{- if hasSuffix "Gi" $value -}}
+{{- mul (int (trimSuffix "Gi" $value)) 1024 -}}
+{{- else if hasSuffix "Mi" $value -}}
+{{- int (trimSuffix "Mi" $value) -}}
+{{- else -}}
+{{- int $value -}}
+{{- end -}}
+{{- end -}}
 
 {{- define "embeddinggemma2.modelSource" -}}
 {{- $repo := include "embeddinggemma2.modelRepo" . -}}

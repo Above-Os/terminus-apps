@@ -20,6 +20,11 @@ def strip_horizontal_pod_autoscalers(text: str) -> str:
     return out
 
 
+def strip_helm_tests(text: str) -> str:
+    """Drop helm test resources (webservice test-runner Pod and its ConfigMap); they never run on install."""
+    return re.sub(r"(?m)^# Source: [^\n]*/templates/tests/[^\n]*\n[\s\S]*?^---\n", "", text)
+
+
 def ensure_replicas_without_hpa(text: str) -> str:
     """After removing HPA, set static replica counts (match former minReplicas)."""
     text = text.replace(
@@ -401,6 +406,7 @@ def main() -> None:
 
     # Helm 9.x emits HPAs by default; strip to align with legacy single-file manifest
     text = strip_horizontal_pod_autoscalers(text)
+    text = strip_helm_tests(text)
     text = ensure_replicas_without_hpa(text)
 
     # Kubernetes 1.25+ / Olares: deprecated API versions removed from apiserver

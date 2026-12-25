@@ -1,0 +1,40 @@
+metadata:
+  description: "Qwen3.6-35B-A3B with MTP speculative decoding on Intel Arc vLLM in a 24Gi slice: fp8 KV cache, prefix caching, thinking off by default."
+  title: Qwen3.6-35B-A3B (Intel vLLM)
+
+spec:
+  upgradeDescription: |
+    v1.0.2: First release. Qwen3.6-35B-A3B on `beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`, Intel discrete GPU only, in a 24Gi GPU memory slice (fits on one 32GB card next to ASR and Kokoro TTS). Weights quantized to int4 at load (`sym_int4`), MTP with 3 draft tokens and an int4 draft lm_head, fp8 KV cache, prefix caching, 48K context, thinking off by default.
+  fullDescription: |
+    **Model Overview**
+    Qwen3.6-35B-A3B is a mixture-of-experts vision-language model from the Qwen series (Alibaba): 35B parameters, about 3B active per token, hybrid Gated DeltaNet + attention layers, with a built-in multi-token-prediction (MTP) layer. It supports thinking, tool calling and image understanding. This app serves the official BF16 checkpoint `Qwen/Qwen3.6-35B-A3B` with vLLM on Intel Arc, quantizing the weights to int4 when it loads them.
+
+    **Target hardware**
+    Intel discrete GPUs with 32GB VRAM, tuned on **Intel Arc Pro B70**; the engine fits in a **24Gi** slice, so the rest of the card can host a small app. Install with compute mode **`intel-gpu`**. Other GPUs are not supported by this app.
+
+    **Preset Configuration**
+    - Engine image: `beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7` = `intel/llm-scaler-vllm:0.26.0-b2` plus fixes for MTP on the V2 model runner and an optional int4 draft lm_head.
+    - Weights: `--quantization sym_int4 --dtype float16` (int4 at load time).
+    - Speculative decoding: MTP, 3 draft tokens, int4 draft lm_head.
+    - Runner: `VLLM_USE_V2_MODEL_RUNNER=1`, `VLLM_XPU_ENABLE_XPU_GRAPH=1`, `-cc.cudagraph_mode=FULL_DECODE_ONLY`.
+    - KV cache in fp8 (`--kv-cache-dtype fp8`); the Gated DeltaNet state stays float32. Prefix caching is on, but on XPU it caches in 4096-token blocks, so it only helps prompts longer than about 8K tokens.
+    - Thinking: off by default (`--default-chat-template-kwargs.enable_thinking=false`); turn it on per request with `chat_template_kwargs: {"enable_thinking": true}`.
+    - Capabilities: thinking, tools, vision.
+    - Required GPU memory: `24Gi`.
+    - Context: 48K tokens per request (`--max-model-len 49152`); KV pool about 55K tokens; up to 16 concurrent requests.
+
+    **Measured on Intel Arc Pro B70 (24Gi slice)**
+    - Decode: about 145 tok/s for one user (short replies), 160–190 tok/s on 512-token replies; 270 tok/s total with two users.
+    - Prefill: about 7,400 tok/s at 21K tokens, 3,900 tok/s at 42K tokens.
+    - gsm8k (250 questions, 5-shot, thinking off): 92.0% (91.2% with an fp16 KV cache).
+    - Physical VRAM is about 25 GiB, about 1 GiB above the slice (driver memory the slice does not count). Leave that much free on the card.
+
+    **How It Works**
+    First, Model Console downloads the model and gets it ready, then vLLM starts serving the model when it's ready. These two parts run separately but share files and progress info.
+
+    **Stack**
+    - **vLLM** (`beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`): Runs the model and serves API requests (port 8000)
+    - **Model Console**: Downloads the model, shows progress, and provides the OpenAI API on port 8090, proxying to vLLM.
+
+    **Model Storage**
+    All model files are stored in a shared folder at `appCommon/huggingface`, mounted as `/cache/hf/hub`. All similar apps use this location for models.

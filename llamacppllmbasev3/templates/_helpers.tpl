@@ -32,7 +32,7 @@
 {{- end -}}
 {{- $gpuType -}}
 {{- end -}}
-{{- /* llama.cpp engine image by accelerator. NVIDIA/Spark CUDA b10752; amd-gpu ROCm b10731; intel-gpu SYCL b10752. */ -}}
+{{- /* llama.cpp engine image by accelerator. NVIDIA/Spark CUDA b12973; amd-gpu ROCm b10731; intel-gpu SYCL b10752. */ -}}
 {{- define "llamacppllmbasev3.engineImage" -}}
 {{- $gpuType := include "llmbase.gpuType" . -}}
 {{- $isGb10 := or (eq $gpuType "nvidia-gb10") (eq (include "llmbase.isGb10" .) "true") -}}
@@ -44,9 +44,9 @@
 {{- else if eq $gpuType "intel" -}}
 {{- $img.intel | default "docker.io/beclab/ggml-org-llama.cpp:server-intel-b10884" -}}
 {{- else if $isGb10 -}}
-{{- $img.nvidiaGb10 | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10752" -}}
+{{- $img.nvidiaGb10 | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda13-b12973" -}}
 {{- else -}}
-{{- $img.nvidia | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10752" -}}
+{{- $img.nvidia | default "docker.io/beclab/ggml-org-llama.cpp:server-cuda13-b12973" -}}
 {{- end -}}
 {{- end -}}
 {{- /* Spark/GB10: detect from GPU.Type or node hardware (install-time .Values.nodes). */ -}}

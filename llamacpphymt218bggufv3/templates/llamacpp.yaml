@@ -43,7 +43,7 @@
 # (download ready), then execs llama-server -hf "$MODEL_NAME".
 # llm-init reverse-proxies at http://llamacpp:8081 — Service name MUST be
 # "llamacpp". NVIDIA uses the CUDA server build. intel-gpu uses the SYCL
-# image server-intel-b11718, mounts /dev/dri, and declares VRAM with
+# image server-intel-b11718, uses the assigned GPU, and declares VRAM with
 # gpu.bytetrade.io/*-gpu-memory. Put `-ngl all` in ENGINE_ARGS.
 apiVersion: apps/v1
 kind: Deployment
@@ -96,6 +96,16 @@ spec:
         - name: llamacpp
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
+          securityContext:
+{{- if $isIntelGpu }}
+            # The assigned Intel render device is owned by root and a host-specific group.
+            runAsUser: 0
+{{- else }}
+            runAsNonRoot: true
+{{- end }}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
             - name: ENGINE_KIND

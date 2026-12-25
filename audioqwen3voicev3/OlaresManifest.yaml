@@ -7,7 +7,7 @@ metadata:
   description: Qwen3 text to speech with preset, cloned, and designed voices
   appid: audioqwen3voicev3
   title: Qwen3-TTS
-  version: '1.0.4'
+  version: '1.0.22'
   categories:
     - AI
     - models
@@ -24,19 +24,30 @@ sharedEntrances:
     invisible: true
     authLevel: internal
     icon: https://app.cdn.olares.com/appstore/audioengines/qwen/icon.png
-# Entrance -> llm-init (download-svc:8090): dashboard on "/", engine /v1/* reverse-proxied; authLevel internal.
+# The primary entrance opens Voice as soon as the workbench is available.
 entrances:
   - name: audioqwen3voicev3
-    port: 8090
-    host: download-svc
+    port: 8080
+    host: voice-gateway
     title: Qwen3-TTS
     icon: https://app.cdn.olares.com/appstore/audioengines/qwen/icon.png
     openMethod: window
     authLevel: internal
+  - name: voice-workbench
+    host: voice-svc
+    port: 8430
+    title: Qwen3-TTS
+    icon: https://app.cdn.olares.com/appstore/audioengines/qwen/icon.png
+    openMethod: window
+    authLevel: private
+    invisible: true
 workloadReplicas:
   audioqwen3voicev3: 1
   llminit: 1
+  voice: 1
+  voice-gateway: 1
 spec:
+  runAsUser: true
   onlyAdmin: true
   versionName: 'Qwen/Qwen3-TTS-12Hz-1.7B'
   fullDescription: |
@@ -54,7 +65,7 @@ spec:
     - Engine: faster-qwen3-tts (in-process)
 
     **How It Works**
-    Model Console (llm-init) downloads the three checkpoints, then the engine starts when the download sentinel appears. llm-init reverse-proxies `/v1/*` to the engine and serves its dashboard on `/`.
+    Model Console (llm-init) downloads the three checkpoints and starts the engine when they are ready. The app then opens Voice automatically. The engine API remains available on the original entrance.
 
     **Endpoints**
     - ElevenLabs: `GET /v1/voices`, `POST /v1/text-to-speech/{voice_id}`, `POST /v1/voices/add`, `POST /v1/text-to-voice/design`, `POST /v1/text-to-voice`. `voice_settings` has five knobs: stability, similarity_boost, style, use_speaker_boost, speed. Defaults do not change the audio.
@@ -66,13 +77,78 @@ spec:
     - **Model Console (llm-init)**: downloads the models, OpenAI-compatible proxy on 8090
 
   upgradeDescription: |
+    **1.0.22**
+
+    - Restores the voice editor and speech engine from version 1.0.20.
+
+    **1.0.20**
+
+    - When another app requests speech without specifying a voice, the app now looks for a preset that matches the language of the text. Any voice you select still takes priority.
+
+    **1.0.18**
+
+    - Updated to the official Model Console 1.7.31 release for asynchronous speech generation through Router.
+
+    **1.0.17**
+
+    - If the database goes offline after speech is generated, the app keeps the audio and restores it to your history when the connection returns, even after a restart.
+
+    **1.0.16**
+
+    - Opening the app now keeps you in your own workspace so you can see your speech history, even after the model finishes loading.
+
+    **1.0.15**
+
+    - Fixed unnecessary failed requests when generating multiple paragraphs on models that handle one request at a time.
+
+    **1.0.14**
+
+    - Speech generated from Lares appears in this app’s history. Retrying the same request reuses the existing task and preserves the current workbench.
+
+    **1.0.12**
+
+    Speech generated through Router's asynchronous API appears in this app's history. Queued speech jobs resume after a restart.
+
+    **1.0.11**
+
+    The app opens the Voice workspace while the model downloads or starts. The app name, icon, and sidebar stay visible while the main area shows model status. When the model is ready, the main area automatically returns to Text to Speech.
+
+    **1.0.10**
+
+    When the speech model is busy, your request waits in a queue and continues automatically when the model is available. You can cancel while waiting. Download generated audio as WAV or MP3.
+
+    **1.0.9**
+
+    Fixed an issue that could leave Qwen3-TTS waiting for the engine after the model download finished on systems with Intel integrated graphics.
+
+    **1.0.8**
+
+    New and edited shared voices keep the file permissions needed for other compatible speech engines to reuse them.
+
+    **1.0.7**
+
+    Fixed an issue that could make a ready Qwen3-TTS model appear unavailable in Voice.
+
+    Upgrading repairs permissions on existing shared voice files so Qwen3-TTS can load and reuse saved voices.
+
+    **1.0.5**
+
+    After the model is downloaded and ready, the app opens Voice automatically. Use Manage model in Voice Settings to open Model Console.
+
+    **1.0.4**
+
+    Olares supplies GPU devices in Intel compute modes. Only the Intel discrete GPU engine runs as UID 0 to access the device and existing voice files.
+
+    Upgrades from 1.0.3 preserve designed and cloned voice IDs. On a direct upgrade from 1.0.2, the old voice files remain in the app’s private directory, but synthesis using their original IDs fails. Previously generated audio remains available in history.
+
+    Olares prepares the model cache and its lock directory. The chart removes the root permission initializer. The migration runs as UID 1000 and copies the old runtime configuration from Cache only when Common has no configuration. The audio engine starts with a writable home directory and an explicit username.
+
     v1.0.2: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
 
     v1.0.0: One application for preset voices, cloning, and voice design.
 
   developer: beclab
-  website: https://github.com/beclab/llm-init
-  sourceCode: https://github.com/beclab/audio-engines
+  website: https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base
   submitter: Olares
   locale:
     - en-US
@@ -82,40 +158,36 @@ spec:
       url: https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base
 
   accelerator:
-    # Sum: engine request 4Gi / limit 20Gi + llm-init 256Mi/4Gi.
-    # nvidia-gb10 replaces the engine memory with the 6Gi GPU quota, so 6144Mi+4Gi = 10Gi.
     - mode: nvidia
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "24Gi"
-      requiredMemory: "4352Mi"
+      limitedMemory: "27Gi"
+      requiredMemory: "4640Mi"
       requiredGPUMemory: "6Gi"
       limitedGPUMemory: "6Gi"
     - mode: nvidia-gb10
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "10Gi"
-      requiredMemory: "6400Mi"
-    # iGPU: engine request 6Gi / limit 32Gi + llm-init 256Mi/4Gi.
+      limitedMemory: "13Gi"
+      requiredMemory: "6688Mi"
     - mode: intel
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "36Gi"
-      requiredMemory: "6400Mi"
-    # Arc: engine request 4Gi / limit 20Gi + llm-init 256Mi/4Gi.
+      limitedMemory: "39Gi"
+      requiredMemory: "6688Mi"
     - mode: intel-gpu
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "24Gi"
-      requiredMemory: "4352Mi"
+      limitedMemory: "27Gi"
+      requiredMemory: "4640Mi"
       requiredGPUMemory: "6Gi"
       limitedGPUMemory: "6Gi"
 
@@ -135,6 +207,15 @@ options:
     - name: olares
       version: '>=1.12.7-0'
       type: system
+    - name: router
+      type: application
+      version: '>=1.0.0'
+middleware:
+  postgres:
+    username: audioqwen3voicev3
+    databases:
+      - name: voice
+        distributed: false
 envs:
   - envName: MODEL_SOURCE
     required: true
@@ -208,7 +289,7 @@ envs:
     editable: false
     applyOnChange: false
     default: "20Gi"
-    description: "Engine memory limit on nvidia and intel-gpu. A design request loads a second checkpoint in this process, so the limit is 20Gi (20Gi + llm-init 4Gi = limitedMemory 24Gi). nvidia-gb10 replaces this with the 6Gi GPU quota. intel (iGPU) replaces the engine request with 6Gi and the limit with 32Gi (32Gi + llm-init 4Gi = limitedMemory 36Gi)."
+    description: "Engine memory limit on nvidia and intel-gpu. A design request loads a second checkpoint in this process. nvidia-gb10 uses the GPU memory quota. Intel integrated graphics uses a 6Gi request and a 32Gi limit."
   - envName: LOG_LEVEL
     required: false
     type: string
@@ -229,7 +310,7 @@ envs:
     type: string
     editable: true
     applyOnChange: true
-    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use docker.io/beclab/audio-qwen3voice:v1.1.40; intel and intel-gpu use docker.io/beclab/audio-qwen3voice-ov:v1.1.40. Filling this replaces that image for every mode."
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use the CUDA image, and intel and intel-gpu use the OpenVINO image. A custom image applies to every compute mode."
   - envName: ENGINE_ARGS
     required: false
     type: string

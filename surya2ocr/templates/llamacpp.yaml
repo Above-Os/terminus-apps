@@ -14,10 +14,14 @@
        Installability is gated by OlaresManifest accelerator. */ -}}
 {{- $isCpuMode := or (eq $gpuType "cpu") (eq $gpuType "intel") -}}
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
+{{- /* Small pages can produce spurious trailing text on the Intel SYCL backend. */ -}}
+{{- if and $isIntelGpu (eq $engineArgs "-ngl 99 -c 16384 -np 1 --image-min-tokens 1024") -}}
+{{- $engineArgs = "-ngl 99 -c 16384 -np 1 --image-min-tokens 2048" -}}
+{{- end -}}
 {{- $isAmdGpu := eq $gpuType "amd-gpu" -}}
-{{- $needDri := or $isAmdGpu $isIntelGpu -}}
+{{- $isDiscreteGpu := or $isAmdGpu $isIntelGpu -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
-{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $needDri) -}}
+{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $isDiscreteGpu) -}}
 {{- $gpuMiB := include "surya2ocr.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "10Gi") -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
@@ -49,7 +53,7 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
-{{- if $needDri }}
+{{- if $isDiscreteGpu }}
       # AMD/Intel device plugins expose a card, not a VRAM resource. app-service
       # reads these annotations to preserve the selected memory quota.
       annotations:
@@ -86,6 +90,13 @@ spec:
       containers:
         - name: llamacpp
           image: {{ $engineImage | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:

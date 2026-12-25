@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s2stdemo
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  replicas: {{ .Values.workloads.s2stdemo.replicaCount }}
+  selector:
+    matchLabels:
+      app: s2stdemo
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: s2stdemo
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: fix-permissions
+          image: beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-c", "chown 1000:1000 /data"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: appdata
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: s2stdemo
+          image: "{{ .Values.image }}"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HOST
+              value: 0.0.0.0
+            - name: PORT
+              value: "8092"
+            - name: S2ST_CPU_TIMING
+              value: {{ ternary "1" "0" .Values.cpuSpeechTiming | quote }}
+            - name: DATA_DIR
+              value: /data/config
+            - name: SOURCE_LIBRARY_DIR
+              value: /data/sources
+          ports:
+            - name: http
+              containerPort: 8092
+          volumeMounts:
+            - name: appdata
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8092
+            initialDelaySeconds: 3
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8092
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      terminationGracePeriodSeconds: 20
+      volumes:
+        - name: appdata
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate

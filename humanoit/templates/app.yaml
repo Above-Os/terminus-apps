@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: humanoit
+  {{- if eq .Values.GPU.Type "nvidia" }}
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: "humanoit"
+  {{- end }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.humanoit.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: humanoit
+  template:
+    metadata:
+      labels:
+        app: humanoit
+    spec:
+      initContainers:
+        - name: init-permissions
+          image: beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-ec", "chown 1000:1000 /data"]
+          securityContext:
+            runAsUser: 0
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - name: app-data
+              mountPath: /data
+      containers:
+        - name: humanoit
+          image: beclab/humanoit:1.2.0-one.8
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ONE_BACKEND
+              value: {{ if eq .Values.GPU.Type "nvidia" }}"cuda"{{ else }}"cpu"{{ end }}
+          ports:
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet: {path: /one/status, port: 8080}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: {cpu: 900m, memory: 960Mi}
+            limits: {cpu: 3900m, memory: 6000Mi}
+          volumeMounts:
+            - name: app-data
+              mountPath: /data
+      volumes:
+        - name: app-data
+          hostPath:
+            path: {{ .Values.userspace.appData | quote }}
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: humanoit-svc
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector: {app: humanoit}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

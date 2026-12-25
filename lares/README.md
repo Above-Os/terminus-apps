@@ -2,8 +2,7 @@
 
 Chat on Olares, wired to Router.
 
-Current app version: **0.26.117** — `version` and `appVersion` in `Chart.yaml`, the
-manifest version, and the image tag in `values.yaml` move together.
+See `Chart.yaml` for the chart and application versions. `values.yaml` pins the preview image by digest.
 
 ## Chart ownership (test / public index)
 

@@ -3,11 +3,15 @@ metadata:
   title: Qwen3.6-35B-A3B (llama.cpp)
 spec:
   upgradeDescription: |
-    v1.0.29: El estado de ejecución se almacena en Common para permitir el funcionamiento entre nodos. Se da prioridad a la configuración existente en Common. Si no existe, se migra el Cache local anterior o se inicializa el estado en Common. Al iniciar el motor, se reintenta la lectura de los scripts auxiliares compartidos si falla.
+    **1.0.31**
 
-    v1.0.28: Model Console (llm-init) se ha actualizado a v1.7.26.
+    Solo el motor para GPU Intel dedicada se ejecuta como root para acceder a la GPU. La consola del modelo y los demás modos se ejecutan como usuario normal.
 
-    v1.0.26: Se añade el modo de GPU Intel dedicada `intel-gpu` (SYCL) con 23Gi de VRAM.
+    Requiere Olares 1.12.7 o posterior. Olares prepara los directorios del modelo. La aplicación conserva los ajustes de Common y ya no importa los de Cache. Antes de actualizar, guarde una copia de los ajustes que solo estén en Cache.
+
+    Se añade compatibilidad con GPU dedicadas de Intel con 22 GiB de memoria de vídeo.
+
+    v1.0.27: Se actualizó Model Console (llm-init) a v1.7.26. La ficha del modelo ahora muestra los niveles de esfuerzo de razonamiento admitidos y el nivel predeterminado.
 
     v1.0.24: Model Console (llm-init) se ha actualizado a v1.7.21.
 
@@ -21,7 +25,6 @@ spec:
       que el motor ya está vigilando, y en cualquier caso la tarjeta reporta la
       ventana y el recuento de slots que el motor relanzado resolvió realmente. Antes
       de esto, solo reiniciar el deployment hacía eso.
-    
 
     v1.0.15: llm-init v1.6.0 — este preset no nombra -np, y el propio default de llama.cpp
       ahí son 4 slots que comparten un pool KV, no el slot único que llm-init
@@ -32,27 +35,18 @@ spec:
       hacía fallar cada petición que generaba en ese momento. También se lee ahora el /props
       propio del motor, así que la ventana y el recuento de slots vienen de lo que resolvió
       en lugar de lo que implicaban los flags.
-    
 
     v1.0.13: Bajar la reserva de memoria de host NVIDIA para que los nodos timeslice 1.12.6 puedan instalar más fácilmente (solicitud del motor 21Gi→6Gi, chart requiredMemory 22Gi→7Gi). Cuota de GPU sin cambios.
-    
 
     v1.0.9: subir llama.cpp a `server-cuda12-b10068`; HF_TOKEN vía Secret + OLARES_SYSTEM_HUGGINGFACE_*.
-    
 
     v1.0.8: Mover `HF_TOKEN` a Kubernetes Secret (`secretKeyRef`); mapear env HF desde `OLARES_SYSTEM_HUGGINGFACE_*`.
-    
 
     v1.0.7: LLAMACPP_MEMORY_LIMIT 30Gi; límite llm-init 2Gi; limitedMemory 32Gi (30+2).
-
     v1.0.6: memoria host nvidia — requiredMemory 22Gi, LLAMACPP_MEMORY_REQUEST 21Gi, LLAMACPP_MEMORY_LIMIT 26Gi, limitedMemory 30Gi.
-
     v1.0.5: memoria host nvidia — requiredMemory 16Gi, LLAMACPP_MEMORY_REQUEST 15Gi, LLAMACPP_MEMORY_LIMIT 19Gi, limitedMemory 26Gi.
-
     v1.0.4: subir llama.cpp a server-cuda12-b10068.
-
     v1.0.4: subir llm-init a v1.3.1.
-
     v1.0.4: alinear nvidia requiredMemory=12Gi y LLAMACPP_MEMORY_REQUEST=11Gi (patrón qwopus).
   fullDescription: |
     **Descripción del modelo**
@@ -71,6 +65,7 @@ spec:
     |----------------|-------------------|--------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | Uses `23Gi` GPU memory; `-ngl all` for full GPU  |
     | `nvidia-gb10`  | GPU (Spark)       | Like above, but memory is managed by the pod     |
+    | `intel-gpu` | GPU dedicada de Intel (SYCL) | `22Gi` |
     
     **Cómo funciona**
     Primero, Model Console descarga el modelo y lo prepara, luego `llama.cpp` empieza a servir el modelo cuando está listo. Estas dos partes se ejecutan por separado pero comparten archivos e información de progreso.

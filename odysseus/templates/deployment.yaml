@@ -18,24 +18,6 @@ spec:
       enableServiceLinks: false
       securityContext: {runAsUser: 1000, runAsGroup: 1000}
       initContainers:
-        - name: init-permissions
-          image: beclab/aboveos-busybox:1.37.0
-          securityContext: {runAsUser: 0}
-          command: [sh, -ec]
-          args:
-            - |
-              for d in /runtime /data /data/logs /data/ssh /data/local /data/document-deps /data/document-deps/site-packages /cache; do
-                mkdir -p "$d"
-                chown 1000:1000 "$d"
-              done
-              chmod 700 /data/ssh
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          volumeMounts:
-            - {name: runtime, mountPath: /runtime}
-            - {name: data, mountPath: /data}
-            - {name: cache, mountPath: /cache}
         # Copy only image-owned application code into a writable ephemeral tree.
         # This avoids upstream's root entrypoint and recursive ownership repair.
         - name: prepare-runtime
@@ -68,6 +50,26 @@ spec:
             - |
               export PATH="/app/.local/bin:$PATH"
               python -c 'import setup; setup.create_dirs(); setup.init_database(); result = setup.create_default_admin(); assert result in ("exists", "created"), result'
+              # Chat binds its vector store at import time. Wait for the actual collection API.
+              python -I -u - <<'PY'
+              import json, os, time, urllib.request
+
+              host, port = os.environ["CHROMADB_HOST"], os.environ["CHROMADB_PORT"]
+              url = f"http://{host}:{port}/api/v2/tenants/default_tenant/databases/default_database/collections?limit=1"
+              deadline = time.monotonic() + 300
+              while True:
+                  try:
+                      with urllib.request.urlopen(url, timeout=4) as response:
+                          if not isinstance(json.load(response), list):
+                              raise ValueError("invalid collection list")
+                      print("ChromaDB collection API ready")
+                      break
+                  except (OSError, ValueError) as exc:
+                      if time.monotonic() >= deadline:
+                          raise SystemExit(f"ChromaDB not ready after 300s: {exc}")
+                      print(f"Waiting for ChromaDB: {exc}")
+                      time.sleep(3)
+              PY
               exec uvicorn app:app --host 0.0.0.0 --port 7000 --proxy-headers --forwarded-allow-ips '*'
           envFrom:
             - secretRef: {name: odysseus-config}

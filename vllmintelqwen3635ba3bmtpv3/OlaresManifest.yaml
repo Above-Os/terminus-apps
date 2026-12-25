@@ -1,0 +1,225 @@
+olaresManifest.version: '0.12.0'
+olaresManifest.type: app
+apiVersion: 'v3'
+metadata:
+  name: vllmintelqwen3635ba3bmtpv3
+  icon: https://app.cdn.olares.com/appstore/llm/llamacpp/qwen.png
+  description: "Qwen3.6-35B-A3B with MTP speculative decoding on Intel Arc vLLM in a 24Gi slice: fp8 KV cache, prefix caching, thinking off by default."
+  appid: vllmintelqwen3635ba3bmtpv3
+  title: Qwen3.6-35B-A3B (Intel vLLM)
+  version: '1.0.2'
+  categories:
+    - AI
+    - models
+  tags:
+    - llm
+sharedEntrances:
+  - name: vllmintelqwen3635ba3bmtpv3
+    host: sharedentrances-api
+    port: 0
+    title: Qwen3.6-35B-A3B MTP
+    invisible: true
+    authLevel: internal
+    icon: https://app.cdn.olares.com/appstore/llm/llamacpp/qwen.png
+entrances:
+  - name: vllmclient
+    port: 8090
+    host: download-svc
+    title: Qwen3.6-35B-A3B MTP
+    icon: https://app.cdn.olares.com/appstore/llm/llamacpp/qwen.png
+    openMethod: window
+    authLevel: internal
+#   vllmintelqwen3635ba3bmtpv3 — engine Deployment (== appid / Release.Name)
+#   llminit                 — llm-init / entrance Deployment
+workloadReplicas:
+  vllmintelqwen3635ba3bmtpv3: 1
+  llminit: 1
+spec:
+  onlyAdmin: true
+  versionName: 'Qwen/Qwen3.6-35B-A3B'
+  upgradeDescription: |
+    v1.0.2: First release. Qwen3.6-35B-A3B on `beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`, Intel discrete GPU only, in a 24Gi GPU memory slice (fits on one 32GB card next to ASR and Kokoro TTS). Weights quantized to int4 at load (`sym_int4`), MTP with 3 draft tokens and an int4 draft lm_head, fp8 KV cache, prefix caching, 48K context, thinking off by default.
+  fullDescription: |
+    **Model Overview**
+    Qwen3.6-35B-A3B is a mixture-of-experts vision-language model from the Qwen series (Alibaba): 35B parameters, about 3B active per token, hybrid Gated DeltaNet + attention layers, with a built-in multi-token-prediction (MTP) layer. It supports thinking, tool calling and image understanding. This app serves the official BF16 checkpoint `Qwen/Qwen3.6-35B-A3B` with vLLM on Intel Arc, quantizing the weights to int4 when it loads them.
+
+    **Target hardware**
+    Intel discrete GPUs with 32GB VRAM, tuned on **Intel Arc Pro B70**; the engine fits in a **24Gi** slice, so the rest of the card can host a small app. Install with compute mode **`intel-gpu`**. Other GPUs are not supported by this app.
+
+    **Preset Configuration**
+    - Engine image: `beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7` = `intel/llm-scaler-vllm:0.26.0-b2` plus fixes for MTP on the V2 model runner and an optional int4 draft lm_head.
+    - Weights: `--quantization sym_int4 --dtype float16` (int4 at load time).
+    - Speculative decoding: MTP, 3 draft tokens, int4 draft lm_head.
+    - Runner: `VLLM_USE_V2_MODEL_RUNNER=1`, `VLLM_XPU_ENABLE_XPU_GRAPH=1`, `-cc.cudagraph_mode=FULL_DECODE_ONLY`.
+    - KV cache in fp8 (`--kv-cache-dtype fp8`); the Gated DeltaNet state stays float32. Prefix caching is on, but on XPU it caches in 4096-token blocks, so it only helps prompts longer than about 8K tokens.
+    - Thinking: off by default (`--default-chat-template-kwargs.enable_thinking=false`); turn it on per request with `chat_template_kwargs: {"enable_thinking": true}`.
+    - Capabilities: thinking, tools, vision.
+    - Required GPU memory: `24Gi`.
+    - Context: 48K tokens per request (`--max-model-len 49152`); KV pool about 55K tokens; up to 16 concurrent requests.
+
+    **Measured on Intel Arc Pro B70 (24Gi slice)**
+    - Decode: about 145 tok/s for one user (short replies), 160–190 tok/s on 512-token replies; 270 tok/s total with two users.
+    - Prefill: about 7,400 tok/s at 21K tokens, 3,900 tok/s at 42K tokens.
+    - gsm8k (250 questions, 5-shot, thinking off): 92.0% (91.2% with an fp16 KV cache).
+    - Physical VRAM is about 25 GiB, about 1 GiB above the slice (driver memory the slice does not count). Leave that much free on the card.
+
+    **How It Works**
+    First, Model Console downloads the model and gets it ready, then vLLM starts serving the model when it's ready. These two parts run separately but share files and progress info.
+
+    **Stack**
+    - **vLLM** (`beclab/llm-scaler-vllm:0.26.0-b2-pp-mtp-263b3a7`): Runs the model and serves API requests (port 8000)
+    - **Model Console**: Downloads the model, shows progress, and provides the OpenAI API on port 8090, proxying to vLLM.
+
+    **Model Storage**
+    All model files are stored in a shared folder at `appCommon/huggingface`, mounted as `/cache/hf/hub`. All similar apps use this location for models.
+
+  developer: Alibaba
+  website: https://qwen.ai/home
+  sourceCode: https://huggingface.co/Qwen/Qwen3.6-35B-A3B
+  submitter: Olares
+  locale:
+    - en-US
+    - zh-CN
+  license:
+    - text: Apache-2.0
+      url: https://huggingface.co/Qwen/Qwen3.6-35B-A3B
+
+  accelerator:
+    #   intel-gpu — discrete Intel Arc XPU; VLLM_REQUIRED_GPU_MEMORY -> gpu-memory pod annotation
+    - mode: intel-gpu
+      limitedCpu: "15360m"
+      requiredCpu: "1100m"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      # Engine MEMORY_REQUEST 10Gi + llm-init 128Mi <= requiredMemory 11Gi;
+      # MEMORY_LIMIT 48Gi + llm-init 4Gi <= limitedMemory 52Gi.
+      requiredMemory: "11Gi"
+      limitedMemory: "52Gi"
+      requiredGPUMemory: "24Gi"
+      limitedGPUMemory: "24Gi"
+
+  supportArch:
+    - amd64
+permission:
+  appCache: true
+  appData: true
+  appCommon: true
+options:
+  apiTimeout: 0
+  LLMGatewaySupported: true
+  shared: true
+  templateOnly: false
+  dependencies:
+    - name: olares
+      version: '>=1.12.7-0'
+      type: system
+envs:
+  # Model is preset for this app; these values are fixed and not user-editable.
+  - envName: MODEL_SOURCE
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "hf://Qwen/Qwen3.6-35B-A3B"
+    description: "HuggingFace source for the Qwen3.6-35B-A3B BF16 safetensors (about 72 GB; quantized to int4 at load)."
+    regex: "^hf://"
+  - envName: MODEL_NAME
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "Qwen/Qwen3.6-35B-A3B"
+    description: "vLLM --model / OpenAI alias."
+  - envName: MODEL_MODE
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "chat"
+    options:
+    - title: Chat
+      value: chat
+    - title: Embedding
+      value: embedding
+  - envName: MODEL_SUPPORTS
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "thinking,tools,vision"
+    multiSelect: true
+    splitter: ","
+    options:
+    - title: Vision
+      value: vision
+    - title: Tools
+      value: tools
+    - title: Thinking
+      value: thinking
+    - title: None
+      value: none
+    description: "Qwen3.6-35B-A3B capabilities."
+  - envName: ENGINE_ARGS
+    required: true
+    default: "--quantization sym_int4 --dtype float16 --gpu-memory-utilization 0.92 --max-model-len 49152 --kv-cache-dtype fp8 --enable-prefix-caching --max-num-batched-tokens 8192 --max-num-seqs 16 --block-size 64 --trust-remote-code --speculative-config.method=qwen3_5_mtp --speculative-config.num_speculative_tokens=3 --speculative-config.draft_lm_head_quantization=int4 -cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 --default-chat-template-kwargs.enable_thinking=false"
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "Flags only — do not prefix with ENGINE_ARGS=. Use dotted flags such as --speculative-config.num_speculative_tokens=4, not inline JSON. Keep --quantization sym_int4 --dtype float16. Thinking is off by default; a request turns it on with chat_template_kwargs {\"enable_thinking\": true}."
+  - envName: LOG_LEVEL
+    required: false
+    type: string
+    editable: true
+    applyOnChange: true
+    default: "info"
+    options:
+    - title: Debug
+      value: debug
+    - title: Info
+      value: info
+    - title: Warn
+      value: warn
+    - title: Error
+      value: error
+  - envName: HF_ENDPOINT
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_SERVICE
+  - envName: HF_TOKEN
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_TOKEN
+  - envName: VLLM_CPU_REQUEST
+    required: true
+    default: "200m"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: VLLM_MEMORY_REQUEST
+    required: true
+    default: "10Gi"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: VLLM_CPU_LIMIT
+    required: true
+    default: "8"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: VLLM_MEMORY_LIMIT
+    required: true
+    default: "48Gi"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: VLLM_REQUIRED_GPU_MEMORY
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "24Gi"
+    description: "VRAM quota declared through the gpu.bytetrade.io/required-gpu-memory pod annotation. --gpu-memory-utilization is a fraction of this slice."
+    regex: "^[0-9]+(Gi|Mi)?$"
