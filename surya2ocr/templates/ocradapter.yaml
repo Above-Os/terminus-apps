@@ -1,3 +1,4 @@
+{{- $intel := eq (include "surya2ocr.gpuType" .) "intel-gpu" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default (include "surya2ocr.modelName" .) -}}
 {{- $pipeline := $oe.OCR_PIPELINE | default "surya2" -}}
@@ -36,6 +37,26 @@ spec:
           hostPath:
             path: "{{ $spoolHostPath }}"
             type: DirectoryOrCreate
+{{- if $intel }}
+        - name: pdf-fonts
+          emptyDir: {}
+      # The adapter has no fallback fonts for PDFs that omit standard Latin fonts.
+      initContainers:
+        - name: prepare-pdf-fonts
+          image: {{ include "surya2ocr.llamacppImage" . | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-ec", "cp /usr/share/fonts/truetype/dejavu/*.ttf /fonts/"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: pdf-fonts
+              mountPath: /fonts
+{{- end }}
       containers:
         - name: ocradapter
           image: {{ include "surya2ocr.ocrAdapterImage" . }}
@@ -80,6 +101,11 @@ spec:
           volumeMounts:
             - name: ocr-spool
               mountPath: /var/ocr-spool
+{{- if $intel }}
+            - name: pdf-fonts
+              mountPath: /usr/share/fonts/truetype/dejavu
+              readOnly: true
+{{- end }}
           resources:
             requests:
               cpu: 100m
