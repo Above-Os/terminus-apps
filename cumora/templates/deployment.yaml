@@ -1,7 +1,7 @@
 {{- $cumoraDomainENV := split "," (.Values.domain.cumora | default "") -}}
 {{- $cumoraDomain := index $cumoraDomainENV "_0" -}}
 {{- $publicOrigin := printf "https://%s" $cumoraDomain -}}
-{{- $image := "docker.io/beclab/harveyff-cumora-server:v0.4.0" -}}
+{{- $image := "docker.io/beclab/harveyff-cumora-server:v0.21.1" -}}
 {{- $secretName := printf "%s-secrets" .Release.Name -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -22,6 +22,7 @@ spec:
       labels:
         app: cumora
       annotations:
+        checksum/codex: {{ include (print $.Template.BasePath "/codex.yaml") . | sha256sum }}
         checksum/secrets: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
@@ -29,29 +30,14 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              mkdir -p /data/uploads && chown 1000:1000 /data /data/uploads
-          securityContext:
-            runAsUser: 0
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: app-data
-              mountPath: /data
         - name: wait-for-postgres
           image: docker.io/beclab/wait-for:0.1.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args:
             - '-it'
             - '{{ .Values.postgres.host }}:{{ .Values.postgres.port | default "5432" }}'
@@ -65,6 +51,11 @@ spec:
         - name: wait-for-redis
           image: docker.io/beclab/wait-for:0.1.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           args:
             - '-it'
             - '{{ .Values.redis.host }}:{{ .Values.redis.port | default "6379" }}'
@@ -78,6 +69,11 @@ spec:
         - name: migrate
           image: {{ $image }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["npm", "run", "migrate"]
           env:
             - name: NODE_ENV
@@ -113,6 +109,11 @@ spec:
         - name: cumora
           image: {{ $image }}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - name: http
               containerPort: 5181
@@ -205,7 +206,7 @@ spec:
             failureThreshold: 12
           livenessProbe:
             httpGet:
-              path: /api/health
+              path: /api/livez
               port: http
             initialDelaySeconds: 30
             periodSeconds: 30
@@ -222,7 +223,36 @@ spec:
             - name: app-data
               mountPath: /app/server/uploads
               subPath: uploads
+        - name: codex-gateway
+          image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
+          command: ["nginx", "-g", "daemon off;"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: codex
+              containerPort: 5182
+          readinessProbe:
+            tcpSocket:
+              port: codex
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: codex-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
       volumes:
+        - name: codex-config
+          configMap:
+            name: cumora-codex
         - name: app-data
           hostPath:
             path: "{{ .Values.userspace.appData }}"
