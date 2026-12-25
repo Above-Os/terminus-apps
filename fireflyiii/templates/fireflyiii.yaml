@@ -217,6 +217,13 @@ spec:
     spec:
       containers:
         - name: cron
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/library/nginx:1.30.8-alpine3.24
           resources:
             requests:
@@ -237,7 +244,6 @@ spec:
                 TZ=UTC
               fi
               export TZ
-              mkdir -p /tmp/firefly-crontabs
               cat > /tmp/firefly-cron-request <<'REQUEST'
               status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 120 \
                 "http://fireflyiii:{{ .Values.port | default 3000 }}/api/v1/cron/$STATIC_CRON_TOKEN")
@@ -247,10 +253,20 @@ spec:
                 *) echo "Firefly III cron request failed (curl=$result, HTTP=$status)" >&2; exit 1 ;;
               esac
               REQUEST
-              cat > /tmp/firefly-crontabs/root <<'CRONTAB'
-              0 3 * * * sh /tmp/firefly-cron-request >>/proc/1/fd/2 2>&1
-              CRONTAB
-              exec crond -f -L /dev/stderr -c /tmp/firefly-crontabs
+              # BusyBox crond switches to the crontab owner. Run the daily
+              # request directly as the container user instead.
+              trap 'exit 0' TERM INT
+              last_day=""
+              while :; do
+                now=$(date +%F-%H%M)
+                day=${now%-*}
+                if [ "${now##*-}" = 0300 ] && [ "$day" != "$last_day" ]; then
+                  last_day=$day
+                  sh /tmp/firefly-cron-request || :
+                fi
+                sleep 20 &
+                wait $!
+              done
           env:
             - name: TZ
               value: {{ (default dict .Values.olaresEnv).APP_TIMEZONE | default "UTC" | quote }}
