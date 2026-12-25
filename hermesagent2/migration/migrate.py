@@ -55,8 +55,17 @@ def valid_installation(app, row):
     )
 
 
+def active_status(app, cli):
+    # After a source switch, -a may also return an uninstalled record.
+    data = json.loads(cli("market", "status", app, "-a", "-o", "json"))
+    rows = data if isinstance(data, list) else [data]
+    active = [r for r in rows if r.get("name") == app and r.get("state") != "uninstalled"]
+    require(len(active) == 1, "Check Market for one active installation of " + app)
+    return active[0]
+
+
 def state(app):
-    row = json.loads(cli("market", "status", app, "-a", "-o", "json"))
+    row = active_status(app, cli)
     require(valid_installation(app, row), "Unexpected app or version")
     return row["state"]
 
@@ -65,7 +74,7 @@ def resume_with_guard(app, cli, sleep):
     import json
 
     def blocked():
-        row = json.loads(cli("market", "status", app, "-a", "-o", "json"))
+        row = active_status(app, cli)
         return (
             row.get("name") == app
             and row.get("state") == "resumeFailed"
@@ -175,7 +184,16 @@ def events():
         re.fullmatch(r"session-[0-9a-f-]{36}", sid),
         "Cannot verify this Lares session. Start a new chat or use the signed-in remote CLI in a terminal.",
     )
-    f = Path("/data/lares/dsh-home/sessions/--app--") / sid / "session.v4.jsonl.zstd"
+    root = Path("/data/lares/dsh-home/sessions")
+    # Only the current DSH session in a known workspace can authorize this action.
+    matches = []
+    for workspace in ("--data-workspace--", "--app--"):
+        directory = root / workspace / sid
+        require(directory.resolve() == directory, "Invalid Lares session path.")
+        if directory.is_dir():
+            matches.append(directory)
+    require(len(matches) == 1, "Missing or ambiguous Lares session. Start a new chat or use the remote CLI.")
+    f = matches[0] / "session.v4.jsonl.zstd"
     require(
         f.resolve() == f and f.is_file() and f.stat().st_size < 8000000,
         "This session is unavailable. Start a fresh Lares chat or use the remote CLI.",
@@ -239,14 +257,19 @@ def classify(text, app):
         require("迁移到" not in s or "之前" in s, "Conflicting operations")
         return "rollback"
     require(re.search(MOVE, s), "Ask whether the user wants data migration.")
-    named_legacy = any(norm(title) in s for title in LEGACY_TITLES)
-    for title in LEGACY_TITLES:
-        s = s.replace(norm(title), "旧版")
-    s = s.replace(norm(PREVIOUS_TITLES[1]), "新版")
-    if named_legacy:
-        s = s.replace(norm(PREVIOUS_TITLES[0]), "新版")
-    if "新版" in s and norm(PREVIOUS_TITLES[0]) in s and not re.search(OLD, s) and not s.startswith("新版"):
-        s = s.replace(norm(PREVIOUS_TITLES[0]), "旧版")
+    # Match complete labels first. The new display name was formerly the source.
+    title, previous = map(norm, PREVIOUS_TITLES)
+    source, target, *_ = next(iter(PAIRS.values()))
+    for legacy in LEGACY_TITLES:
+        s = s.replace(norm(legacy), "旧版")
+    s = s.replace(title + "(" + source + ")", "旧版")
+    s = s.replace(previous, "新版").replace(title + "(" + target + ")", "新版")
+    if source != title:
+        s = s.replace(source, "旧版")
+    if "旧版" in s:
+        s = s.replace(title, "新版")
+    elif "新版" in s and not re.search(OLD, s):
+        s = s.replace(title, "旧版")
     s = re.sub("(?:" + FAMILIES[app] + r")2(?!\d)", "新版", s)
     old, new = re.search(OLD, s), re.search(NEW, s)
     require(not (new and old and new.start() < old.start()), "Reverse direction is unsupported.")
@@ -393,16 +416,22 @@ def requested_pair(history, users, confirmed, action, old, new):
                 )
     if choices:
         return new in choices and (old in choices or action == "rollback")
-    # Only explicit, complete text selections can substitute for a card.
-    for title in LEGACY_TITLES:
-        if text == norm(title + "→" + PREVIOUS_TITLES[0]):
+    # Ambiguous bare names require an explicit pair or a selection card.
+    if re.search(r"克隆|副本|clone|copy", text):
+        return False
+    title, previous = map(norm, PREVIOUS_TITLES)
+    if text in (norm(old + "→" + new), title + "→" + previous):
+        return True
+    for legacy in LEGACY_TITLES:
+        if text == norm(legacy) + "→" + title:
             return True
-    src, dst = map(norm, PREVIOUS_TITLES)
-    if text in (norm(old + "→" + new), norm(src + "→" + dst)):
-        return True
-    if action == "rollback" and dst in text and not re.search(r"克隆|副本|clone|copy", text):
-        return True
-    return dst in text and src in text.replace(dst, "") and not re.search(r"克隆|副本|clone|copy", text)
+    if "→" in text:
+        return False
+    if action == "rollback":
+        return previous in text or title + "(" + new + ")" in text
+    if any(norm(t) in text for t in LEGACY_TITLES):
+        return False
+    return previous in text and title in text.replace(previous, "")
 
 
 def approval(action, identity, result, receipt, pending):
