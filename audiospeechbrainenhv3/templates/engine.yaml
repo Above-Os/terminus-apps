@@ -64,6 +64,9 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: audio-engine
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -83,14 +86,6 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
@@ -99,6 +94,13 @@ spec:
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/pyannote.sh"]
           env:
@@ -156,6 +158,11 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+{{- if $isIntel }}
+            - name: data
+              mountPath: /cache/hf/openvino_cache_enhance
+              subPath: openvino_cache_enhance
+{{- end }}
             - name: data
               mountPath: /tmp
             - name: run-state
@@ -165,10 +172,6 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
