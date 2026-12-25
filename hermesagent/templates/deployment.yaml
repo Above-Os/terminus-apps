@@ -32,57 +32,8 @@
 # (NPM_CONFIG_PREFIX) so `npm install -g` and `npx` work and persist, and add
 # that prefix bin to PATH. Local `npm install` works from any writable cwd
 # (e.g. HOME=/opt/data). We do NOT mount over or re-open /opt/hermes.
-{{- $hermesImage := "beclab/harveyff-hermes-agent:v2026.8.19-uid1000" -}}
+{{- $hermesImage := "beclab/harveyff-hermes-agent:v0.23.3-uid1000-multiarch" -}}
 {{- $oe := .Values.olaresEnv | default dict }}
----
-# Loopback dashboard (no Hermes auth gate) + nginx sidecar on :9119.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: hermesagent-dashboard-proxy
-  namespace: "{{ .Release.Namespace }}"
-  labels:
-    io.kompose.service: hermesagent
-data:
-  nginx.conf: |
-    events {
-      worker_connections 1024;
-    }
-
-    http {
-      upstream hermes-dashboard {
-        server 127.0.0.1:19119;
-      }
-
-      map $http_upgrade $connection_upgrade {
-        default upgrade;
-        '' close;
-      }
-
-      server {
-        listen 9119;
-        server_name _;
-
-        client_max_body_size 100m;
-        proxy_connect_timeout 60s;
-
-        location / {
-          proxy_pass http://hermes-dashboard;
-          proxy_http_version 1.1;
-          # Loopback dashboard only accepts loopback Host/Origin (GHSA-ppp5-vxwm-4cf7).
-          proxy_set_header Host 127.0.0.1:19119;
-          proxy_set_header Origin "http://127.0.0.1:19119";
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection $connection_upgrade;
-          proxy_buffering off;
-          proxy_read_timeout 3600s;
-          proxy_send_timeout 3600s;
-        }
-      }
-    }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -100,6 +51,9 @@ spec:
     type: Recreate
   template:
     metadata:
+      annotations:
+        checksum/dashboard-proxy: {{ include (print $.Template.BasePath "/dashboard-proxy.yaml") . | sha256sum }}
+        checksum/webapp-bootstrap: {{ include (print $.Template.BasePath "/webapp-bootstrap.yaml") . | sha256sum }}
       labels:
         io.kompose.service: hermesagent
         bytetrade.io/terminal: hermesagent
@@ -137,8 +91,26 @@ spec:
                   > /opt/data/.config/letsencrypt/cli.ini
                 echo "[init] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
               fi
-              chown -R 1000:1000 /opt/data || true
-              chmod -R u+rwX,g+rwX /opt/data || true
+              # Prepare only directories created by this initContainer. Do not
+              # recursively widen permissions on user files or SSH private keys.
+              for d in /opt/data /opt/data/.olares-cli /opt/data/.olares-cli/data \
+                       /opt/data/npm-global /opt/data/npm-global/lib \
+                       /opt/data/npm-global/lib/node_modules /opt/data/npm-global/bin \
+                       /opt/data/.config /opt/data/.config/letsencrypt \
+                       /opt/data/letsencrypt /opt/data/letsencrypt/config \
+                       /opt/data/letsencrypt/work /opt/data/letsencrypt/logs; do
+                chown 1000:1000 "$d"
+                chmod u+rwX "$d"
+              done
+              if [ ! -L /opt/data/.ssh ]; then
+                mkdir -p /opt/data/.ssh
+                chown 1000:1000 /opt/data/.ssh
+                chmod 700 /opt/data/.ssh
+                if [ -f /opt/data/.ssh/id_ed25519 ] && [ ! -L /opt/data/.ssh/id_ed25519 ]; then
+                  chown 1000:1000 /opt/data/.ssh/id_ed25519
+                  chmod 600 /opt/data/.ssh/id_ed25519
+                fi
+              fi
               # Hook interactive shells into drop-to-hermes (kubectl exec is root).
               MARKER="# hermesagent: drop-to-hermes"
               for rc in /opt/data/.bashrc /opt/data/.profile; do
@@ -174,7 +146,7 @@ spec:
 
         # Materialize Linuxbrew + olares-cli + CLI shims onto the brew-volume.
         - name: init-install-brew
-          image: "beclab/harveyff-openclaw-brew-base:2026.8.24-cli"
+          image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 0
@@ -231,7 +203,7 @@ spec:
         # Flatten olares-* skills from the brew-base image (/skills-staging) into
         # /opt/data/skills (per-dir refresh; skipped if /skills-staging absent).
         - name: init-skills
-          image: "beclab/harveyff-openclaw-brew-base:2026.8.24-cli"
+          image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 0
@@ -259,6 +231,25 @@ spec:
             - mountPath: /opt/data
               name: app-data-home
 
+        - name: init-webapp
+          image: "{{ $hermesImage }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command: ["/opt/hermes/.venv/bin/python", "/opt/olares-bootstrap/bootstrap.py"]
+          env:
+            - name: HERMES_HOME
+              value: /opt/data
+            - name: HOME
+              value: /opt/data
+          volumeMounts:
+            - name: app-data-home
+              mountPath: /opt/data
+            - name: webapp-bootstrap
+              mountPath: /opt/olares-bootstrap
+              readOnly: true
+
       containers:
         # Single supervised runtime: `gateway run` registers the s6 slot,
         # supervises the gateway (auto-restart on crash), and sleeps as the
@@ -268,7 +259,8 @@ spec:
         - name: hermesagent
           image: "{{ $hermesImage }}"
           imagePullPolicy: IfNotPresent
-          # Image ENTRYPOINT should be /init + main-wrapper; only override CMD.
+          # Keep the image's entrypoint dispatcher, which starts s6 as PID 1;
+          # only override CMD.
           args:
             - gateway
             - run
@@ -388,8 +380,13 @@ spec:
             periodSeconds: 10
             failureThreshold: 60
           readinessProbe:
-            tcpSocket:
-              port: 19119
+            # The dashboard binds loopback. A kubelet TCP probe targets the Pod
+            # IP, which can fail even while the supervised dashboard is healthy.
+            exec:
+              command:
+                - /opt/hermes/.venv/bin/python3
+                - -c
+                - "import socket; socket.create_connection(('127.0.0.1', 19119), timeout=3).close()"
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 5
@@ -453,6 +450,10 @@ spec:
 
       restartPolicy: Always
       volumes:
+        - name: webapp-bootstrap
+          configMap:
+            name: hermesagent-webapp-bootstrap
+            defaultMode: 292
         - name: app-data-home
           hostPath:
             path: "{{ .Values.userspace.appData }}/home"
@@ -515,5 +516,19 @@ spec:
     - name: "8642"
       port: 8642
       targetPort: 8642
+  selector:
+    io.kompose.service: hermesagent
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermeswebapp
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  ports:
+    - name: webapp
+      port: 9120
+      targetPort: 9120
   selector:
     io.kompose.service: hermesagent

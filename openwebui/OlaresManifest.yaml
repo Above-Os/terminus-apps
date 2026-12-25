@@ -9,7 +9,7 @@ metadata:
   title: Open WebUI
   description: User-friendly WebUI for LLMs
   icon: https://app.cdn.olares.com/appstore/openwebui/icon.png
-  version: '1.0.42'
+  version: "1.0.56"
   appid: openwebui
   categories:
   - Utilities_v112
@@ -26,7 +26,8 @@ entrances:
   port: 8080
   title: Open WebUI
 spec:
-  versionName: '0.11.0'
+  runAsUser: true
+  versionName: "0.14.2"
   featuredImage: https://app.cdn.olares.com/appstore/openwebui/1.webp
   promoteImage:
   - https://app.cdn.olares.com/appstore/openwebui/1.webp
@@ -70,40 +71,28 @@ spec:
     - Continuous Updates: We are committed to improving Open WebUI with regular updates, fixes, and new features.
 
   upgradeDescription: |
-    Chart **1.0.42** (still Open WebUI **v0.11.0**, same SQLite `webui.db`).
-    - Raise SQLite `busy_timeout` to 30s so WebSocket heartbeats wait out knowledge-ingest writers instead of logging `database is locked`.
-    - Seed sidecar polls every 60s (300s when idle) instead of every 10s, and uses the same WAL / busy_timeout pragmas.
+    **1.0.56**
 
-    Packaged (Olares chart) — **1.0.38** (app image unchanged)
-    - **Image:** `docker.io/openwebui/open-webui:0.11.0`
-    - **DB backup before upgrade (default on):** **`ENABLE_WEBUI_DB_BACKUP`** defaults to **`true`**. On each new chart version, before the app starts, if `webui.db` exists and `data/backups/webui_chart_<chart-version>.db` is not there yet, the init container copies it once (same appData volume). Set **`false`** under Settings → Application → environment variables **before** upgrading to skip.
-    - **Schema migration:** v0.11.0 includes database schema changes; the bundled backup is strongly recommended. Multi-worker or load-balanced deployments must be updated together — rolling updates are not supported.
-    - **Persistent session key (default on):** **`ENABLE_WEBUI_SECRET_KEY_PERSIST`** remains **`true`** via `data/.webui_secret_key` on appData.
-    - **Existing data:** Your database under appData is kept; Open WebUI upgrades its schema automatically on startup.
+    Open WebUI 0.14.2 improves security, fixes local text-to-speech and keeps your cached models.
 
-    Open WebUI v0.10.2 → v0.11.0 — highlights
+    - Organize content in the Library, collaborate on canvases and link notes.
+    - Add home screen widgets, send audio and video to supported models and edit images.
+    - Search knowledge bases and load long conversations faster.
 
-    **Major features**
-    - **Redesigned UI** across chat, admin, menus, and settings (narrower conversation column, lighter typography, rearranged settings).
-    - **Sub-agents:** models can hand work to background helper agents (`ENABLE_SUBAGENTS` and related settings).
-    - **Folder pages, chat timers, notification targets / assistant notifications,** open link-sharing for chats (admin permission, off by default).
-    - **Chat & user variables,** LDAP group sync, shared-folder collaboration, chat fork / compact / previews, customizable keyboard shortcuts.
-    - **Files capability** for searching attachments by meaning or text; notes with full chat + attachments; OpenSERP and SearXNG client-cert web search options.
-    - **Personal usage dashboard,** memories in settings, import notes/automations, Anthropic passthrough / reasoning / structured output improvements.
+    **Before upgrading**
 
-    **Security**
-    - Security and access-control fixes (terminal HTML preview isolation, math XSS, upload parsing, chat ownership checks, Ollama version auth, and more). Updating production deployments promptly is recommended.
-    - See https://github.com/open-webui/open-webui/security
+    - Requires Olares 1.12.7 or later.
+    - Data migrates automatically. Make sure you have enough free disk space and sign in again after the upgrade.
+    - Memories in shared folders will be visible to all folder members. Delete any private memories from those folders before upgrading.
 
-    **Changed**
-    - Admin settings moved into the settings window; archived chats under Settings; shorter auto-titles without emojis (prompt editable).
-    - Usage token fields: `prompt_tokens` / `completion_tokens` are per latest call; use `input_tokens` / `output_tokens` / `total_tokens` for cumulative billing.
-    - `python-jose` and GCS storage emulator no longer bundled in the image.
+    **1.0.55**
 
-    **Performance**
-    - Broad server-side speedups for chat search, streaming, Redis, model lists, knowledge bases, web search parsing, and filter handling.
-
-    Full release notes: https://github.com/open-webui/open-webui/releases/tag/v0.11.0
+    Open WebUI 0.14.0 adds:
+    - Share project folders, models, and knowledge bases with teams. Assign folder tasks and track them on a board.
+    - Keep personal memories within a project folder. Open a citation beside the chat to see the supporting passage, or jump to the cited PDF page when page information is available.
+    - Run programmable automations on a schedule or from a webhook. Sync editable calendars in both directions with CalDAV.
+    This update migrates the database. Back up the database and uploaded files and allow for downtime.
+    https://github.com/open-webui/open-webui/releases/tag/v0.14.0
 
   developer: OpenWebUI
   website: https://openwebui.com/
@@ -112,11 +101,16 @@ spec:
   locale:
   - en-US
   - zh-CN
+  - de-DE
+  - es-ES
+  - it-IT
+  - fr-FR
+  - ja-JP
   doc: https://docs.openwebui.com/
   license:
-  - text: MIT
-    url: https://github.com/open-webui/open-webui?tab=MIT-1-ov-file#readme
-  limitedCpu: 2000m
+  - text: Open WebUI License
+    url: https://github.com/open-webui/open-webui/blob/v0.14.2/LICENSE
+  limitedCpu: 4000m
   limitedDisk: 10Gi
   requiredCpu: 50m
   requiredDisk: 100Mi
@@ -128,16 +122,15 @@ spec:
 permission:
   appCache: true
   appData: true
-  userData:
-  - Home/Huggingface
 options:
+  mobileSupported: true
   apiTimeout: 0
   analytics:
     enabled: false
   dependencies:
   - name: olares
     type: system
-    version: '>=1.12.6-0'
+    version: '>=1.12.7-0'
   resetCookie:
     enabled: false
 envs:
@@ -163,7 +156,7 @@ envs:
   editable: true
   applyOnChange: true
   default: "true"
-  description: "Back up webui.db once per new chart version before the app starts (saved to data/backups/ on the same appData volume). Recommended before upgrades that include schema migrations. Set to false to skip the backup for a rollout."
+  description: "Create and integrity-check a SQLite backup including committed WAL data once per new chart version before the app starts (saved to data/backups/ on the same appData volume). Recommended before upgrades that include schema migrations. Set to false to skip the backup for a rollout."
 - envName: ENABLE_WEBUI_SECRET_KEY_PERSIST
   required: false
   type: bool

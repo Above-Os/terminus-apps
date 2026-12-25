@@ -1,8 +1,8 @@
 # Lares
 
-Chat shell on Olares: DeepSeek Harness (dsh web) UI wired to Olares Router.
+Chat on Olares, wired to Router.
 
-Current Chart version: **0.23.0** (must match `Chart.yaml` / `OlaresManifest.yaml`).
+See `Chart.yaml` for the chart and application versions. `values.yaml` pins the preview image by digest.
 
 ## Chart ownership (test / public index)
 
@@ -19,7 +19,7 @@ owners:
 |------|-------------|
 | Olares | >= 1.12.7 |
 | Dependency | Router (`>=1.0.0`) |
-| Arch | `amd64` |
+| Arch | `amd64`, `arm64` |
 
 ## Install
 
@@ -27,4 +27,6 @@ owners:
 2. Confirm Router is running.
 3. Open the Lares entrance and chat.
 
-Auth is the in-cluster app identity (`x-caller-appid`). The default model, web search, and voice input are chosen in Settings.
+Auth is the in-cluster app identity (`x-caller-appid`) plus the person logged
+into this Lares (`x-bfl-user` / `OLARES_USERNAME`). Image jobs in FlowStudio
+must belong to that person, not the shared FlowStudio chart owner.

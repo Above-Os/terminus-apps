@@ -1,0 +1,47 @@
+metadata:
+  description: "Base genérica del motor Ollama. Elija cualquier modelo de la biblioteca Ollama en la instalación vía env. llm-init y el motor de inferencia comparten el estado de ejecución mediante Common y pueden ejecutarse en nodos distintos."
+  title: Ollama Engine Base
+
+spec:
+  upgradeDescription: |
+    **1.3.28**
+
+    - Se requiere Olares 1.12.7 o posterior. Las nuevas instancias funcionan sin privilegios de root y comparten modelos descargados y etiquetas. Si eliminas una etiqueta, el cambio afecta a todas las instancias que la usan.
+    - Cada instancia nueva guarda su propia clave. Si una instancia anterior no puede guardarla, puede usar una identidad temporal al reiniciarse. La clave original se conserva. Para acceder a modelos privados, crea una instancia nueva y autoriza su clave pública.
+
+    **1.3.23**
+
+    Ollama 0.40.25 mejora las llamadas a herramientas y avisa si una descarga GGUF queda incompleta.
+
+  fullDescription: |
+    **NOTA IMPORTANTE**  
+    Esta app es una plantilla y no puede usarse sola. Para usarla, configure las variables de entorno siguientes para conectar un modelo concreto.
+
+    **Guía de configuración de variables de entorno**
+    - `MODEL_SOURCE`: `ollama://<model>:<tag>`. Fuente de la biblioteca Ollama para descargar su modelo, p. ej. `ollama://qwen3.5:2b` o `ollama://gemma3:27b`. Explore modelos en https://ollama.com/library.
+    - `MODEL_NAME`: `<model>:<tag>`. Nombre de su modelo — la cadena tras `ollama://` en `MODEL_SOURCE`, p. ej. `qwen3.5:2b`. También se usa como alias OpenAI.
+    - `MODEL_MODE`: `chat` o `embedding`. Use `chat` para modelos conversacionales; `embedding` para modelos de embedding.
+    - `MODEL_SUPPORTS`: Capacidades del modelo (Vision / Tools / Thinking / None). Elija lo que su modelo admite. Consulte la página del modelo en ollama.com/library.
+    - `ENGINE_ARGS`: `OLLAMA_KEEP_ALIVE=-1 OLLAMA_CONTEXT_LENGTH=65536 ...`. El chart usa por defecto `-1` en el daemon ollama (siempre en VRAM); no lo reenvía llm-init.
+    - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`. Nivel de log del contenedor llm-init.
+    - `OLLAMA_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria de modelo necesaria. En NVIDIA establece `nvidia.com/gpumem` en MiB; en Spark, la memoria del pod.
+
+    **Cómo funciona**
+    Primero, `llm-init` descarga su modelo de la biblioteca Ollama y lo prepara; luego el daemon Ollama empieza a servir el modelo cuando está listo. Ambas partes se ejecutan por separado pero comparten archivos e información de progreso.
+
+    **Stack**
+    - **Daemon Ollama** (puerto 11434): descarga y sirve el modelo
+    - **llm-init** (puerto 8090): dirige la descarga, muestra progreso y proporciona la API OpenAI, haciendo proxy a Ollama
+
+    **Modos de acelerador**
+    | Modo           | Dispositivo       | Detalles                                                             |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Establezca `OLLAMA_REQUIRED_GPU_MEMORY`; Ollama usa GPU por defecto  |
+    | `nvidia-gb10`  | GPU (Spark)       | Como arriba, pero la memoria la gestiona el pod                      |
+
+    **Almacenamiento de modelos**
+    Todos los modelos descargados se guardan en la carpeta compartida `appCommon/ollama`. Todas las apps basadas en Ollama comparten esta ubicación, así los blobs se deduplican por digest entre instalaciones.
+
+    **Consejos de recursos**
+    - CPU, RAM y GPU se autoconfiguran según el chart; los ajustes de disco son fijos.
+    - Para modelos grandes (p. ej. gemma3:27b), establezca `OLLAMA_CONTEXT_LENGTH` y `OLLAMA_KV_CACHE_TYPE` en `ENGINE_ARGS` para equilibrar longitud de contexto y uso de VRAM.

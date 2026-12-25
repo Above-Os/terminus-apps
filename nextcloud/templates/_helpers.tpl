@@ -5,8 +5,14 @@ Referenced by nginx-configmap.yaml; checksum in Deployment triggers rollout on c
 {{- define "nextcloud.nginx.conf" -}}
 server {
     listen 8080;
-    access_log /usr/local/openresty/nginx/logs/access.log;
-    error_log /usr/local/openresty/nginx/logs/error.log;
+    access_log /dev/stdout;
+    error_log /dev/stderr;
+
+    client_body_temp_path /tmp/client_body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
 
     client_max_body_size 512m;
 
@@ -23,6 +29,14 @@ server {
     proxy_set_header upgrade $http_upgrade;
     proxy_set_header connection "upgrade";
 
+    location ^~ /office/ {
+        proxy_pass http://nextcloud-office:8080/;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host/office;
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        proxy_read_timeout 3600s;
+        proxy_buffering off;
+    }
     location = /healthz {
         access_log off;
         return 200 'ok\n';

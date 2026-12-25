@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: markitdown
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  replicas: {{ .Values.workloads.markitdown.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: markitdown
+  template:
+    metadata:
+      annotations:
+        checksum/mcp-runtime: {{ include (print $.Template.BasePath "/mcp-runtime.yaml") . | sha256sum }}
+      labels:
+        app: markitdown
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: markitdown
+          image: beclab/harveyff-markitdown-mcp:0.1.9-olares.8@sha256:60445066178c4739510ba80be2c93a171c9a9d9174533b78dad167f355bf106b
+          imagePullPolicy: IfNotPresent
+          env:
+            # Per-user Router entrance: Olares mesh authenticates this app.
+            - name: ROUTER_BASE_URL
+              value: {{ printf "https://router.%s/v1" (((.Values.user).zone) | default "") | quote }}
+            - name: ROUTER_OCR_MODEL
+              value: default-ocr
+            - name: OCR_TIMEOUT_SECONDS
+              value: '180'
+          ports:
+            - name: mcp
+              containerPort: 3001
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: '2', memory: 2Gi}
+          readinessProbe:
+            tcpSocket: {port: mcp}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          startupProbe:
+            tcpSocket: {port: mcp}
+            failureThreshold: 30
+            periodSeconds: 5
+          volumeMounts:
+            - name: mcp-runtime
+              mountPath: /opt/olares-mcp
+              readOnly: true
+            - name: documents
+              mountPath: /workdir
+              readOnly: true
+      volumes:
+        - name: mcp-runtime
+          configMap:
+            name: markitdown-mcp-runtime
+        - name: documents
+          hostPath:
+            path: '{{ ((.Values.userspace).userData) | default "" }}/Documents/MarkItDown'
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: markitdown
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  selector:
+    app: markitdown
+  ports:
+    - name: mcp
+      port: 3001
+      targetPort: mcp

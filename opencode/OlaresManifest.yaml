@@ -11,7 +11,7 @@ metadata:
   description: The open source AI coding agent
   appid: opencode
   title: OpenCode
-  version: '1.0.24'
+  version: '1.0.32'
   categories:
   - Developer Tools
   - Productivity_v112
@@ -24,7 +24,7 @@ permission:
   userData:
   - Home
 spec:
-  versionName: '1.18.18'
+  versionName: '1.19.6'
   promoteImage:
   - https://app.cdn.olares.com/appstore/opencode/1.webp
   - https://app.cdn.olares.com/appstore/opencode/2.webp
@@ -33,7 +33,6 @@ spec:
 
     - Support LSPs to automatically load appropriate LSPs for LLMs
     - Multi-session Launch multiple agents in parallel in the same project
-    - Share Link Share any session link for reference or debugging
     - GitHub Copilot Sign in with GitHub to use your Copilot account
     - ChatGPT Plus/Pro Login with OpenAI to use your ChatGPT Plus or Pro account
     - Arbitrary Models supports 75+ LLM providers with Models.dev, including native models
@@ -42,29 +41,10 @@ spec:
     Usage:
     - Open the app and use the Web UI in your browser.
     - On first open, click Add Project and choose workspace (your Code directory at /home/opencode/workspace). The browser remembers this project for later visits (OpenCode Web stores opened projects in localStorage).
-    - Configure your LLM provider and API keys in the Web UI.
+    - If no provider is configured, OpenCode adds Olares Router and selects default-chat. An existing provider is left unchanged. Other providers and API keys can still be set in the Web UI.
     - Your code workspace is mounted at /home/opencode/workspace (linked to your Home/Code directory).
   upgradeDescription: |
-    Upgrade OpenCode to v1.18.18 (`beclab/opencode:1.18.18.1`).
-
-    Olares: baked `@olares/cli` upgraded to 1.12.7-cli.0 (from 1.12.6-cli.2).
-    certbot (Let's Encrypt) is pre-installed in the image; init-home
-    installs a `~/.local/bin/certbot` wrapper so `certbot` works for uid 1000
-    without manual `--config-dir` flags (state under `$HOME/.config/letsencrypt`).
-
-    Web UI: on first open, choose Add Project → workspace
-    (`/home/opencode/workspace`); the browser remembers the project afterward
-    (upstream Web still stores opened projects in localStorage).
-
-    Upstream highlights (v1.18.17–v1.18.18): clearer session compaction for
-    smaller models; Copilot PDF attachments; Muse/Moonshot/Kimi system prompts;
-    capped session retries with jitter; default model follows server config;
-    xAI xhigh reasoning fix.
-
-    Optional app-level HTTP basic auth via `OPENCODE_SERVER_PASSWORD` unchanged
-    (off by default; username `OPENCODE_SERVER_USERNAME`, default `opencode`).
-
-    Full release notes: https://github.com/anomalyco/opencode/releases/tag/v1.18.18
+    Upgrade OpenCode to v1.19.6. The bundled Bun runtime is updated to 1.4.4 with security fixes. Sessions with many images no longer send oversized requests, and a request that is too large now starts compaction and a retry instead of failing. Failed TUI worker requests return an error instead of hanging. Chat with the Olares Router default-chat model no longer fails with "max_tokens 32000 is more than model default-chat can produce": OpenCode now asks for at most 16384 output tokens. The cap applies to every provider. If a model with a lower output limit fails with "max_tokens 16384 is more than model ... can produce", for example a local model with under 64K of context, set the OPENCODE_OUTPUT_TOKEN_MAX environment variable in Settings to the limit shown in the error. Release notes: https://github.com/anomalyco/opencode/releases/tag/v1.19.6
   developer: Anomaly
   website: https://opencode.ai/
   sourceCode: https://github.com/anomalyco/opencode
@@ -72,6 +52,11 @@ spec:
   locale:
   - en-US
   - zh-CN
+  - de-DE
+  - es-ES
+  - it-IT
+  - fr-FR
+  - ja-JP
   doc: https://opencode.ai/docs
   license:
   - text: MIT
@@ -106,7 +91,7 @@ envs:
     type: bool
     editable: true
     default: "true"
-    description: "Run a privileged Docker-in-Docker sidecar so `docker`, `docker compose` and `docker buildx` work in the terminal (via DOCKER_HOST=tcp://localhost:2375). Uses extra CPU/RAM/disk under app data. Disable if your environment forbids privileged containers."
+    description: "Run a privileged Docker-in-Docker sidecar so `docker`, `docker compose` and `docker buildx` work in the terminal (via DOCKER_HOST=tcp://localhost:2375). Image layers use node-local cache, because JuiceFS cannot store overlay2. Disable if your environment forbids privileged containers."
   - envName: OPENCODE_SERVER_PASSWORD
     required: false
     applyOnChange: true
@@ -121,6 +106,13 @@ envs:
     editable: true
     default: "opencode"
     description: "OpenCode server basic-auth username used only when OPENCODE_SERVER_PASSWORD is set. Default: opencode."
+  - envName: OPENCODE_OUTPUT_TOKEN_MAX
+    required: false
+    applyOnChange: true
+    type: int
+    editable: true
+    default: "16384"
+    description: "Largest max_tokens OpenCode requests for one response, for every provider. Default: 16384. A model whose output limit is lower rejects the request: Olares Router reports \"max_tokens 16384 is more than model <name> can produce; its largest backend tops out at <N> output tokens\". This happens with a local model whose context is under 64K (Olares sets its output limit to a quarter of the context) or a cloud model with a smaller output limit. Set this to the <N> in the error or lower."
 options:
   apiTimeout: 0
   allowedOutboundPorts:

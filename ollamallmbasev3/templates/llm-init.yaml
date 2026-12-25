@@ -74,13 +74,27 @@ spec:
         io.kompose.service: llm-init
     spec:
       restartPolicy: Always
+      volumes:
+        - name: run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
       containers:
         - name: llm-init
-          image: docker.io/beclab/llm-init:v1.3.1
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/llm-init:v1.7.29
           imagePullPolicy: IfNotPresent
           env:
             - name: ENGINE_KIND
               value: ollama
+            - name: RUN_DIR
+              value: /run/llm-init
             - name: ENGINE_ARGS
               value: "{{ $engineArgs }}"
             - name: MODEL_NAME
@@ -101,6 +115,12 @@ spec:
               value: json
             - name: APP_URL
               value: "https://{{ $ollamaclientDomain }}"
+          volumeMounts:
+            - name: run-state
+              mountPath: /run/llm-init
+            - name: run-state
+              mountPath: /run/llm-init/wrappers
+              subPath: wrappers
           ports:
             - name: http
               containerPort: 8090

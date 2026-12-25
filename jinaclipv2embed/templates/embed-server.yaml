@@ -11,7 +11,8 @@
 {{- $useOpenVino := eq (include "jinaclipv2embed.useOpenVino" .) "true" -}}
 {{- $isNvidia := or (eq $gpuType "nvidia") (eq $gpuType "nvidia-gb10") -}}
 {{- $isGb10 := eq $gpuType "nvidia-gb10" -}}
-{{- $isIntelMode := eq $gpuType "intel" -}}
+{{- $isIntelDgpu := eq $gpuType "intel-gpu" -}}
+{{- $isIntelMode := or (eq $gpuType "intel") $isIntelDgpu -}}
 {{- $gpuObj := .Values.GPU | default dict -}}
 {{- $cudaMajor := $gpuObj.Cuda | default 12 -}}
 {{- $embedTag := include "jinaclipv2embed.embedTag" . -}}
@@ -30,14 +31,8 @@
 {{- $embedImage = printf "docker.io/beclab/embed-server:%s-onnx-cuda12" $embedTag -}}
 {{- end -}}
 {{- end -}}
-{{- $embedDevice := "cpu" -}}
-{{- if $useOpenVino -}}
-{{- $embedDevice = "igpu" -}}
-{{- else if $isNvidia -}}
-{{- $embedDevice = "cuda" -}}
-{{- end -}}
 {{- $needDri := $isIntelMode -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -46,7 +41,7 @@ metadata:
   namespace: '{{ .Release.Namespace }}'
   labels:
     io.kompose.service: embed-server
-  {{- if $isNvidia }}
+  {{- if or $isNvidia $isIntelDgpu }}
   annotations:
     applications.app.bytetrade.io/gpu-inject: "embed-server"
   {{- end }}
@@ -62,6 +57,11 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: embed-server
+{{- if $isIntelDgpu }}
+      annotations:
+        gpu.bytetrade.io/required-gpu-memory: "{{ $gpuMem }}"
+        gpu.bytetrade.io/limited-gpu-memory: "12288Mi"
+{{- end }}
     spec:
       restartPolicy: Always
       volumes:
@@ -95,8 +95,8 @@ spec:
           env:
             - name: MODEL_ID
               value: "{{ $modelId }}"
-            - name: EMBED_DEVICE
-              value: "{{ $embedDevice }}"
+            - name: ACCELERATOR
+              value: "{{ $gpuType }}"
             - name: EMBED_HOST
               value: "0.0.0.0"
             - name: EMBED_PORT
@@ -105,6 +105,13 @@ spec:
               value: /cache/hf/hub
             - name: WAIT_TIMEOUT
               value: "3600"
+            # Source the helpers llm-init publishes into RUN_DIR instead of a
+            # copy inlined in this chart: supervise_engine ships with the
+            # llm-init image, so a fix to it arrives with an image bump. The
+            # ConfigMap carries no fallback copy -- pinning llm-init below the
+            # version that publishes it would leave the wrapper waiting.
+            - name: WRAPPER_COMMON
+              value: /run/llm-init/wrappers/common.sh
 {{- if $hfEndpoint }}
             - name: HF_ENDPOINT
               value: "{{ $hfEndpoint }}"

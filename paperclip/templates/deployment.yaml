@@ -1,5 +1,7 @@
 {{- $paperclipDomainENV := split  ","  .Values.domain.paperclip -}}
 {{- $paperclipDomain := index $paperclipDomainENV "_0" -}}
+{{- $paperclipImage := "ghcr.io/paperclipai/paperclip:2026.1005.0" -}}
+{{- $brewBaseImage := "beclab/harveyff-openclaw-brew-base:2026.9.2-cli" -}}
 
 ---
 apiVersion: apps/v1
@@ -24,9 +26,11 @@ spec:
         bytetrade.io/terminal: paperclip
     spec:
       securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
       initContainers:
-      - name: init-permissions
+      - name: init-home
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         imagePullPolicy: IfNotPresent
         command:
@@ -41,7 +45,7 @@ spec:
               /paperclip/instances/default/secrets
             printf '%s\n' '#!/bin/sh' 'cd /app && exec pnpm paperclipai "$@"' > /paperclip/.local/bin/paperclipai
             chmod 755 /paperclip/.local/bin/paperclipai
-            PATH_MARKER="# paperclip: brew-path"
+            PATH_MARKER="# paperclip: brew-path-v2"
             for rc in /paperclip/.bashrc /paperclip/.profile; do
               if ! grep -qF "$PATH_MARKER" "$rc" 2>/dev/null; then
                 {
@@ -50,32 +54,31 @@ spec:
                   echo 'export HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/home/linuxbrew/.linuxbrew}"'
                   echo 'export HOMEBREW_NO_AUTO_UPDATE="${HOMEBREW_NO_AUTO_UPDATE:-1}"'
                   echo 'export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-/paperclip/.npm-global}"'
-                  echo 'export PATH="/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+                  echo 'export PATH="/usr/local/bin:/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/linuxbrew/.linuxbrew/opt/unzip/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"'
                 } >> "$rc"
               fi
             done
-            fix_dir() {
-              for d in "$@"; do
-                [ -e "$d" ] || continue
-                chown -R 1000:1000 "$d" 2>/dev/null || true
-                chmod -R u+rwX,g+rwX "$d" 2>/dev/null || true
-              done
-            }
-            fix_dir /paperclip /tmp
-            echo "[init-permissions] /paperclip and /tmp ready (owner=1000:1000)"
+            echo "[init-home] /paperclip ready"
         volumeMounts:
           - name: data
             mountPath: /paperclip
-          - name: tmp-volume
-            mountPath: /tmp
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: init-install-dev
-        image: "beclab/harveyff-openclaw-brew-base:2026.5.29-cli"
+        image: "{{ $brewBaseImage }}"
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
-          runAsGroup: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
           - /bin/bash
           - -c
@@ -92,12 +95,26 @@ spec:
               echo "[init-install-dev] materializing brew base to appData..."
               cp -a /brew-staging/.linuxbrew/. /home/linuxbrew/.linuxbrew/
             fi
-            chown -R 1000:1000 /home/linuxbrew || true
+            export PATH="/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:$PATH"
+            export HOMEBREW_PREFIX=/home/linuxbrew/.linuxbrew HOMEBREW_NO_AUTO_UPDATE=1
+            export HOME=/paperclip XDG_CONFIG_HOME=/paperclip/.config
+            if ! brew trust --tap steipete/tap; then
+              echo "[init-install-dev] Could not trust steipete/tap. Check Homebrew settings before using this tap." >&2
+            fi
             echo "[init-install-dev] done"
         volumeMounts:
+          - name: data
+            mountPath: /paperclip
           - name: brew-volume
             mountPath: /home/linuxbrew
       - name: wait-for-postgres
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -106,13 +123,9 @@ spec:
         imagePullPolicy: IfNotPresent
       containers:
         - name: paperclip
-          image: beclab/paperclipai-paperclip:sha-a0f7d3d
+          image: "{{ $paperclipImage }}"
           imagePullPolicy: IfNotPresent
-          command:
-            - node
-            - --import
-            - ./server/node_modules/tsx/dist/loader.mjs
-            - server/dist/index.js
+          # Use the official tini/entrypoint and server CMD with UID 1000.
           ports:
             - containerPort: 3100
           env:
@@ -139,7 +152,7 @@ spec:
             - name: NPM_CONFIG_PREFIX
               value: "/paperclip/.npm-global"
             - name: PATH
-              value: "/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              value: "/usr/local/bin:/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/linuxbrew/.linuxbrew/opt/unzip/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             - name: PAPERCLIP_DEPLOYMENT_MODE
               value: "authenticated"
             - name: PAPERCLIP_DEPLOYMENT_EXPOSURE
@@ -206,6 +219,12 @@ spec:
               name: brew-volume
             - mountPath: /tmp
               name: tmp-volume
+          startupProbe:
+            tcpSocket:
+              port: 3100
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
           readinessProbe:
             tcpSocket:
               port: 3100
@@ -221,11 +240,9 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
         - name: paperclip-cli
-          image: beclab/paperclipai-paperclip:sha-a0f7d3d
+          image: "{{ $paperclipImage }}"
           imagePullPolicy: IfNotPresent
-          command:
-            - sleep
-            - infinity
+          args: ["sleep", "infinity"]
           startupProbe:
             exec:
               command:
@@ -255,7 +272,7 @@ spec:
             - name: NPM_CONFIG_PREFIX
               value: "/paperclip/.npm-global"
             - name: PATH
-              value: "/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              value: "/usr/local/bin:/app/node_modules/.bin:/opt/venvs/hermes/bin:/paperclip/.local/bin:/paperclip/.npm-global/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/linuxbrew/.linuxbrew/opt/unzip/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
             - name: PAPERCLIP_DEPLOYMENT_MODE
               value: "authenticated"
             - name: PAPERCLIP_DEPLOYMENT_EXPOSURE

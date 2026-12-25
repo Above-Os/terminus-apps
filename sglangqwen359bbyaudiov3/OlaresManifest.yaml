@@ -1,0 +1,236 @@
+olaresManifest.version: '0.12.0'
+olaresManifest.type: app
+apiVersion: 'v3'
+metadata:
+  name: sglangqwen359bbyaudiov3
+  icon: https://app.cdn.olares.com/appstore/llm/sgl/qwen.png
+  description: "Qwen3.5-9B (AWQ-4bit) served with SGLang, reserving 15Gi (15360Mi) GPU memory so it can run alongside audio models. llm-init and the inference engine share runtime state through Common and can run on different nodes."
+  appid: sglangqwen359bbyaudiov3
+  title: Qwen3.5-9B by Audio
+  version: 1.0.7
+  categories:
+  - AI
+  - models
+  tags:
+  - llm
+sharedEntrances:
+  - name: sglangqwen359bbyaudiov3
+    host: sharedentrances-api
+    port: 0
+    title: Qwen3.5-9B by Audio
+    invisible: true
+    authLevel: internal
+    icon: https://app.cdn.olares.com/appstore/llm/sgl/qwen.png
+entrances:
+  - name: sglangclient
+    port: 8090
+    host: download-svc
+    title: Qwen3.5-9B by Audio
+    icon: https://app.cdn.olares.com/appstore/llm/sgl/qwen.png
+    openMethod: window
+    authLevel: internal
+#   sglangqwen359bbyaudiov3 — engine Deployment (== appid / Release.Name)
+#   llminit          — llm-init / entrance Deployment
+workloadReplicas:
+  sglangqwen359bbyaudiov3: 1
+  llminit: 1
+spec:
+  runAsUser: true
+  onlyAdmin: true
+  versionName: 'cyankiwi/Qwen3.5-9B-AWQ-4bit'
+  upgradeDescription: |
+    v1.0.7: Run setup as a normal user. The root permission-fix step is removed, and runtime-state migration now runs as user 1000. Existing models, settings and the shared model cache are kept.
+  fullDescription: |
+    **Model Overview**
+    Qwen3.5-9B is a dense vision-language model from the Qwen series (Alibaba). It supports thinking, tool calling, and vision in a compact 9B footprint. This app serves the `AWQ-4bit` quantized weights from `cyankiwi/Qwen3.5-9B-AWQ-4bit` via SGLang.
+
+    A practical choice when you need a capable multimodal model with lower resource requirements. Qwen3.5 models support thinking, tools, and vision for chat and agent workflows.
+
+    **Preset Configuration**
+    - Model: `cyankiwi/Qwen3.5-9B-AWQ-4bit`
+    - Capabilities: thinking, tools, vision
+    - Engine args: `--context-length 65536 --mem-fraction-static 0.8 --chunked-prefill-size 2048 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --kv-cache-dtype fp8_e4m3`
+    - Required GPU memory: `15Gi (15360Mi)`
+    - SGLang excels at prefix caching and structured output (JSON, tool calls, agents); prefix caching is enabled by default.
+
+
+    **Accelerator modes**
+    | Mode           | Device            | Details                                                              |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Uses `15360Mi` GPU memory; static pool capped at 80% and 12Gi  |
+    | `nvidia-gb10`  | GPU (Spark)       | Same as `nvidia`: `15Gi (15360Mi)` memory, managed by the pod                  |
+    
+    **How It Works**
+    First, Model Console downloads the model and gets it ready, then SGLang starts serving the model when it's ready. These two parts run in separate Deployments, sharing the HF cache via App Common and transient run-state via App Cache.
+
+    **Stack**
+    - **SGLang** (port 30000): runs the model and serves API requests
+    - **Model Console** (port 8090): downloads the model, shows progress, and provides the OpenAI API, proxying to SGLang
+
+    **Model Storage**
+    All model files are stored in a shared folder at `appCommon/huggingface`, mounted as `/cache/hf/hub`. All similar apps use this location for models.
+
+
+  developer: Alibaba
+  website: https://qwen.ai/home
+  sourceCode: https://github.com/QwenLM/Qwen3
+  submitter: Olares
+  locale:
+    - en-US
+    - zh-CN
+    - de-DE
+    - es-ES
+    - it-IT
+    - fr-FR
+    - ja-JP
+  license:
+    - text: Apache-2.0
+      url: https://huggingface.co/Qwen/Qwen3.5-9B
+
+  accelerator:
+    #   nvidia       — discrete GPU; SGLANG_REQUIRED_GPU_MEMORY -> gpumem
+    #   nvidia-gb10  — DGX Spark unified memory; same env -> pod memory
+    - mode: nvidia
+      limitedCpu: "15360m"
+      requiredCpu: "1400m"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      # Engine MEMORY_REQUEST 6Gi + llm-init <= requiredMemory 7Gi; MEMORY_LIMIT 30Gi + llm-init 2Gi <= limitedMemory 32Gi
+      limitedMemory: "32Gi"
+      requiredMemory: "7Gi"
+      requiredGPUMemory: "15360Mi"
+      limitedGPUMemory: "15360Mi"
+    - mode: nvidia-gb10
+      limitedCpu: "15360m"
+      requiredCpu: "1400m"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      limitedMemory: "48Gi"
+      requiredMemory: "32Gi"
+
+  supportArch:
+    - amd64
+    - arm64
+permission:
+  appCache: true
+  appData: true
+  appCommon: true
+options:
+  apiTimeout: 0
+  LLMGatewaySupported: true
+  shared: true
+  templateOnly: false
+  dependencies:
+    - name: olares
+      version: '>=1.12.6-0'
+      type: system
+envs:
+  # Model is preset for this app; these values are fixed and not user-editable.
+  - envName: MODEL_SOURCE        # example: hf://openai/gpt-oss-20b
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "hf://cyankiwi/Qwen3.5-9B-AWQ-4bit"
+    description: "Example: hf://openai/gpt-oss-20b. The HuggingFace source to download your model. Use a repo with `.safetensors` weights. Optionally append `--include <file>` or `--revision <sha>`."
+    regex: "^hf://"
+  - envName: MODEL_NAME          # example: openai/gpt-oss-20b
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "cyankiwi/Qwen3.5-9B-AWQ-4bit"
+    description: "Example: openai/gpt-oss-20b. The name of your model — use the string after `hf://` in MODEL_SOURCE. This is also used as the OpenAI alias and SGLang `--model-path`."
+  - envName: MODEL_MODE
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "chat"
+    options:
+    - title: Chat
+      value: chat
+    - title: Embedding
+      value: embedding
+  - envName: MODEL_SUPPORTS
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "thinking,tools,vision"
+    multiSelect: true
+    splitter: ","
+    options:
+    - title: Vision
+      value: vision
+    - title: Tools
+      value: tools
+    - title: Thinking
+      value: thinking
+    - title: None
+      value: none
+    description: "The model capabilities. Pick what your model supports. If no extra capabilities, pick None."
+  - envName: ENGINE_ARGS
+    required: true
+    default: "--context-length 65536 --mem-fraction-static 0.8 --chunked-prefill-size 2048 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --kv-cache-dtype fp8_e4m3"
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "SGLang flags. The preset uses 64K context, FP8 E4M3 KV, automatic request concurrency and 2048-token chunked prefill. The wrapper sets the static pool to min(0.80, 12Gi / visible GPU memory), overriding --mem-fraction-static."
+  - envName: LOG_LEVEL
+    required: false
+    type: string
+    editable: true
+    applyOnChange: true
+    default: "info"
+    options:
+    - title: Debug
+      value: debug
+    - title: Info
+      value: info
+    - title: Warn
+      value: warn
+    - title: Error
+      value: error
+  - envName: HF_ENDPOINT
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_USER_HUGGINGFACE_SERVICE
+  - envName: HF_TOKEN
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_USER_HUGGINGFACE_TOKEN
+  - envName: SGLANG_CPU_REQUEST    # default: 1150m
+    required: true
+    default: "1150m"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: SGLANG_MEMORY_REQUEST # sum with llm-init <= requiredMemory 7Gi
+    required: true
+    default: "6Gi"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: SGLANG_CPU_LIMIT      # default: 6
+    required: true
+    default: "6"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: SGLANG_MEMORY_LIMIT # 30Gi + llm-init 2Gi <= limitedMemory 32Gi
+    required: true
+    default: "30Gi"
+    type: string
+    editable: false
+    applyOnChange: false
+  - envName: SGLANG_REQUIRED_GPU_MEMORY  # GPU modes: 8Gi/8192/8192Mi -> bare-MiB gpumem; cpu: ignored
+    required: true
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "15360Mi"
+    description: "Example: `8Gi`, `8192`, or `8192Mi`. GPU memory required for the model. On NVIDIA this sets `nvidia.com/gpumem` in MiB. On Spark it sets pod memory."
+    regex: "^[0-9]+(Gi|Mi)?$"

@@ -1,28 +1,29 @@
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default (include "dotsocr.modelName" .) -}}
-{{- $engineArgs := $oe.ENGINE_ARGS | default "-ngl 99" -}}
+{{- $engineArgs := $oe.ENGINE_ARGS | default "-ngl 99 -c 16384 -np 1" -}}
+{{- $maxOutputTokens := $oe.OCR_MAX_OUTPUT_TOKENS | default "12288" -}}
 {{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
 {{- $cpuRequest := trim ($oe.LLAMACPP_CPU_REQUEST | default "1500m") -}}
 {{- $memRequest := trim ($oe.LLAMACPP_MEMORY_REQUEST | default "1Gi") -}}
 {{- $cpuLimit := trim ($oe.LLAMACPP_CPU_LIMIT | default "4") -}}
-{{- $memLimit := trim ($oe.LLAMACPP_MEMORY_LIMIT | default "4Gi") -}}
-{{- $gpuType := .Values.gpu | default "" -}}
-{{- if not $gpuType -}}
-{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}
-{{- end -}}
+{{- $memLimit := trim ($oe.LLAMACPP_MEMORY_LIMIT | default "12Gi") -}}
+{{- $gpuType := include "dotsocr.gpuType" . -}}
+{{- $engineImage := include "dotsocr.llamacppImage" . -}}
 {{- /* Do not fail() on cpu/intel: Market check-chart helm-renders mode=cpu to extract images.
-       Installability is gated by OlaresManifest accelerator (nvidia / nvidia-gb10 only). */ -}}
+       Installability is gated by OlaresManifest accelerator. */ -}}
 {{- $isCpuMode := or (eq $gpuType "cpu") (eq $gpuType "intel") -}}
+{{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
-{{- $gpuMiB := include "dotsocr.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "11Gi") -}}
+{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $isIntelGpu) -}}
+{{- $gpuMiB := include "dotsocr.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "7Gi") -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
 {{- end -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
-# llama.cpp CUDA engine. Deployment name == Release.Name (allowMultipleInstall).
+# llama.cpp CUDA/SYCL engine. Deployment name == Release.Name (allowMultipleInstall).
 # Service name MUST be "llamacpp" (OCRAdapter LLAMACPP_URL default).
 apiVersion: apps/v1
 kind: Deployment
@@ -33,6 +34,7 @@ metadata:
     io.kompose.service: llamacpp
   annotations:
     applications.app.bytetrade.io/gpu-inject: "llamacpp"
+    dotsocr.io/engine-image: {{ $engineImage | quote }}
 spec:
   replicas: {{ .Values.workloads.dotsocr.replicaCount }}
   selector:
@@ -45,6 +47,13 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
+{{- if $isIntelGpu }}
+      # Intel device plugins expose a card, not a VRAM resource. app-service
+      # reads these annotations to preserve the selected memory quota.
+      annotations:
+        gpu.bytetrade.io/required-gpu-memory: "{{ $gpuMiB }}Mi"
+        gpu.bytetrade.io/limited-gpu-memory: "{{ $gpuMiB }}Mi"
+{{- end }}
     spec:
       restartPolicy: Always
       volumes:
@@ -60,9 +69,23 @@ spec:
           configMap:
             name: llm-init-wrappers
             defaultMode: 0555
+{{- if $isIntelGpu }}
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+        - name: drm
+          hostPath:
+            path: /sys/class/drm
+            type: Directory
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 10Gi
+{{- end }}
       containers:
         - name: llamacpp
-          image: {{ include "dotsocr.llamacppImage" . }}
+          image: {{ $engineImage | quote }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
@@ -76,6 +99,10 @@ spec:
               value: "3600"
             - name: ENGINE_ARGS
               value: "{{ $engineArgs }}"
+            - name: OCR_MAX_OUTPUT_TOKENS
+              value: "{{ $maxOutputTokens }}"
+            - name: OLARES_GPU_MODE
+              value: {{ $gpuType | quote }}
             - name: WRAPPER_COMMON
               value: /run/llm-init/wrappers/common.sh
             - name: HF_HUB_CACHE
@@ -112,17 +139,25 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
+{{- if $isIntelGpu }}
+            - name: dri
+              mountPath: /dev/dri
+            - name: drm
+              mountPath: /sys/class/drm
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if and (not $isCpuMode) (not $unifiedMem) }}
+{{- if $needNvidiaGpumem }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if and (not $isCpuMode) (not $unifiedMem) }}
+{{- if $needNvidiaGpumem }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---

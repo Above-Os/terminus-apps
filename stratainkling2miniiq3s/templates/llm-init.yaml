@@ -1,0 +1,259 @@
+{{- $dom := .Values.domain | default dict -}}
+{{- $us := .Values.userspace | default dict -}}
+{{- $appCommon := $us.appCommon | default "/olares/common" -}}
+{{- $strataclientDomainENV := split "," ($dom.strataclient | default "localhost") -}}
+{{- $strataclientDomain := index $strataclientDomainENV "_0" -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelMode := $oe.MODEL_MODE | default "" -}}
+{{- $supportsGroups := dict
+      "vision" "supports_vision"
+      "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
+      "thinking" "supports_reasoning,supports_reasoning_effort"
+      "none" ""
+      "embedding" "" -}}
+{{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
+{{- $expandedSupports := list -}}
+{{- range $tok := splitList "," $modelSupports -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- if hasKey $supportsGroups $tok -}}
+{{- $mapped := index $supportsGroups $tok -}}
+{{- if $mapped -}}
+{{- $expandedSupports = append $expandedSupports $mapped -}}
+{{- end -}}
+{{- else -}}
+{{- $expandedSupports = append $expandedSupports $tok -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $modelSupports = join "," $expandedSupports -}}
+{{- $engineArgs := $oe.ENGINE_ARGS | default "" -}}
+{{- $logLevel := $oe.LOG_LEVEL | default "info" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+{{- $runStateHostPath := include "strata.runStateHostPath" . -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llminit
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: llm-init
+spec:
+  replicas: {{ .Values.workloads.llminit.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: llm-init
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: llm-init
+    spec:
+      restartPolicy: Always
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ $appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ $runStateHostPath }}"
+            type: DirectoryOrCreate
+      initContainers:
+        - name: update-model-card
+          image: {{ .Values.images.llmInit | quote }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python3", "-I", "-c"]
+          args:
+            - |
+              import json
+              import os
+              import tempfile
+              from pathlib import Path
+
+              root = Path('/run/llm-init')
+              card = root / 'model-spec.json'
+              marker = root / '.model-spec-reseeded'
+              if marker.exists():
+                  raise SystemExit(0)
+              try:
+                  with os.fdopen(os.open(card, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as source:
+                      spec = json.load(source)
+              except FileNotFoundError:
+                  # No saved settings. Let llm-init create the card from the current chart.
+                  raise SystemExit(0)
+
+              if not isinstance(spec, dict) or not spec.get('name'):
+                  raise SystemExit('Invalid model card. Restore the original before restarting.')
+              supports = spec.get('supports') or {}
+              rules = spec.get('parameter_rules') or []
+              if not isinstance(supports, dict) or not isinstance(rules, list):
+                  raise SystemExit('Invalid model capabilities. Original card kept.')
+              if 'supports_reasoning_effort' in supports or any(rule.get('name') == 'reasoning_effort' for rule in rules):
+                  raise SystemExit(0)
+              if supports.get('supports_reasoning') is False:
+                  raise SystemExit(0)
+              supports.update(supports_reasoning=True, supports_reasoning_effort=True)
+              rules.append(dict(name='reasoning_effort', type='string', default='high',
+                                options='none minimal low medium high xhigh max'.split()))
+              spec.update(supports=supports, parameter_rules=rules)
+              with tempfile.NamedTemporaryFile('w', dir=root, delete=False) as tmp:
+                  try:
+                      json.dump(spec, tmp, ensure_ascii=False, indent=2)
+                      tmp.flush()
+                      os.fsync(tmp.fileno())
+                      os.replace(tmp.name, card)
+                  finally:
+                      Path(tmp.name).unlink(missing_ok=True)
+              print('Added reasoning effort to the saved model card.')
+          volumeMounts:
+            - {name: run-state, mountPath: /run/llm-init}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+      containers:
+        - name: llm-init
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: {{ .Values.images.llmInit | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HF_HUB_CACHE
+              value: {{ include "strata.hfPath" . | quote }}
+            - name: ENGINE_KIND
+              value: strata
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_SOURCE
+              value: {{ $modelSource | quote }}
+            - name: MODEL_MODE
+              value: "{{ $modelMode }}"
+{{- if $modelSupports }}
+            - name: MODEL_SUPPORTS
+              value: "{{ $modelSupports }}"
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT }}
+            - name: MODEL_REASONING_EFFORT
+              value: {{ . | quote }}
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT_DEFAULT }}
+            - name: MODEL_REASONING_EFFORT_DEFAULT
+              value: {{ . | quote }}
+{{- end }}
+            - name: ENGINE_ARGS
+              value: {{ $engineArgs | quote }}
+            - name: HF_ENABLE_XET
+              value: "true"
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: "{{ $hfEndpoint }}"
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: HF_TOKEN
+{{- end }}
+            - name: RUN_DIR
+              value: /run/llm-init
+            - name: PORT
+              value: "8090"
+            - name: LOG_LEVEL
+              value: "{{ $logLevel }}"
+            - name: LOG_FORMAT
+              value: json
+            - name: APP_URL
+              value: "https://{{ $strataclientDomain }}"
+          ports:
+            - name: http
+              containerPort: 8090
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: hf-cache
+              mountPath: {{ include "strata.hfPath" . }}
+            - name: run-state
+              mountPath: /run/llm-init
+            # Olares prepares these fixed subpaths, including repository parents
+            # that the engine may have created while mounting its working directory.
+            - {name: hf-cache, mountPath: /prepare/locks, subPath: .locks}
+{{- range $repo := list "models--ISTA-DASLab--Inkling-2-Mini-GSQ-RCO-GGUF" "models--strata-engine--Inkling-2-Mini-Strata" "models--strata-engine--Inkling-2-Mini-DFlash2" }}
+            - {name: hf-cache, mountPath: /prepare/repos/{{ $repo }}, subPath: {{ $repo }}}
+            - {name: hf-cache, mountPath: /prepare/repo-locks/{{ $repo }}, subPath: .locks/{{ $repo }}}
+{{- range $dir := list "blobs" "refs" "snapshots" }}
+            - {name: hf-cache, mountPath: /prepare/{{ $dir }}/{{ $repo }}, subPath: {{ $repo }}/{{ $dir }}}
+{{- end }}
+{{- end }}
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: download-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8090
+  type: ClusterIP

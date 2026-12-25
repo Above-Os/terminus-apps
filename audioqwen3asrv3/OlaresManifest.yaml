@@ -4,10 +4,10 @@ apiVersion: 'v3'
 metadata:
   name: audioqwen3asrv3
   icon: https://app.cdn.olares.com/appstore/audioengines/qwen/icon.png
-  description: "Qwen3-ASR 1.7B for offline + streaming STT."
+  description: A multilingual speech recognition model for recorded and live audio
   appid: audioqwen3asrv3
   title: Qwen3-ASR 1.7B
-  version: '1.0.7'
+  version: '1.0.38'
   categories:
     - AI
     - models
@@ -36,44 +36,41 @@ workloadReplicas:
   audioqwen3asrv3: 1
   llminit: 1
 spec:
+  upgradeDescription: |
+    v1.0.38: Engine v1.1.53: on Intel GPUs, when the GPU turns a batch down for lack of memory, the transcripts that follow are no longer garbled, and batch sizing on Intel Arc reads GPU memory more accurately.
+    v1.0.37: Engine v1.1.52 transcribes recordings longer than 90 seconds in pieces cut at pauses on Intel GPUs, so GPU memory no longer grows with the length of the recording, and batch transcription on Intel Arc stays within its GPU memory.
+    v1.0.36: Engine v1.1.50 loads the model once on Intel GPUs, so the Intel GPU memory requirement drops to `5Gi`. Recordings longer than 30 seconds are no longer cut off.
+    v1.0.33: Reset stale runtime state while preserving model configuration, and wait for cleanup before starting the engine.
+    v1.0.32: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
   onlyAdmin: true
   versionName: 'Qwen/Qwen3-ASR-1.7B'
   fullDescription: |
-    **Model Overview**
-    Qwen3-ASR 1.7B for offline + streaming STT.
+    Qwen3-ASR 1.7B converts spoken audio in multiple languages into written text. It can transcribe a complete recording or process live audio while it is arriving.
 
-    **Configuration**
-    - Model: `Qwen/Qwen3-ASR-1.7B`
-    - Source: `hf://Qwen/Qwen3-ASR-1.7B`
-    - Capabilities: `stt,stt_stream`
-    - Required GPU memory: `12Gi`
-    - Engine: Qwen ASR (qwen-asr / vLLM)
+    **Key features**
+    - Transcribe speech in multiple languages.
+    - Process complete audio recordings.
+    - Support streaming recognition for live audio.
+    - Make transcription available to compatible Olares applications.
 
-    **How It Works**
-    First, Model Console (llm-init) downloads the model and gets it ready, then the
-    audio engine starts serving when the download sentinel appears. llm-init reverse-proxies
-    `/v1/*` to the engine and serves its control plane / dashboard on `/`.
+    A compatible NVIDIA GPU with at least `12Gi` of GPU memory is required.
 
-    **Stack**
-    - **audio engine**: Qwen ASR (qwen-asr / vLLM) (port 8000); self-reports `/v1/models` + `/metrics`
-    - **Model Console (llm-init)**: Downloads the model, shows progress, OpenAI API on 8090
-
-    **Model Storage**
-    All model files are stored in a shared folder at `appCommon/huggingface`, mounted as `/cache/hf/hub`.
-
-  upgradeDescription: |
-    v1.0.0: Initial release.
-
-  developer: beclab
-  website: https://github.com/beclab/llm-init
-  sourceCode: https://github.com/beclab/audio-engines
+  developer: Alibaba
+  website: https://qwen.ai/
+  sourceCode: https://huggingface.co/Qwen/Qwen3-ASR-1.7B
   submitter: Olares
   locale:
     - en-US
     - zh-CN
+    - fr-FR
+    - de-DE
+    - ja-JP
+    - it-IT
+    - es-ES
+  doc: https://huggingface.co/Qwen/Qwen3-ASR-1.7B
   license:
-    - text: MIT
-      url: https://github.com/beclab/llm-init
+    - text: Apache-2.0
+      url: https://huggingface.co/Qwen/Qwen3-ASR-1.7B
 
   accelerator:
     # Sum rule: accelerator >= engine + llm-init (200m/256Mi req, 1/4Gi lim).
@@ -93,6 +90,24 @@ spec:
       limitedDisk: 200Gi
       limitedMemory: "16Gi"
       requiredMemory: "12544Mi"
+    # Intel iGPU: engine request 6Gi / limit 16Gi + llm-init 256Mi/4Gi. Request is not the limit. No GPU-memory field.
+    - mode: intel
+      limitedCpu: "7"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "20Gi"
+      requiredMemory: "6400Mi"
+    # Intel Arc: discrete, 5Gi (one OpenVINO load, int8 decoder). GPU-memory field is for the installer. The pod only bind-mounts /dev/dri, same as Speakrs, for both intel and intel-gpu.
+    - mode: intel-gpu
+      limitedCpu: "7"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "20Gi"
+      requiredMemory: "4352Mi"
+      requiredGPUMemory: "5Gi"
+      limitedGPUMemory: "5Gi"
 
   supportArch:
     - amd64
@@ -108,7 +123,7 @@ options:
   templateOnly: false
   dependencies:
     - name: olares
-      version: '>=1.12.6-0'
+      version: '>=1.12.7-0'
       type: system
 envs:
   - envName: MODEL_SOURCE
@@ -200,23 +215,41 @@ envs:
     type: string
     editable: true
     applyOnChange: true
+    # No default: nvidia/gb10 → audio-qwen:v1.1.53; intel/intel-gpu → audio-qwen-ov:v1.1.53.
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use
+      docker.io/beclab/audio-qwen:v1.1.53; intel and intel-gpu use
+      docker.io/beclab/audio-qwen-ov:v1.1.53. Filling this REPLACES that choice for every mode."
   - envName: ENGINE_ARGS
     required: false
     type: string
     editable: true
     applyOnChange: true
-    # Left blank on purpose: the built-in depends on the card, which a static default cannot express.
+    # Left blank on purpose: `--max-model-len` depends on the card, which a static default cannot express.
     description: "Engine-native flags (llm-init ENGINE_ARGS). Left empty, the chart uses
-      \"--max-model-len 8192 --enforce-eager\", and 3072 instead of 8192 on a gb10, whose unified
-      memory leaves a smaller KV budget after the encoder. Whatever is here REPLACES that whole
-      list, so carry the flags over when adding one."
+      \"--max-model-len 8192 --enforce-eager --repetition-detection\",
+      and 3072 instead of 8192 on a gb10, whose unified memory leaves a smaller KV budget after
+      the encoder. On the integrated GPU only (mode intel, not intel-gpu), when the smallest
+      node reports under 48Gi of memory, that empty value also gains --batch-max-spans 8, so
+      each call carries at most eight spans. Arc is discrete and is not capped. At 48Gi or more,
+      on any other mode, or when the total cannot be read, an empty box leaves batching sized
+      by the engine. Whatever is here
+      REPLACES that whole list, so carry the flags over when adding one."
+  - envName: ENGINE_MAX_CONCURRENCY
+    required: false
+    type: int
+    editable: true
+    applyOnChange: true
+    default: "3"
+    description: "How many transcriptions and live streams Router may send this engine at once.
+      They still run one step at a time on the GPU, so more streams make each one slower;
+      at 1, a second caller is refused while the first is open."
   - envName: HF_ENDPOINT
     required: false
     applyOnChange: true
     valueFrom:
-      envName: OLARES_USER_HUGGINGFACE_SERVICE
+      envName: OLARES_SYSTEM_HUGGINGFACE_SERVICE
   - envName: HF_TOKEN
     required: false
     applyOnChange: true
     valueFrom:
-      envName: OLARES_USER_HUGGINGFACE_TOKEN
+      envName: OLARES_SYSTEM_HUGGINGFACE_TOKEN

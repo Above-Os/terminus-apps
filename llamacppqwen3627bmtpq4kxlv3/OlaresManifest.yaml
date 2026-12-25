@@ -4,10 +4,10 @@ apiVersion: 'v3'
 metadata:
   name: llamacppqwen3627bmtpq4kxlv3
   icon: https://app.cdn.olares.com/appstore/llm/llamacpp/qwen.png
-  description: "Qwen3.6-27B MTP UD-Q4_K_XL served with llama.cpp."
+  description: "Qwen3.6-27B MTP UD-Q4_K_XL served with llama.cpp. llm-init and the inference engine share runtime state through Common and can run on different nodes."
   appid: llamacppqwen3627bmtpq4kxlv3
   title: Qwen3.6-27B MTP (llama.cpp)
-  version: '1.0.16'
+  version: '1.0.30'
   categories:
   - AI
   - models
@@ -35,9 +35,28 @@ workloadReplicas:
   llamacppqwen3627bmtpq4kxlv3: 1
   llminit: 1
 spec:
+  runAsUser: true
   onlyAdmin: true
   versionName: 'unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL'
   upgradeDescription: |
+    **1.0.30**
+
+    Only the Intel discrete GPU engine runs as root to access the GPU. The Model Console and other compute modes run as a regular user.
+
+    Requires Olares 1.12.7 or later. Olares prepares the model directories. The app reuses settings in Common and no longer imports older settings from Cache. Back up any settings stored only in Cache before upgrading.
+
+    Adds support for Intel discrete GPUs with 26 GiB of video memory. The NVIDIA and GB10 engine now uses llama.cpp b11718 with CUDA 13. The default MTP depth remains 2. Custom arguments are preserved.
+
+    v1.0.25: Updated Model Console (llm-init) to v1.7.26. The model card now lists the supported reasoning effort levels and the default level.
+
+    v1.0.24: Store Model Console runtime state in Common so the console and inference engine can run on different nodes. Use existing Common configuration first; otherwise migrate configuration from the local legacy Cache directory, or initialize new state in Common. Retry shared helper reads during engine startup to tolerate cross-node file updates.
+
+    v1.0.23: Model Console (llm-init) updated to v1.7.21.
+
+    v1.0.22: Model Console upgrades to llm-init v1.7.19.
+
+    v1.0.21: Budget host memory for the GPU memory that time-slicing evicts into RAM (engine limit 30Gi→38Gi, request 6Gi→7Gi, limitedMemory 32Gi→40Gi, requiredMemory 7Gi→8Gi). The old limit was already fully consumed, which cost the container an OOM kill whenever another model took the card. GPU quota unchanged.
+
     v1.0.15: Lower the NVIDIA host-memory reservation so 1.12.6 timeslice nodes can install more easily (engine request 21Gi→6Gi, chart requiredMemory 22Gi→7Gi). GPU quota unchanged.
 
     v1.0.11: bump llm-init to v1.3.8.
@@ -62,8 +81,8 @@ spec:
     **Preset Configuration**
     - Model: `unsloth/Qwen3.6-27B-MTP-GGUF:UD-Q4_K_XL`
     - Capabilities: thinking, tools
-    - Engine args: `-c 100352 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2` (98K context, MTP draft-2, full GPU offload, q8_0 KV cache)
-    - MTP adds modest VRAM overhead; if OOM at full 98K context, reduce `-c` (e.g. `-c 65536`).
+    - Engine args: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2` (128K context, MTP draft-2, full GPU offload, q8_0 KV cache)
+    - MTP adds modest VRAM overhead; if OOM at full 128K context, reduce `-c` (e.g. `-c 65536`).
     - Required GPU memory: `23Gi`
 
     **Accelerator modes**
@@ -72,11 +91,16 @@ spec:
     | `nvidia`       | GPU (CUDA)        | Uses `23Gi` GPU memory; `-ngl all` for full GPU  |
     | `nvidia-gb10`  | GPU (Spark)       | Like above, but memory is managed by the pod     |
     
+    **Intel acceleration**
+    - `intel-gpu`: Intel discrete GPU, 26Gi VRAM and 6Gi system-memory reservation (40Gi limit).
+    - Engine image: `beclab/ggml-org-llama.cpp:server-intel-b11718`.
+    - Intel preset: `-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2 -b 512 -ub 256 --offline`. Custom engine arguments are preserved.
+
     **How It Works**
     First, Model Console downloads the model and gets it ready, then `llama.cpp` starts serving when ready. MTP (`--spec-type draft-mtp`) uses the model's built-in draft head to predict multiple tokens per step for higher decode throughput.
 
     **Stack**
-    - **llama.cpp** (`server-cuda12-b10068`): Runs the model and serves API requests (port 8081)
+    - **llama.cpp** (`server-cuda13-b11718`): Runs the model and serves API requests (port 8081)
     - **Model Console**: Downloads the model, shows progress, and provides the OpenAI API on port 8090, proxying to `llamacpp`
 
     **Model Storage**
@@ -90,6 +114,11 @@ spec:
   locale:
     - en-US
     - zh-CN
+    - de-DE
+    - es-ES
+    - it-IT
+    - fr-FR
+    - ja-JP
   license:
     - text: Apache-2.0
       url: https://huggingface.co/unsloth/Qwen3.6-27B-MTP-GGUF
@@ -102,9 +131,12 @@ spec:
       requiredCpu: "1300m"
       requiredDisk: 50Mi
       limitedDisk: 500Gi
-      # Engine MEMORY_REQUEST 6Gi + llm-init <= requiredMemory 7Gi; MEMORY_LIMIT 30Gi + llm-init 2Gi <= limitedMemory 32Gi
-      limitedMemory: "32Gi"
-      requiredMemory: "7Gi"
+      # MEMORY_LIMIT 38Gi = anon under 1Gi + the gpumem that mode-2 eviction spills
+      # into host RAM as unreclaimable UVM pages + GGUF page cache headroom.
+      # Engine MEMORY_REQUEST 7Gi + llm-init 256Mi <= requiredMemory 8Gi;
+      # MEMORY_LIMIT 38Gi + llm-init 2Gi <= limitedMemory 40Gi.
+      limitedMemory: "40Gi"
+      requiredMemory: "8Gi"
       requiredGPUMemory: "23Gi"
       limitedGPUMemory: "24Gi"
     - mode: nvidia-gb10
@@ -114,6 +146,16 @@ spec:
       limitedDisk: 500Gi
       limitedMemory: "48Gi"
       requiredMemory: "32Gi"
+
+    - mode: intel-gpu
+      limitedCpu: "15360m"
+      requiredCpu: "1100m"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      requiredMemory: "6Gi"
+      limitedMemory: "40Gi"
+      requiredGPUMemory: "26Gi"
+      limitedGPUMemory: "26Gi"
 
   supportArch:
     - amd64
@@ -128,7 +170,7 @@ options:
   templateOnly: false
   dependencies:
     - name: olares
-      version: '>=1.12.6-0'
+      version: '>=1.12.7-0'
       type: system
 envs:
   # Model is preset for this app; these values are fixed and not user-editable.
@@ -176,6 +218,20 @@ envs:
     - title: None
       value: none
     description:  "The model capabilities. Pick what your model supports, if no extra capabilities, pick None."
+  - envName: MODEL_REASONING_EFFORT
+    required: false
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "none,high"
+    description: "The reasoning_effort levels published on the model card."
+  - envName: MODEL_REASONING_EFFORT_DEFAULT
+    required: false
+    type: string
+    editable: false
+    applyOnChange: false
+    default: "high"
+    description: "The default reasoning_effort level published on the model card."
   - envName: ENGINE_ARGS         # example: -c 8192 -ngl all -fa on
     required: true
     default: "-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2"
@@ -214,9 +270,9 @@ envs:
     type: string
     editable: false
     applyOnChange: false
-  - envName: LLAMACPP_MEMORY_REQUEST # sum with llm-init <= requiredMemory 7Gi
+  - envName: LLAMACPP_MEMORY_REQUEST # sum with llm-init <= requiredMemory 8Gi
     required: true
-    default: "6Gi"
+    default: "7Gi"
     type: string
     editable: false
     applyOnChange: false
@@ -226,9 +282,9 @@ envs:
     type: string
     editable: false
     applyOnChange: false
-  - envName: LLAMACPP_MEMORY_LIMIT # 30Gi + llm-init 2Gi <= limitedMemory 32Gi
+  - envName: LLAMACPP_MEMORY_LIMIT # 38Gi + llm-init 2Gi <= limitedMemory 40Gi
     required: true
-    default: "30Gi"
+    default: "38Gi"
     type: string
     editable: false
     applyOnChange: false

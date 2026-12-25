@@ -1,4 +1,4 @@
-﻿---
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,17 +18,20 @@ spec:
       labels:
         app: owncast
     spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       containers:
         - name: owncast
-          image: "docker.io/beclab/owncast-owncast:0.2.3"
+          image: owncast/owncast:0.3.0
+          imagePullPolicy: IfNotPresent
           ports:
-            - containerPort: 8080
-            - containerPort: 1935
+            - name: http
+              containerPort: 8080
+            - name: rtmp
+              containerPort: 1935
           env:
-            - name: PGID
-              value: "0"
-            - name: PUID
-              value: "0"
             - name: TZ
               value: Etc/UTC
           resources:
@@ -41,15 +44,35 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+          startupProbe:
+            httpGet:
+              path: /
+              port: http
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+              scheme: HTTP
+            timeoutSeconds: 5
+            periodSeconds: 20
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+              scheme: HTTP
+            timeoutSeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
       volumes:
         - name: data
           hostPath:
             {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
             path: "{{ .Values.userspace.appData }}/data"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/owncast/data"
-              {{- end }}
             {{- else }}
             path: "{{ .Values.userspace.appData }}/owncast/data"
             {{- end }}
