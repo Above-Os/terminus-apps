@@ -19,9 +19,9 @@
 {{- $engineArgs = "-ngl 99 -c 16384 -np 1 --image-min-tokens 2048" -}}
 {{- end -}}
 {{- $isAmdGpu := eq $gpuType "amd-gpu" -}}
-{{- $needDri := or $isAmdGpu $isIntelGpu -}}
+{{- $isDiscreteGpu := or $isAmdGpu $isIntelGpu -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
-{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $needDri) -}}
+{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $isDiscreteGpu) -}}
 {{- $gpuMiB := include "surya2ocr.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "10Gi") -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
@@ -53,7 +53,7 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
-{{- if $needDri }}
+{{- if $isDiscreteGpu }}
       # AMD/Intel device plugins expose a card, not a VRAM resource. app-service
       # reads these annotations to preserve the selected memory quota.
       annotations:
@@ -75,21 +75,7 @@ spec:
           configMap:
             name: llm-init-wrappers
             defaultMode: 0555
-{{- if $isAmdGpu }}
-        - name: kfd
-          hostPath:
-            path: /dev/kfd
-            type: CharDevice
-{{- end }}
-{{- if $needDri }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
+{{- if $isDiscreteGpu }}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -169,15 +155,7 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
-{{- if $isAmdGpu }}
-            - name: kfd
-              mountPath: /dev/kfd
-{{- end }}
-{{- if $needDri }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
+{{- if $isDiscreteGpu }}
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
