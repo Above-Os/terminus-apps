@@ -46,6 +46,21 @@ def stage(src, dst):
                   "Could not verify copy in " + src.name)
             target.chmod(0o700 if mode & 0o111 else 0o600)
 
+def same_tree(left, right):
+    # Both trees have passed inspect(). Compare bytes even for same-size edits.
+    if set(os.listdir(left)) != set(os.listdir(right)):
+        return False
+    for item in left.iterdir():
+        other = right / item.name
+        if item.is_dir() != other.is_dir():
+            return False
+        if item.is_dir():
+            if not same_tree(item, other):
+                return False
+        elif not filecmp.cmp(item, other, shallow=False):
+            return False
+    return True
+
 work.mkdir(mode=0o700, exist_ok=True)
 meta = work.lstat()
 check(stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.getuid() and not meta.st_mode & 0o077,
@@ -63,18 +78,39 @@ for name in ['uploads']:
     ready, saved = work / (name + ".ready"), work / (name + ".original")
     temp = work / (name + ".partial")
     populated = directory(dest) if os.path.lexists(dest) else False
-    if not os.path.lexists(ready):
-        if os.path.lexists(saved):
-            check(populated and directory(saved), "Incomplete restore for " + name)
+    pending = os.path.lexists(ready)
+    old = cache / name
+    imported = work / (name + ".import")
+    has_cache = legacy and os.path.lexists(old) and directory(old)
+    if os.path.lexists(saved):
+        check(directory(saved), "Empty original for " + name)
+        if not pending:
+            check(populated, "Incomplete restore for " + name)
             continue
+        # The source was renamed before the crash. Never replace a new live tree.
+        check(not has_cache, "Conflicting Cache for " + name)
+        check(not populated and directory(ready), "Conflicting restore for " + name)
+        inspect(saved)
+        check(inspect(ready)[1] and same_tree(saved, ready), "Staged copy differs from original for " + name)
+    else:
         source = dest
-        old = cache / name
-        if legacy and os.path.lexists(old) and directory(old) and not (work / (name + ".import")).exists():
-            check(not populated, "Both Cache and Data contain " + name)
-            source = old
-        elif not populated:
+        if has_cache:
+            if populated:
+                # A previous directory in the same migration may already be live.
+                check(not pending and imported.is_file(), "Both Cache and Data contain " + name)
+                inspect(old)
+                inspect(dest)
+                check(same_tree(old, dest), "Cache changed after import for " + name)
+            else:
+                source = old
+        if source == dest and not populated:
+            check(not pending, "Missing source for " + name)
             continue
         size, writable = inspect(source)
+        if pending:
+            # Rollback may have changed the source after the previous copy.
+            check(directory(ready), "Invalid staged copy for " + name)
+            shutil.rmtree(ready)
         if source == dest and writable:
             continue
         check(not temp.is_symlink(), "Invalid staging directory")
@@ -94,8 +130,8 @@ for name in ['uploads']:
     if populated:
         check(not os.path.lexists(saved), "Conflicting destination for " + name)
         dest.rename(saved)
-    else:
-        (work / (name + ".import")).touch(exist_ok=True)
+    elif not os.path.lexists(saved):
+        imported.touch(exist_ok=True)
     ready.replace(dest)
     print("[storage] published", name, flush=True)
 (work / "complete").unlink(missing_ok=True)
