@@ -74,7 +74,7 @@ spec:
           const stage = path.join(vault, 'copy');
           const ready = path.join(vault, 'ready');
           const pending = path.join(vault, 'pending');
-          let needsCopy = false;
+          let needsCopy = false, linkedEntry;
           function stat(file) {
             try { return fs.lstatSync(file); }
             catch (err) { if (err.code !== 'ENOENT') throw err; }
@@ -87,6 +87,8 @@ spec:
           }
           function measure(file) {
             const s = fs.lstatSync(file);
+            // Do not follow links or reject them on a no-copy startup.
+            if (s.isSymbolicLink()) { linkedEntry = file; return 0; }
             if (s.uid !== process.getuid()) needsCopy = true;
             if (s.isFile()) return Math.max(s.size, 4096);
             if (!s.isDirectory()) throw Error('Unsupported legacy entry: ' + file);
@@ -135,6 +137,7 @@ spec:
           }
           const bytes = measure(src);
           if (needsCopy) {
+            if (linkedEntry) throw Error('Check symlink before copying storage: ' + linkedEntry);
             const { bavail, bsize } = fs.statfsSync(root);
             if (bavail * bsize < bytes * 1.1 + 67108864)
               throw Error('Insufficient space for a verified storage copy');
