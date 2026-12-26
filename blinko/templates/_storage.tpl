@@ -1,6 +1,6 @@
 {{- define "blinko.prepareStorage" -}}
 # The platform creates empty subPath directories before this container starts.
-import fcntl, filecmp, os, shutil, stat, sys
+import fcntl, filecmp, os, shutil, stat, sys, tempfile
 from pathlib import Path
 
 os.umask(0o077)
@@ -18,17 +18,17 @@ def directory(path):
     return any(path.iterdir())
 
 def inspect(folder):
-    size, writable = 0, True
+    size, writable = 4096, os.access(folder, os.R_OK | os.W_OK | os.X_OK)
     for path in folder.iterdir():
         meta = path.lstat()
         if stat.S_ISDIR(meta.st_mode):
             child_size, child_ok = inspect(path)
             writable &= child_ok
-            size += child_size + 4096
+            size += child_size
         else:
             check(stat.S_ISREG(meta.st_mode), "Unsupported link or special file in " + folder.name)
             size += meta.st_size + 4096
-        writable &= os.access(path, os.W_OK)
+        writable &= os.access(path, os.R_OK | os.W_OK)
     return size, writable
 
 def stage(src, dst):
@@ -64,8 +64,9 @@ work.mkdir(mode=0o700, exist_ok=True)
 meta = work.lstat()
 check(stat.S_ISDIR(meta.st_mode) and meta.st_uid == os.getuid() and not meta.st_mode & 0o077,
       "Unsafe migration directory")
-if (work / "done").is_file():
-    sys.exit(0)
+done = work / "done"
+check(not os.path.lexists(done) or stat.S_ISREG(done.lstat().st_mode), "Invalid completion marker")
+# A completed import does not guarantee that files created on rollback are writable.
 
 for name in ['data']:
     dest = root / name
@@ -73,11 +74,16 @@ for name in ['data']:
     temp = work / (name + ".partial")
     populated = directory(dest) if os.path.lexists(dest) else False
     pending = os.path.lexists(ready)
+    if os.path.lexists(saved) and not pending:
+        # Previous copy was published. Reserve its backup before another repair.
+        check(directory(saved), "Empty original for " + name)
+        check(populated or done.exists(), "Incomplete restore for " + name)
+        if not populated or inspect(dest)[1]:
+            continue
+        archive = Path(tempfile.mkdtemp(prefix="rollback-", dir=work))
+        saved.rename(archive / saved.name)
     if os.path.lexists(saved):
         check(directory(saved), "Empty original for " + name)
-        if not pending:
-            check(populated, "Incomplete restore for " + name)
-            continue
         # The source was renamed before the crash. Never replace a new live tree.
         check(not populated and directory(ready), "Conflicting restore for " + name)
         inspect(saved)
@@ -102,7 +108,7 @@ for name in ['data']:
         print("[storage] staging", name, flush=True)
         try:
             stage(source, temp)
-            check(inspect(temp) == (size, True), "Incomplete copy for " + name)
+            check(inspect(temp) == (size, True) and same_tree(source, temp), "Incomplete copy for " + name)
             temp.rename(ready)
         except BaseException:
             shutil.rmtree(temp, ignore_errors=True)
@@ -113,5 +119,6 @@ for name in ['data']:
         dest.rename(saved)
     ready.replace(dest)
     print("[storage] published", name, flush=True)
-(work / "done").touch(exist_ok=False)
+if not done.exists():
+    done.touch(exist_ok=False)
 {{- end -}}
