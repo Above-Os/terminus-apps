@@ -1,4 +1,5 @@
 """Replace legacy root-owned entries before LangBot opens its data volumes."""
+import filecmp
 import os
 import shutil
 import stat
@@ -15,6 +16,15 @@ def remove_copy(path):
         path.unlink(missing_ok=True)
 
 
+def size(path):
+    entry = path.lstat()
+    if stat.S_ISDIR(entry.st_mode):
+        return 4096 + sum(size(child) for child in path.iterdir())
+    if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+        raise ValueError(f"Unsupported entry: {path}")
+    return max(entry.st_size, 4096)
+
+
 def copy_entry(source, dest):
     mode = source.lstat().st_mode
     if stat.S_ISLNK(mode):
@@ -25,7 +35,10 @@ def copy_entry(source, dest):
             copy_entry(child, dest / child.name)
         dest.chmod(stat.S_IMODE(mode) & 0o777 | 0o700)
     elif stat.S_ISREG(mode):
-        shutil.copy2(source, dest)
+        shutil.copyfile(source, dest)
+        if not filecmp.cmp(source, dest, shallow=False):
+            raise RuntimeError(f"Verification failed for {source}")
+        shutil.copystat(source, dest)
         dest.chmod(stat.S_IMODE(mode) & 0o777 | 0o600)
     else:
         raise ValueError(f"Unsupported entry: {source}")
@@ -40,11 +53,13 @@ def migrate(root):
     record, staged = work / "target", work / "copy"
 
     def recover():
-        if not record.exists():
+        if not os.path.lexists(record):
             return
+        if record.is_symlink() or not record.is_file():
+            raise ValueError(f"Invalid migration record: {record}")
         relative, backup_name = os.fsdecode(record.read_bytes()).split("\0")
         target = root / relative
-        if (not target.is_relative_to(root) or ".." in Path(relative).parts
+        if (not relative or Path(relative).is_absolute() or target == root or not target.is_relative_to(root) or ".." in Path(relative).parts
                 or target.parent.resolve() != target.parent
                 or backup_name != Path(backup_name).name
                 or not backup_name.startswith(target.name + BACKUP)):
@@ -52,9 +67,12 @@ def migrate(root):
         backup = target.with_name(backup_name)
         if not os.path.lexists(target):
             # Only a completed copy can reach this state. The original is at backup.
-            if not backup.is_dir() or not staged.is_dir():
+            if backup.is_symlink() or staged.is_symlink() or not backup.is_dir() or not staged.is_dir():
                 raise RuntimeError(f"Incomplete migration of {target}; original expected at {backup}")
-            staged.rename(target)
+            # The old app may have run again. Restore the authoritative directory
+            # and build a verified copy during the scan instead of trusting staging.
+            backup.rename(target)
+            remove_copy(staged)
         else:
             # Interrupted while copying, or the new copy was already published.
             remove_copy(staged)
@@ -71,6 +89,9 @@ def migrate(root):
         if os.path.lexists(backup):
             backup = path.with_name(backup.name + "." + uuid.uuid4().hex)
         pending = work / "pending"
+        if shutil.disk_usage(root).free < size(path) + 64 * 1024**2:
+            raise RuntimeError(f"Insufficient free space to copy {path}. Free space and retry.")
+        pending.unlink(missing_ok=True)
         pending.write_bytes(os.fsencode(path.relative_to(root)) + b"\0" + os.fsencode(backup.name))
         pending.replace(record)
         try:
@@ -88,6 +109,7 @@ def migrate(root):
                 visit(child)
 
     recover()
+    remove_copy(staged)
     scan(root)
     (work / "pending").unlink(missing_ok=True)
     work.rmdir()
