@@ -65,17 +65,24 @@ def migrate(root):
                 or not backup_name.startswith(target.name + BACKUP)):
             raise ValueError(f"Invalid migration record: {record}")
         backup = target.with_name(backup_name)
-        if not os.path.lexists(target):
-            # Only a completed copy can reach this state. The original is at backup.
+        # If the copy still exists and the original was renamed, publication
+        # did not happen. A rollback may have recreated the target meanwhile.
+        if os.path.lexists(backup) and os.path.lexists(staged):
             if backup.is_symlink() or staged.is_symlink() or not backup.is_dir() or not staged.is_dir():
-                raise RuntimeError(f"Incomplete migration of {target}; original expected at {backup}")
-            # The old app may have run again. Restore the authoritative directory
-            # and build a verified copy during the scan instead of trusting staging.
+                raise RuntimeError(f"Unexpected copy or backup for {target}")
+            if os.path.lexists(target):
+                if target.is_symlink() or not target.is_dir() or any(target.iterdir()):
+                    raise RuntimeError(
+                        f"Conflicting data at {target} and {backup}. Save both directories, "
+                        f"reconcile the files in {backup} and move {target} aside before retrying."
+                    )
+                target.rmdir()  # Fails safely if a writer has added files.
             backup.rename(target)
-            remove_copy(staged)
-        else:
-            # Interrupted while copying, or the new copy was already published.
-            remove_copy(staged)
+        elif not os.path.lexists(target):
+            raise RuntimeError(f"Incomplete migration of {target}. Inspect {backup} before retrying.")
+        # Either still copying, already published, or restored above. Re-scan
+        # the live data instead of publishing an old snapshot.
+        remove_copy(staged)
         record.unlink()
 
     def visit(path):
