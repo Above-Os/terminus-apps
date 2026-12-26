@@ -62,21 +62,19 @@ spec:
         # Fix ownership of the PVC so the non-root runtime user can
         # write to it. Root is required here because hostPath volumes
         # land on disk with root ownership on first create.
-        - name: init-chmod-data
+        - name: prepare-home
           image: "beclab/ubuntu:24.04"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
           command:
             - sh
             - -c
             - |
               set -e
               mkdir -p /opt/data/.local/bin /opt/data/.codex/skills /opt/data/.install-state
-              chown 1000:1000 /opt/data /opt/data/.local /opt/data/.local/bin /opt/data/.codex /opt/data/.codex/skills /opt/data/.install-state
               mkdir -p /upgrade-backups
-              chown 1000:1000 /upgrade-backups
               chmod 0700 /upgrade-backups
               echo "[init-chmod-data] /opt/data owned by 1000:1000"
           resources: {}
@@ -421,6 +419,9 @@ spec:
           image: "docker.io/beclab/docker:29.3.0-dind"
           imagePullPolicy: IfNotPresent
           securityContext:
+            # Preserve the existing rootful Docker daemon, independently of the CLI user.
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
