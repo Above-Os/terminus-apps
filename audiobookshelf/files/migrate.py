@@ -1,5 +1,6 @@
 """Copy legacy data as the application user. Never change ownership in place."""
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -43,6 +44,19 @@ def digest(path, files):
             with (path / name).open("rb") as f:
                 h.update(hashlib.file_digest(f, "sha256").digest())
     return h.hexdigest()
+
+
+def manifest(path, files):
+    # Keep per-entry fingerprints so deleting old cache files can be distinguished
+    # from new writes after a rollback. Never follow links to compute a digest.
+    result = {}
+    for name, info in files.items():
+        if info is None:
+            result[name] = None
+        else:
+            with (path / name).open("rb") as f:
+                result[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    return result
 
 
 def write(p, s):
@@ -112,10 +126,23 @@ def migrate(root, legacy, marker, work):
     if legacy.is_symlink() or record.is_symlink() or marker.is_symlink():
         raise RuntimeError("Invalid legacy data path")
     old = list(legacy.iterdir()) if legacy.exists() else []
-    snapshot = digest(legacy, inventory(legacy)[0]) if old else "empty"
+    files = inventory(legacy)[0] if old else {}
+    current = manifest(legacy, files)
+    snapshot = json.dumps(current, sort_keys=True)
     if record.exists():
-        if old and record.read_text() != snapshot:
+        saved_state = record.read_text()
+        if saved_state.startswith("{"):
+            known = json.loads(saved_state)
+        elif saved_state == ("empty" if not old else digest(legacy, files)):
+            known = current
+        else:
+            raise RuntimeError(f"Cannot verify the previous cache. Compare {legacy} with {root}.")
+        if any(name not in known or known[name] != value for name, value in current.items()):
             raise RuntimeError(f"Legacy data changed. Compare {legacy} with {root} before retrying.")
+        if known != current:
+            print(f"Old files removed from {legacy}. Keeping the active data.")
+        if saved_state != snapshot:
+            write(record, snapshot)
     else:
         if old and not (marker.exists() and entries()):
             # Only combine identical entries after an interrupted import.
