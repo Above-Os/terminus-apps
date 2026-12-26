@@ -61,30 +61,42 @@ def piper(stage):
             path.replace(root / path.name)
 
 
-def samples(stage):
+def samples():
+    # Reference clips are independent of Piper. A missing clip only affects
+    # voices that use it. Retry just the missing clips on the next startup.
     for voice in ("alloy", "echo", "fable", "onyx", "nova", "shimmer"):
         target = root / (voice + ".wav")
-        if target.is_file() and target.stat().st_size > 44:
-            continue
-        sample = stage / "sample.wav"
-        subprocess.run(["curl", "-fsSL", "--max-time", "60", "-o", str(sample),
-                        f"https://cdn.openai.com/API/docs/audio/{voice}.wav"], check=True)
-        temp = stage / target.name
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-i", str(sample),
-                        "-ar", "22050", "-ac", "1", str(temp)], check=True)
-        if temp.stat().st_size <= 44:
-            raise ValueError("Empty voice sample")
-        temp.replace(target)
+        try:
+            if target.is_symlink():
+                raise ValueError("Linked voice sample")
+            if target.is_file() and target.stat().st_size > 44:
+                continue
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                sample = Path(directory) / "sample.wav"
+                temp = Path(directory) / target.name
+                subprocess.run(["curl", "-fsSL", "--connect-timeout", "5", "--max-time", "15",
+                                "-o", str(sample), f"https://cdn.openai.com/API/docs/audio/{voice}.wav"],
+                               check=True)
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-xerror", "-i", str(sample),
+                                "-ar", "22050", "-ac", "1", str(temp)], check=True, timeout=20)
+                if temp.stat().st_size <= 44:
+                    raise ValueError("Empty voice sample")
+                temp.replace(target)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"Warning: XTTS sample {target.name} unavailable ({type(exc).__name__}). "
+                  "Continuing with available voices. Retry on restart.", flush=True)
 
 
 for attempt in range(1, 7):
     try:
         with tempfile.TemporaryDirectory(dir=root) as directory:
             piper(Path(directory))
-            samples(Path(directory))
         break
     except (OSError, ValueError, KeyError, HTTPException, subprocess.CalledProcessError) as exc:
-        print(f"Voice setup attempt {attempt} failed ({type(exc).__name__})", flush=True)
+        print(f"Piper setup attempt {attempt} failed ({type(exc).__name__})", flush=True)
         if attempt == 6:
             raise
         time.sleep(5 * attempt)
+
+
+samples()
