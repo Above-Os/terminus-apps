@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: nocobase
@@ -73,7 +73,7 @@ spec:
           const old = path.join(vault, 'original');
           const stage = path.join(vault, 'copy');
           const ready = path.join(vault, 'ready');
-          const done = path.join(vault, 'done');
+          const pending = path.join(vault, 'pending');
           let needsCopy = false;
           function stat(file) {
             try { return fs.lstatSync(file); }
@@ -106,30 +106,45 @@ spec:
             fs.utimesSync(dst, s.atime, s.mtime);
           }
           ensurePrivate(vault);
-          if (stat(done)) process.exit(0);
-          if (stat(src) && !stat(src).isDirectory()) throw Error('Invalid storage directory');
-          // A pod restart may recreate an empty subPath between the two renames.
-          if (stat(ready)) {
-            if (!stat(ready).isDirectory()) throw Error('Invalid staged storage');
-            if (!stat(old)) fs.renameSync(src, old);
-            if (stat(src)) fs.rmdirSync(src); // fails safely if new data appeared
-            fs.renameSync(ready, src);
-          } else if (!stat(old)) {
-            if (stat(stage)) fs.rmSync(stage, { recursive: true });
-            if (!stat(src)) fs.mkdirSync(src, { mode: 0o750 });
-            const bytes = measure(src);
-            if (needsCopy) {
-              const { bavail, bsize } = fs.statfsSync(root);
-              if (bavail * bsize < bytes * 1.1 + 67108864) throw Error('Insufficient space for a verified storage copy');
-              copy(src, stage);
-              fs.renameSync(stage, ready);
-              fs.renameSync(src, old);
-              fs.renameSync(ready, src);
+          // Recheck ownership on every boot, including after an older image wrote new files.
+          for (const dir of [src, pending, ready, stage]) {
+            if (stat(dir) && !stat(dir).isDirectory()) throw Error('Unexpected path: ' + dir);
+          }
+          function archive() {
+            const dest = stat(old) ? old + '-' + require('node:crypto').randomUUID() : old;
+            fs.renameSync(pending, dest);
+          }
+          // The two renames below are on the same volume. On restart a static subPath
+          // may have recreated an empty storage directory between them.
+          if (stat(pending)) {
+            if (stat(ready)) {
+              if (stat(src)) fs.rmdirSync(src); // stop on conflicting files
+              fs.renameSync(pending, src);
+            } else {
+              if (!stat(src) || !fs.readdirSync(src).length)
+                throw Error('Check the original data in ' + pending);
+              archive();
             }
           }
-          if (!stat(src)?.isDirectory() || (stat(old) && !fs.readdirSync(src).length))
-            throw Error('Check the preserved NocoBase storage before starting');
-          fs.writeFileSync(done, 'ok', { flag: 'wx', mode: 0o600 });
+          if (!stat(src)) fs.mkdirSync(src, { mode: 0o750 });
+          if (stat(ready) && !fs.readdirSync(src).length && fs.readdirSync(ready).length)
+            throw Error('Source missing. Check the preserved copy in ' + ready);
+          // Never publish staging from an earlier attempt over a changed source.
+          for (const dir of [stage, ready]) {
+            if (stat(dir)) fs.rmSync(dir, { recursive: true });
+          }
+          const bytes = measure(src);
+          if (needsCopy) {
+            const { bavail, bsize } = fs.statfsSync(root);
+            if (bavail * bsize < bytes * 1.1 + 67108864)
+              throw Error('Insufficient space for a verified storage copy');
+            try { copy(src, stage); }
+            catch (err) { fs.rmSync(stage, {recursive: true, force: true}); throw err; }
+            fs.renameSync(stage, ready);
+            fs.renameSync(src, pending);
+            fs.renameSync(ready, src);
+            archive();
+          }
           NODE
         securityContext:
           runAsNonRoot: true
@@ -150,6 +165,11 @@ spec:
       containers:
       - name: nocobase
         image: nocobase/nocobase:2.2.7
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         imagePullPolicy: IfNotPresent
         ports:
         - name: http
