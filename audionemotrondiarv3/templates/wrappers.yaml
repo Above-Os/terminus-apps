@@ -1,6 +1,8 @@
 # Engine-container shell: source the helpers llm-init publishes, wait for the
 # download sentinel, then run the baked wrapper under supervise_engine so
 # Model Console can relaunch the engine without restarting the Pod.
+{{- $gpu := .Values.gpu | default (dig "Type" "" (.Values.GPU | default dict)) -}}
+{{- $intel := or (eq $gpu "intel") (eq $gpu "intel-gpu") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -42,7 +44,38 @@ data:
 
     run_audio() {
         log "starting engine offline (audio-python -m wrapper.app)"
+        {{- if $intel }}
+        exec audio-python -c "$(cat /wrappers/intel.py)" "$@"
+        {{- else }}
         exec audio-python -m wrapper.app "$@"
+        {{- end }}
     }
 
     supervise_engine run_audio "$@"
+  {{- if $intel }}
+  intel.py: |
+    # The v1.1.32 OpenVINO graph traces an aligned input, so the final
+    # incomplete stack needs explicit padding. Keep the true frame lengths.
+    from wrapper.app import main
+    from wrapper.caps import diar_nemotron_ov as ov
+
+    install = ov.install
+
+    def install_aligned(model):
+        device = install(model)
+        encode = model._call_pre_encode
+        stride = 8  # Nemotron stacks eight 128-channel frames into 1024 channels.
+
+        def aligned(features, lengths):
+            extra = -features.size(1) % stride
+            if extra:
+                from torch.nn.functional import pad
+                features = pad(features, (0, 0, 0, extra))
+            return encode(features, lengths)
+
+        model._call_pre_encode = aligned
+        return device
+
+    ov.install = install_aligned
+    main()
+  {{- end }}
