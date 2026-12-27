@@ -33,41 +33,6 @@ data:
 
     wait_for_sentinel
 
-    # The engine updates preset metadata on every launch. On older installs these
-    # four files belong to root. Use the same lock as the voice library.
-    audio-python -I - <<'PY'
-    import fcntl, json, os, stat, tempfile
-    from pathlib import Path
-
-    root = Path("/data/shared-voices")
-    with (root / ".voices.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for key in ("en-f", "en-m", "zh-f", "zh-m"):
-            folder = root / key
-            if folder.is_symlink() or not folder.is_dir():
-                continue
-            if not any(folder.iterdir()):
-                # Seeding expects an absent directory, not an empty subPath.
-                folder.rmdir()
-                continue
-            card = folder / "meta.json"
-            if not card.exists() or os.access(card, os.W_OK):
-                continue
-            info = card.lstat()
-            if info.st_uid != 0 or not stat.S_ISREG(info.st_mode):
-                continue
-            data = card.read_bytes()
-            meta = json.loads(data)
-            if meta.get("category") != "premade" or meta.get("voice_id") != key:
-                continue
-            with tempfile.NamedTemporaryFile(dir=folder, prefix=".voice-", delete=False) as tmp:
-                tmp.write(data)
-                tmp.flush()
-                os.fchmod(tmp.fileno(), info.st_mode & 0o644)
-                os.fsync(tmp.fileno())
-            os.replace(tmp.name, card)
-    PY
-
     export HF_HUB_OFFLINE=1
     export PYTHONUNBUFFERED=1
 
