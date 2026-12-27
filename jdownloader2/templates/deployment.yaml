@@ -22,11 +22,18 @@ spec:
         - name: jdownloader2
           image: "docker.io/beclab/jlesage-jdownloader-2:v26.08.2"
           imagePullPolicy: IfNotPresent
-          # The image's init sets up its users and /config as root, then runs
-          # JDownloader as USER_ID/GROUP_ID.
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # The image's default supervisor sets supplementary groups as root.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+{{ .Files.Get "files/start.sh" | indent 14 }}
           ports:
             - containerPort: 5800
           env:
@@ -54,6 +61,8 @@ spec:
               cpu: 1000m
               memory: 800Mi
           volumeMounts:
+            - name: runtime
+              mountPath: /run
             - mountPath: /config
               name: config
             - name: home-downloads
@@ -82,6 +91,8 @@ spec:
             successThreshold: 1
             failureThreshold: 3
       volumes:
+        - name: runtime
+          emptyDir: {}
         - name: home-downloads
           hostPath:
             type: DirectoryOrCreate
