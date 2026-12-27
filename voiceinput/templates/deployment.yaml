@@ -1,0 +1,129 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voiceinput
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: voiceinput
+spec:
+  replicas: {{ .Values.workloads.voiceinput.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: voiceinput
+  template:
+    metadata:
+      labels:
+        app: voiceinput
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: voiceinput
+          image: {{ .Values.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: PORT
+              value: "8080"
+            - name: VOICE_ENGINE_PORT
+              value: "8091"
+            - name: VOICE_ENGINE_APP_KEY_FILE
+              value: /run/voice-input/key
+            - name: DATA_DIR
+              value: /data
+            - name: LLM_GATEWAY_URL
+              value: {{ printf "https://router.%s/v1" .Values.user.zone | quote }}
+            - name: OLARES_APP_ID
+              value: "voiceinput"
+            - name: BFL_USERNAME
+              value: {{ .Values.bfl.username | quote }}
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: app-data
+              mountPath: /data
+            - name: voice-run
+              mountPath: /run/voice-input
+        # Speech recognition sessions, reached by the other container on the Pod's loopback only.
+        - name: voice-engine
+          image: {{ .Values.image }}
+          args: ["npm", "start"]
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: VOICE_ENGINE_PORT
+              value: "8091"
+            - name: VOICE_ENGINE_PROBE_PORT
+              value: "8092"
+            - name: VOICE_ENGINE_APP_KEY_FILE
+              value: /run/voice-input/key
+            - name: LLM_GATEWAY_URL
+              value: {{ printf "https://router.%s/v1" .Values.user.zone | quote }}
+            - name: OLARES_APP_ID
+              value: "voiceinput"
+            - name: BFL_USERNAME
+              value: {{ .Values.bfl.username | quote }}
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 8092
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8092
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: voice-run
+              mountPath: /run/voice-input
+      volumes:
+        - name: app-data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/data"
+            type: DirectoryOrCreate
+        - name: voice-run
+          emptyDir: {}
