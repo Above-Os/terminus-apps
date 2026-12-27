@@ -102,14 +102,6 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
@@ -117,10 +109,22 @@ spec:
 {{- end }}
       containers:
         - name: {{ $cname }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/firered.sh"]
           env:
+            # PyTorch uses getpass.getuser() even in images without a passwd entry for UID 1000.
+            - name: USER
+              value: olares
+            - name: HOME
+              value: /tmp
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -180,6 +184,17 @@ spec:
               mountPath: /data/voices
             - name: shared-voices
               mountPath: /data/shared-voices
+            # Prepare only the four bundled voice directories, never the whole collection.
+{{- range $id := list "en-f" "en-m" "zh-f" "zh-m" }}
+            - name: shared-voices
+              subPath: {{ $id }}
+              mountPath: /prepare/presets/{{ $id }}
+            # Up through 1.0.15 these same factory presets lived in private storage.
+            # The engine retires them after seeding the shared library.
+            - name: voices
+              subPath: {{ $id }}
+              mountPath: /prepare/legacy-presets/{{ $id }}
+{{- end }}
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
@@ -187,10 +202,6 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
