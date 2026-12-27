@@ -107,6 +107,90 @@ spec:
             medium: Memory
             sizeLimit: 2Gi
 {{- end }}
+      initContainers:
+        - name: init-permissions
+          image: docker.io/beclab/llm-init:v1.7.26
+          command:
+            - python3
+            - -I
+            - -S
+            - -c
+            - |
+              # Only a legacy owner can hand off private 0700 directories and 0600 files.
+              # Keep the lock inode, never read voice data or follow a link.
+              import fcntl, os, stat
+              from contextlib import contextmanager
+
+              @contextmanager
+              def entry(parent, name, directory=False, lock=False, card=False):
+                  flags = os.O_NOFOLLOW | os.O_NONBLOCK
+                  flags |= os.O_DIRECTORY if directory else 0
+                  flags |= (os.O_RDWR | os.O_CREAT) if lock else os.O_RDONLY
+                  if not lock:
+                      s = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                      if not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode):
+                          raise RuntimeError("Unexpected voice entry: " + name)
+                  fd = os.open(name, flags, 0o600, dir_fd=parent)
+                  try:
+                      s = os.fstat(fd)
+                      if not directory and (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1):
+                          raise RuntimeError("Unsafe voice entry: " + name)
+                      if lock:
+                          fcntl.flock(fd, fcntl.LOCK_EX)
+                      if card:
+                          try:
+                              meta = os.stat("meta.json", dir_fd=fd, follow_symlinks=False)
+                          except FileNotFoundError:
+                              yield None
+                              return
+                          if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                              raise RuntimeError("Unsafe voice metadata")
+                      if s.st_uid == 0:
+                          os.fchown(fd, 1000, 1000)
+                      yield fd
+                  finally:
+                      os.close(fd)
+
+              def repair(root, name, files):
+                  with entry(root, name, directory=True, card="meta.json" in files) as folder:
+                      if folder is None:
+                          return
+                      for item in files.intersection(os.listdir(folder)):
+                          with entry(folder, item):
+                              pass
+
+              for path in ("/data/voices", "/data/shared-voices"):
+                  with entry(None, path, directory=True) as root, entry(root, ".voices.lock", lock=True):
+                      for name in os.listdir(root):
+                          if name.startswith(".") or name in ("history", "pending"):
+                              continue
+                          if not stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
+                              continue
+                          repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"})
+                      if path == "/data/voices":
+                          for name in {"pending", "history"}.intersection(os.listdir(root)):
+                              with entry(root, name, directory=True) as folder:
+                                  for item in os.listdir(folder):
+                                      if stat.S_ISDIR(os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode):
+                                          repair(folder, item, {"meta.json", "prompt.wav", "prompt.txt"} if name == "pending" else {"item.json", "audio.bin"})
+                                      elif item == "chars.json":
+                                          with entry(folder, item):
+                                              pass
+          volumeMounts:
+            - name: voices
+              mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
       containers:
         - name: {{ $cname }}
           securityContext:
@@ -178,23 +262,18 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+{{- if $isIntel }}
+            # Isolate compiled GPU artifacts from downloaded model weights.
+            - name: data
+              subPath: openvino-cache
+              mountPath: /cache/hf/hub/ov-cache
+{{- end }}
             - name: data
               mountPath: /tmp
             - name: voices
               mountPath: /data/voices
             - name: shared-voices
               mountPath: /data/shared-voices
-            # Prepare only the four bundled voice directories, never the whole collection.
-{{- range $id := list "en-f" "en-m" "zh-f" "zh-m" }}
-            - name: shared-voices
-              subPath: {{ $id }}
-              mountPath: /prepare/presets/{{ $id }}
-            # Up through 1.0.15 these same factory presets lived in private storage.
-            # The engine retires them after seeding the shared library.
-            - name: voices
-              subPath: {{ $id }}
-              mountPath: /prepare/legacy-presets/{{ $id }}
-{{- end }}
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
