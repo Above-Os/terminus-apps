@@ -23,6 +23,10 @@ spec:
     spec:
       initContainers:
         - name: migrate-appcache-to-appdata
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: "docker.io/beclab/busybox:1.37"
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
@@ -38,21 +42,21 @@ spec:
                 exit 0
               fi
 
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
+              # Olares pre-creates empty mount points. They are not application data.
+              if [ ! -f "$DEST/.copying-appcache" ]; then
+                existing=$(find "$DEST" -mindepth 1 ! -path "$DEST/data" ! -path "$DEST/extensions" -print -quit)
+                if [ -n "$existing" ]; then
+                  echo "existing data" > "$MARKER"
+                  exit 0
+                fi
+                touch "$DEST/.copying-appcache"
               fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
+              # A failed copy must not make a partial migration look complete.
+              if [ -n "$(find "$SOURCE" -mindepth 1 -print -quit)" ]; then
+                cp -R "$SOURCE"/. "$DEST"/
               fi
+              echo "complete" > "$MARKER"
+              rm -f "$DEST/.copying-appcache"
           volumeMounts:
             - name: freshrss-data-legacy
               mountPath: /old-data
@@ -60,6 +64,10 @@ spec:
             - name: freshrss-data
               mountPath: /new-data
         - name: init-config
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: docker.io/freshrss/freshrss:1.30.4
           command:
             - sh
@@ -95,7 +103,41 @@ spec:
               subPath: config.custom.php
       containers:
         - name: freshrss
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: docker.io/freshrss/freshrss:1.30.4
+          # Older installations grant www-data (GID 33) write access.
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              work=$(mktemp -d)
+              export APACHE_RUN_DIR="$work" APACHE_LOCK_DIR="$work" APACHE_LOG_DIR="$work"
+              export APACHE_PID_FILE="$work/apache.pid" APACHE_RUN_USER=www-data APACHE_RUN_GROUP=www-data
+              export PHP_INI_SCAN_DIR=":$work"
+              printf 'date.timezone=%s\npost_max_size=32M\nupload_max_filesize=32M\nsession.upload_progress.enabled=Off\n' "$TZ" > "$work/runtime.ini"
+              sed "s/^Listen .*/Listen $LISTEN/" /etc/apache2/sites-available/FreshRSS.Apache.conf > "$work/site.conf"
+              sed "s|^IncludeOptional sites-enabled/.*|Include $work/site.conf|" /etc/apache2/apache2.conf > "$work/apache.conf"
+              php -f cli/prepare.php
+              mapfile -t install_args <<< "$FRESHRSS_INSTALL"
+              php -f cli/do-install.php -- "${install_args[@]}" || test "$?" = 3
+              mapfile -t user_args <<< "$FRESHRSS_USER"
+              if php -f cli/create-user.php -- "${user_args[@]}"; then
+                php cli/actualize-user.php --user "$ADMIN_NAME"
+              else
+                test "$?" = 3
+              fi
+              # Run scheduled updates without a root cron daemon.
+              (
+                while sleep "$((60 - 10#$(date +%S)))"; do
+                  minute=$((10#$(date +%M)))
+                  case ",$CRON_MIN," in
+                    *",$minute,"*) php app/actualize_script.php || echo "Feed refresh failed" >&2 ;;
+                  esac
+                done
+              ) &
+              exec apache2 -d /etc/apache2 -f "$work/apache.conf" -DFOREGROUND
           envFrom:
             - configMapRef:
                 name: freshrss-env
@@ -103,6 +145,7 @@ spec:
             exec:
               command:
                 - cli/health.php
+                - --url=http://127.0.0.1:8081/api/
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
@@ -112,6 +155,7 @@ spec:
             exec:
               command:
                 - cli/health.php
+                - --url=http://127.0.0.1:8081/api/
             initialDelaySeconds: 60
             periodSeconds: 75
             timeoutSeconds: 10
@@ -125,7 +169,7 @@ spec:
               cpu: 100m
               memory: 128Mi
           ports:
-            - containerPort: 80
+            - containerPort: 8081
               name: http
           volumeMounts:
             - name: freshrss-data
@@ -166,7 +210,7 @@ spec:
   ports:
     - name: "{{ .Values.port | default 3000 }}"
       port: {{ .Values.port | default 3000 }}
-      targetPort: {{ .Values.port | default 3000 }}
+      targetPort: 8081
       protocol: TCP
   selector:
     io.kompose.service: freshrss
@@ -185,7 +229,7 @@ spec:
   ports:
     - name: "{{ .Values.port | default 3000 }}"
       port: 80
-      targetPort: {{ .Values.port | default 3000 }}
+      targetPort: 8081
   selector:
     io.kompose.service: freshrss
 status:
