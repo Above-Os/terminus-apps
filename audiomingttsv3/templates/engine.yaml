@@ -153,30 +153,38 @@ spec:
                   finally:
                       os.close(fd)
 
-              def repair(root, name, files):
-                  with entry(root, name, directory=True, card="meta.json" in files) as folder:
-                      if folder is None:
-                          return
-                      for item in files.intersection(os.listdir(folder)):
-                          with entry(folder, item):
-                              pass
+              def repair(root, name, files, card=False):
+                  with entry(root, name, directory=True, card=card) as folder:
+                      if folder is not None:
+                          for item in files.intersection(os.listdir(folder)):
+                              with entry(folder, item):
+                                  pass
+
+              def voices(root):
+                  with entry(root, ".voices.lock", lock=True):
+                      for name in os.listdir(root):
+                          # A killed writer may leave staging files without a metadata card.
+                          staging = name.startswith(".voice-")
+                          if (name.startswith(".") and not staging) or name in ("history", "pending"):
+                              continue
+                          if stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
+                              repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"}, card=not staging)
 
               for path in ("/data/voices", "/data/shared-voices"):
-                  with entry(None, path, directory=True) as root, entry(root, ".voices.lock", lock=True):
-                      for name in os.listdir(root):
-                          if name.startswith(".") or name in ("history", "pending"):
-                              continue
-                          if not stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
-                              continue
-                          repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"})
+                  with entry(None, path, directory=True) as root:
+                      voices(root)
                       if path == "/data/voices":
-                          for name in {"pending", "history"}.intersection(os.listdir(root)):
-                              with entry(root, name, directory=True) as folder:
-                                  for item in os.listdir(folder):
-                                      if stat.S_ISDIR(os.stat(item, dir_fd=folder, follow_symlinks=False).st_mode):
-                                          repair(folder, item, {"meta.json", "prompt.wav", "prompt.txt"} if name == "pending" else {"item.json", "audio.bin"})
-                                      elif item == "chars.json":
-                                          with entry(folder, item):
+                          children = os.listdir(root)
+                          if "pending" in children:
+                              with entry(root, "pending", directory=True) as pending:
+                                  voices(pending)
+                          if "history" in children:
+                              with entry(root, "history", directory=True) as history:
+                                  for name in os.listdir(history):
+                                      if stat.S_ISDIR(os.stat(name, dir_fd=history, follow_symlinks=False).st_mode):
+                                          repair(history, name, {"item.json", "audio.bin"})
+                                      elif name == "chars.json":
+                                          with entry(history, name):
                                               pass
           volumeMounts:
             - name: voices
@@ -266,12 +274,6 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
-{{- if $isIntel }}
-            # Isolate compiled GPU artifacts from downloaded model weights.
-            - name: data
-              subPath: openvino-cache
-              mountPath: /cache/hf/hub/ov-cache
-{{- end }}
             - name: data
               mountPath: /tmp
             - name: voices
