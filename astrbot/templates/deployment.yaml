@@ -18,6 +18,111 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: astrbot
     spec:
+{{- if .Release.IsUpgrade }}
+      initContainers:
+      - name: migrate-legacy-state
+        image: beclab/python:3.12.12-alpine3.22
+        command: ["python3", "-I", "-S", "-c"]
+        args:
+          - |
+              # Only legacy files whose names are declared below can change ownership.
+              # Keep every mode bit and reject links, special files and other owners.
+              import os
+              import stat
+
+              def migrate(directory, name, folder=False):
+                  try:
+                      old = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                  except FileNotFoundError:
+                      return
+                  is_expected = stat.S_ISDIR if folder else stat.S_ISREG
+                  if not is_expected(old.st_mode) or (not folder and old.st_nlink != 1):
+                      raise RuntimeError("Unsafe legacy entry: " + name)
+                  if old.st_uid != 0:
+                      return
+                  flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                  if folder:
+                      flags |= os.O_DIRECTORY
+                  fd = os.open(name, flags, dir_fd=directory)
+                  try:
+                      current = os.fstat(fd)
+                      if not os.path.samestat(current, old) or current.st_uid != 0 or (not folder and current.st_nlink != 1):
+                          raise RuntimeError("Legacy entry changed: " + name)
+                      os.fchown(fd, 1000, 1000)
+                      print("Migrated", name)
+                  finally:
+                      os.close(fd)
+
+              root = os.open("/legacy", os.O_DIRECTORY | os.O_NOFOLLOW)
+
+              def database(directory, name):
+                  for suffix in ("", "-wal", "-shm", "-journal"):
+                      migrate(directory, name + suffix)
+
+              # Only the application's own state and fixed, writable directories.
+              # Do not recurse into or execute installed plugins.
+              for name in ("cmd_config.json", "mcp_server.json"):
+                  migrate(root, name)
+              database(root, "data_v4.db")
+              for name in ("attachments", "config", "knowledge_base", "logs", "plugins",
+                           "site-packages", "temp", "webchat"):
+                  migrate(root, name, folder=True)
+                  try:
+                      child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+                  except FileNotFoundError:
+                      continue
+                  try:
+                      if name == "knowledge_base":
+                          database(child, "kb.db")
+                      elif name == "plugins":
+                          # ZIP imports created private (0700) plugin directories as root.
+                          for entry in os.listdir(child):
+                              if not entry.isascii() or not entry.replace("-", "_").isidentifier():
+                                  continue
+                              info = os.stat(entry, dir_fd=child, follow_symlinks=False)
+                              if not stat.S_ISDIR(info.st_mode) or info.st_uid or stat.S_IMODE(info.st_mode) != 0o700:
+                                  continue
+                              plugin = os.open(entry, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child)
+                              try:
+                                  if not os.path.samestat(os.fstat(plugin), info):
+                                      raise RuntimeError("Plugin directory changed")
+                                  try:
+                                      main = os.stat("main.py", dir_fd=plugin, follow_symlinks=False)
+                                  except FileNotFoundError:
+                                      continue
+                                  if stat.S_ISREG(main.st_mode) and main.st_nlink == 1:
+                                      os.fchown(plugin, 1000, 1000)
+                                      print("Migrated private plugin directory")
+                              finally:
+                                  os.close(plugin)
+                      elif name == "logs":
+                          migrate(child, "event_loop_watchdog.log")
+                      elif name == "temp":
+                          migrate(child, "tool_images", folder=True)
+                      elif name == "webchat":
+                          migrate(child, "imgs", folder=True)
+                  finally:
+                      os.close(child)
+
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 1000
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["CHOWN"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        volumeMounts:
+          - name: app-data-data
+            mountPath: /legacy
+{{- end }}
       containers:
       - env:
         - name: PGID
@@ -38,6 +143,10 @@ spec:
               key: ASTRBOT_RESET_DASHBOARD_PASSWORD
         image: "docker.io/soulter/astrbot:v4.26.6"
         name: astrbot
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
         command: ["/bin/sh", "-c"]
         args:
           - python /bootstrap/bootstrap.py && exec python main.py
