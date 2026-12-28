@@ -40,7 +40,20 @@ data:
     export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XCURSOR_THEME=breeze_cursors
     export SELKIES_WM=true SELKIES_WAYLAND_SOCKET_INDEX=0 SELKIES_ENABLE_DUAL_MODE=false
     export SELKIES_UI_TITLE="$TITLE" SELKIES_UI_ICON=/usr/share/selkies/www/icon.png
-    export PATH="/usr/local/bin:$PATH"
+    # Selkies checks ~/.local/bin/proot before enabling its Apps panel.
+    # Initialize the bundled tools as the session user, without s6 or chown.
+    bin="$HOME/.local/bin"
+    mkdir -p "$bin"
+    for tool in /proot-apps/{proot,proot-apps,jq,ncat,pversion}; do
+      dest="$bin/${tool##*/}"
+      if ! cmp -s "$tool" "$dest" || [[ -x "$tool" && ! -x "$dest" ]]; then
+        cp --remove-destination "$tool" "$dest"
+      fi
+    done
+    if [[ ! -e "$bin/bwrap" && ! -L "$bin/bwrap" ]]; then
+      ln -s proot "$bin/bwrap"
+    fi
+    export PATH="/usr/local/bin:$bin:$PATH"
     mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config/labwc" "$HOME/ssl" /tmp/.X11-unix
     chmod 0700 "$XDG_RUNTIME_DIR"
     rm -f "$XDG_RUNTIME_DIR/selkies-autostart.lock"
