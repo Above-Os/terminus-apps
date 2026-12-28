@@ -1382,6 +1382,88 @@ if not live.is_dir() or live.is_symlink():
 marker = live / ".offline-id"
 
 
+
+# Only data files from a verified import are exposed to SSH. Never mount the
+# private profile, the transfer inbox or a user-selected host path in the sandbox.
+VIEW = Path("/published")
+DOCUMENTS = frozenset(
+    ".csv .tsv .txt .md .pdf .json .jsonl .xlsx .xls .ods .doc .docx .ppt .pptx "
+    ".rtf .odt .parquet .png .jpg .jpeg .gif .webp .mp3 .wav .ogg .mp4 .webm".split()
+)
+
+
+def hide_import():
+    dest = VIEW / "live"
+    if dest.is_symlink():
+        raise ValueError("unsafe file view")
+    if dest.exists():
+        if not (dest / ".id").is_file():
+            raise ValueError("unmanaged import view")
+        shutil.rmtree(dest)
+
+
+def project_files(code):
+    if not re.fullmatch("[0-9a-f]{64}", code):
+        raise ValueError("invalid import id")
+    dest = VIEW / "live"
+    if dest.is_symlink():
+        raise ValueError("unsafe file view")
+    if dest.is_dir() and (dest / ".id").is_file() and not (dest / ".id").is_symlink():
+        if (dest / ".id").read_text() == code:
+            return
+    for old in VIEW.glob(".partial-*"):
+        if old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+    with tempfile.TemporaryDirectory(dir=VIEW, prefix=".partial-") as temp:
+        stage = Path(temp)
+        size = count = 0
+        for folder in ("workspace", "attachments"):
+            src = live / folder
+            if src.is_symlink():
+                raise ValueError("unsafe import directory")
+            if not src.is_dir():
+                continue
+            for path in src.rglob("*"):
+                rel = path.relative_to(live)
+                if any(part.startswith(".") or part.lower() in (
+                    "skills", "credentials", "secrets", "node_modules", "venv",
+                    "auth.json", "tokens.json", "openclaw.json", "vault.json.enc",
+                ) for part in rel.parts):
+                    continue
+                if path.suffix.lower() not in DOCUMENTS:
+                    continue
+                st = path.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    continue
+                count += 1
+                size += st.st_size
+                if count > 20000 or size > 1024**3:
+                    raise ValueError("file view too large")
+                target = stage / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as src_file:
+                    with target.open("xb") as out:
+                        shutil.copyfileobj(src_file, out, 1024 * 1024)
+                target.chmod(0o444)
+        for path in stage.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o755)
+        (stage / ".id").write_text(code)
+        stage.chmod(0o755)
+        # A previous chart recorded absolute /opt/data/... paths in history.
+        for folder in ("workspace", "attachments"):
+            link = VIEW / folder
+            target = "live/" + folder
+            if not link.is_symlink():
+                link.symlink_to(target)
+            elif os.readlink(link) != target:
+                raise ValueError("unexpected import alias")
+        hide_import()
+        stage.rename(dest)
+    print("Published read-only imported documents", count)
+
+
+
 def upgrade_ssh_defaults():
     # Older charts set both options in a runtime source patch.
     # Preserve explicit choices and leave unrelated terminal backends alone.
@@ -1425,6 +1507,7 @@ def upgrade_ssh_defaults():
 
 upgrade_ssh_defaults()
 if not marker.is_file():
+    hide_import()
     raise SystemExit()
 assert (base / "previous").is_dir() and not (base / "rolled-back").exists()
 os.umask(0o077)
@@ -1443,6 +1526,7 @@ details = json.loads((live / ".migration.json").read_text())
 if details["id"] != (live / ".offline-id").read_text():
     raise ValueError("migration id mismatch")
 if (live / ".verified").exists():
+    project_files(details["id"])
     if (live / ".transfer").exists():
         shutil.rmtree(live / ".transfer")
     publish("IMPORTED", **details)
@@ -1486,6 +1570,11 @@ except OSError as exc:
     reject_candidate(exc)
 
 try:
+    uploads = live / "workspace/olares-attachment-transfer"
+    if uploads.is_dir():
+        if uploads.is_symlink() or (live / "attachments").is_symlink():
+            raise ValueError("unsafe upload directory")
+        uploads.rename(live / "attachments")
     restore_assets(live, details)
     if (live / "state.db").exists():
         before = stats()
@@ -1518,6 +1607,7 @@ try:
 
     if (live / ".transfer").exists():
         shutil.rmtree(live / ".transfer")
+    project_files(details["id"])
     (live / ".verified").write_text("ok")
     (live / ".validating").unlink(missing_ok=True)
     publish("IMPORTED", **details)
