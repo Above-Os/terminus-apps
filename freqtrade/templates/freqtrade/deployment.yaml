@@ -34,13 +34,20 @@ spec:
             capabilities:
               drop: ["ALL"]
           image: "docker.io/freqtradeorg/frequi:2.2.3"
+          # Keep the image's SPA routes but bind an unprivileged port.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              sed -E 's/listen[[:space:]]+80;/listen 8080;/; s@include[[:space:]]+mime.types;@include /etc/nginx/mime.types;@' /etc/nginx/nginx.conf > /tmp/frequi.conf
+              grep -q 'listen 8080;' /tmp/frequi.conf
+              exec nginx -c /tmp/frequi.conf
           volumeMounts:
             - name: nginx-cache
               mountPath: /var/cache/nginx
             - name: nginx-run
               mountPath: /var/run
           ports:
-            - containerPort: 80
+            - containerPort: 8080
           resources:
             requests:
               cpu: 100m
@@ -51,7 +58,7 @@ spec:
           startupProbe:
             httpGet:
               path: /
-              port: 80
+              port: 8080
               scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 5
@@ -59,7 +66,7 @@ spec:
           livenessProbe:
             httpGet:
               path: /
-              port: 80
+              port: 8080
               scheme: HTTP
             initialDelaySeconds: 10
             periodSeconds: 30
@@ -82,6 +89,6 @@ spec:
   ports:
     - name: http
       port: 3000
-      targetPort: 80
+      targetPort: 8080
   selector:
     io.kompose.service: freqtrade
