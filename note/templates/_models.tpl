@@ -34,7 +34,7 @@ cpu
 {{- $out := list -}}
 {{- range $name := keys .Values.builtinModels | sortAlpha -}}
 {{- $m := index $.Values.builtinModels $name -}}
-{{- $out = append $out (dict "id" $m.id "name" $m.name "model" $m.model "supports" $m.supports "url" (printf "http://%s-svc:8090/v1" $name)) -}}
+{{- $out = append $out (dict "id" $m.id "name" $m.name "model" $m.model "supports" $m.supports "engine_port" 8000 "url" (printf "http://%s-svc:8090/v1" $name)) -}}
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
@@ -65,6 +65,9 @@ cpu
 {{- if and (eq $name "aligner") (eq $mode "intel") (eq $engineArgs "") (gt $hostBytes 0) (lt $hostBytes (mul 48 1073741824)) }}
 {{- $engineArgs = "--align-batch off" }}
 {{- end }}
+{{- $image := index $m.images $mode }}
+{{- /* Only the packaged Intel engines may start the group setup helper. */}}
+{{- $setupRenderGroups := and (or (eq $mode "intel") (eq $mode "intel-gpu")) (regexMatch `^(docker\.io/)?beclab/audio-(qwen|nemotron)-ov([:@]|$)` $image) }}
 metadata:
   labels:
     app: note-model
@@ -181,9 +184,19 @@ spec:
         - name: run-state
           mountPath: /run/llm-init
     - name: engine
-      image: {{ index $m.images $mode }}
+      image: {{ $image }}
       imagePullPolicy: IfNotPresent
+      {{- if $setupRenderGroups }}
+      securityContext:
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+          add: ["SETGID", "SETUID"]
+      command: ["/usr/bin/python3", "-IS", "/wrappers/intel-render-groups.py"]
+      {{- else }}
       command: ["/bin/sh", "/wrappers/engine.sh"]
+      {{- end }}
       env:
         # The images declare no user; under the uid Olares gives this
         # application's pods there is no writable home but the scratch volume,
