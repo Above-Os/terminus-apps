@@ -22,6 +22,13 @@ spec:
         # Same image:tag as templates/nginx (explicit tag; omitting tag defaults to :latest and breaks Olares mirrors).
         - name: init-rsa-env
           image: "docker.io/beclab/aboveos-bitnami-openresty:1.25.3-2"
+          env:
+            - name: LEGACY_DATA_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: nofx-backend-env
+                  key: DATA_ENCRYPTION_KEY
+                  optional: true
           command:
             - sh
             - "-c"
@@ -34,6 +41,32 @@ spec:
               done
               if [ -z "$OPENSSL_BIN" ]; then
                 echo "init-rsa-env: openssl not found in image" >&2
+                exit 1
+              fi
+              # Keep the data key and database together, independently of the release Secret.
+              umask 077
+              key=/data/.data-encryption-key
+              [ ! -L "$key" ] || { echo "Refusing data key symlink" >&2; exit 1; }
+              if [ ! -e "$key" ]; then
+                if [ -n "$LEGACY_DATA_KEY" ]; then
+                  value=$LEGACY_DATA_KEY
+                elif [ -e /data/data.db ] || [ -e /data/data.db-wal ] || [ -e /data/data.db-journal ]; then
+                  echo "Existing NOFX database without its data key. Restore the original key before starting." >&2
+                  exit 1
+                else
+                  value=$("$OPENSSL_BIN" rand -base64 32)
+                fi
+                [ -n "$value" ] || exit 1
+                tmp=$(mktemp /data/.key.XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                printf '%s' "$value" > "$tmp"
+                mv "$tmp" "$key"
+                trap - EXIT
+              fi
+              [ -f "$key" ] && [ -s "$key" ] && [ -r "$key" ] || { echo "Invalid NOFX data key" >&2; exit 1; }
+              chmod 600 "$key"
+              if [ -n "$LEGACY_DATA_KEY" ] && [ "$(cat "$key")" != "$LEGACY_DATA_KEY" ]; then
+                echo "Data key differs from the existing Secret. Check the matching database backup." >&2
                 exit 1
               fi
               # Same encoding as https://github.com/NoFxAiOS/nofx/blob/main/install.sh (single line, \n escapes).
@@ -90,10 +123,20 @@ spec:
           imagePullPolicy: "IfNotPresent"
           ports:
             - containerPort: 8080
-          envFrom:
-            - secretRef:
-                name: nofx-backend-env
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              DATA_ENCRYPTION_KEY=$(cat /app/data/.data-encryption-key)
+              test -n "$DATA_ENCRYPTION_KEY"
+              export DATA_ENCRYPTION_KEY
+              exec ./nofx
           env:
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nofx-backend-env
+                  key: JWT_SECRET
             - name: TZ
               value: "{{ .Values.timezone | default "Etc/UTC" }}"
             - name: AI_MAX_TOKENS
