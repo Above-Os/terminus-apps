@@ -62,16 +62,30 @@ spec:
           args:
             - |
               set -e
-              test ! -f /new-data/.migrated || exit 0
+              cd /new-data
+              for item in staging current .publishing .migrated; do test ! -L "$item"; done
+              if [ -f .migrated ]; then test -d current; exit 0; fi
+              # A rename succeeded if the staged directory disappeared after we recorded intent.
+              if [ -f .publishing ] && [ ! -e staging ] && [ -d current ]; then
+                mv .publishing .migrated
+                exit 0
+              fi
+              # Clear intent before resetting the private scratch directory. Never replace live data.
+              if [ -e current ]; then rmdir current; fi
+              rm -f .publishing
+              rm -rf staging
               SOURCE=/legacy
               test -r "$SOURCE" && test -x "$SOURCE" || exit 1
-              if [ -z "$(ls -A "$SOURCE")" ]; then SOURCE=/old-data; fi
+              entries=$(ls -A "$SOURCE")
+              if [ -z "$entries" ]; then SOURCE=/old-data; fi
               test -r "$SOURCE" && test -x "$SOURCE" || exit 1
-              mkdir -p /new-data/staging
-              cp -R "$SOURCE"/. /new-data/staging/
-              if [ -d /new-data/current ]; then rmdir /new-data/current; fi
-              mv /new-data/staging /new-data/current
-              touch /new-data/.migrated
+              links=$(find "$SOURCE" -type l -print -quit)
+              if [ -n "$links" ]; then echo "Unexpected Redis symlink" >&2; exit 1; fi
+              mkdir staging
+              cp -R "$SOURCE"/. staging/
+              touch .publishing
+              mv staging current
+              mv .publishing .migrated
           volumeMounts:
             - name: old-redis
               mountPath: /legacy

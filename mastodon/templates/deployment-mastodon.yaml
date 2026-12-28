@@ -59,10 +59,21 @@ spec:
           args:
             - |
               # Publish only a complete copy. Preserve the original for rollback.
-              test ! -f /media/.migrated || exit 0
+              cd /media
+              for item in staging current .publishing .migrated; do test ! -L "$item"; done
+              if [ -f .migrated ]; then test -d current; exit 0; fi
+              # A rename succeeded if the staged directory disappeared after we recorded intent.
+              if [ -f .publishing ] && [ ! -e staging ] && [ -d current ]; then
+                mv .publishing .migrated
+                exit 0
+              fi
+              # Clear intent before resetting the private scratch directory. Never replace live data.
+              if [ -e current ]; then rmdir current; fi
+              rm -f .publishing
+              rm -rf staging
               test -r /legacy && test -x /legacy || { echo "Cannot read legacy media"; exit 1; }
               # The previous LinuxServer init added a self-link named system.
-              mkdir -p /media/staging
+              mkdir staging
               for item in /legacy/* /legacy/.[!.]* /legacy/..?*; do
                 if [ "$item" = /legacy/system ] && [ "$(readlink "$item")" = /config/mastodon/public/system ]; then
                   echo "Ignoring the legacy system link"
@@ -72,11 +83,11 @@ spec:
                 [ -e "$item" ] || continue
                 find "$item" -type l > /tmp/links
                 if [ -s /tmp/links ]; then echo "Nested media link"; exit 1; fi
-                cp -R "$item" /media/staging/
+                cp -R "$item" staging/
               done
-              if [ -d /media/current ]; then rmdir /media/current; fi
-              mv /media/staging /media/current
-              touch /media/.migrated
+              touch .publishing
+              mv staging current
+              mv .publishing .migrated
           volumeMounts:
             - name: legacy-media
               mountPath: /legacy
