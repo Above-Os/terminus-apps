@@ -14,6 +14,7 @@ data:
     digest=cf957619f04998be726da94d8b6407f6ff0802715b7302b85cfd13b96938c6eb
     addon=/startup/blender_mcp.py
     verify() { echo "$digest  $1" | sha256sum -c - >/dev/null 2>&1; }
+    rm -f /runtime/exchange/.addon-unavailable
     if [[ ! -f "$addon" ]] || ! verify "$addon"; then
       tmp=$(mktemp /startup/.addon.XXXXXX)
       trap 'rm -f "$tmp"' EXIT
@@ -24,7 +25,14 @@ data:
           break
         fi
       done
-      verify "$addon" || { echo 'No verified Blender MCP add-on' >&2; exit 1; }
+      if ! verify "$addon"; then
+        # Never let Blender import a stale or corrupted Python script.
+        if [[ -e "$addon" || -L "$addon" ]]; then
+          mv -f "$addon" "$addon.disabled"
+        fi
+        touch /runtime/exchange/.addon-unavailable
+        echo 'Warning: Blender MCP add-on unavailable. Starting the desktop without MCP.' >&2
+      fi
     fi
     # Keep the stock desktop menus without rewriting system binaries.
     for desktop in labwc openbox; do
