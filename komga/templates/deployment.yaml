@@ -33,21 +33,15 @@ spec:
             - sh
             - -ec
             - |
-              # Only on a legacy install, before the database changes owner.
-              # Importing into an existing series requires a writable folder.
-              db=/legacy/database.sqlite
-              [ ! -L "$db" ] || exit 1
-              [ -f "$db" ] || exit 0
-              owner=$(stat -c %u "$db")
-              [ "$owner" = 0 ] || exit 0
-              # Keep books, links, private folders and custom modes untouched.
+              # A rollback can add root-owned series without changing the database owner.
+              # Komga also checks the file itself for write access before deletion.
               echo 'Preparing legacy media folders'
               find /data -xdev -type d ! -perm -0005 -prune -o \
-                -type d -user 0 -group 0 -perm 0755 -exec chown -h 1000:1000 {} +
+                -user 0 -group 0 \( -type d -perm 0755 -o \
+                  -type f -perm 0644 -links 1 \( -iname '*.cbz' -o -iname '*.cbr' -o \
+                    -iname '*.zip' -o -iname '*.rar' -o -iname '*.epub' -o -iname '*.pdf' \) \
+                \) -exec chown -h 1000:1000 {} +
           volumeMounts:
-            - name: config
-              mountPath: /legacy
-              readOnly: true
             - name: data
               mountPath: /data
           resources:
@@ -93,6 +87,12 @@ spec:
                 done
               done
               migrate_file logs/komga.log
+              # Preserve the existing Lucene segments and writer lock across UID changes.
+              # Recreate keeps the index closed. Only replace read-only legacy files.
+              for file in lucene/*; do
+                [ -f "$file" ] || continue
+                migrate_file "$file"
+              done
           volumeMounts:
             - name: config
               mountPath: /config
