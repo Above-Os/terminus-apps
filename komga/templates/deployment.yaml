@@ -19,38 +19,30 @@ spec:
         app: komga
     spec:
       initContainers:
-        - name: migrate-komga-folders
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: migrate-komga-media
+          image: docker.io/library/python:3.12.12-slim-bookworm
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            runAsUser: 1000
             runAsGroup: 1000
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN"]
-          command:
-            - sh
-            - -ec
+          command: ["python3", "-I", "-B", "-S", "-c"]
+          args:
             - |
-              # A rollback can add root-owned series without changing the database owner.
-              # Komga also checks the file itself for write access before deletion.
-              echo 'Preparing legacy media folders'
-              find /data -xdev -type d ! -perm -0005 -prune -o \
-                -user 0 -group 0 \( -type d -perm 0755 -o \
-                  -type f -perm 0644 -links 1 \( -iname '*.cbz' -o -iname '*.cbr' -o \
-                    -iname '*.zip' -o -iname '*.rar' -o -iname '*.epub' -o -iname '*.pdf' \) \
-                \) -exec chown -h 1000:1000 {} +
+              {{- .Files.Get "migrate-media.py" | nindent 14 }}
           volumeMounts:
-            - name: data
-              mountPath: /data
+            - name: private-storage
+              mountPath: /private
           resources:
             requests:
               cpu: 10m
-              memory: 8Mi
-            limits:
-              cpu: 250m
               memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
         - name: migrate-komga-data
           image: docker.io/beclab/aboveos-busybox:1.37.0
           securityContext:
@@ -152,6 +144,10 @@ spec:
             - name: external
               mountPath: /external              
       volumes:
+        - name: private-storage
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate
         - name: config
           hostPath:
             {{- if .Values.sysVersion }}
