@@ -93,6 +93,14 @@ def recover():
             if payload.lstat().st_uid != os.getuid() or payload.is_symlink():
                 raise RuntimeError("Unexpected migration staging owner")
             if payload.is_dir():
+                # copytree can restore read-only directory modes before a crash.
+                # Only change verified staging directories, never files or links.
+                for _, _, _, fd in os.fwalk(payload, follow_symlinks=False):
+                    info = os.fstat(fd)
+                    if info.st_uid != os.getuid() or info.st_dev != device:
+                        raise RuntimeError("Unexpected staging directory")
+                    if not info.st_mode & stat.S_IWUSR:
+                        os.fchmod(fd, stat.S_IMODE(info.st_mode) | stat.S_IWUSR)
                 shutil.rmtree(payload)
             else:
                 payload.unlink()
