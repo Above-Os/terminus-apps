@@ -4,7 +4,9 @@ its own: an init container that clears what the last run derived, llm-init
 (Model Console, ENGINE_KIND=audio), which downloads the model and serves /v1
 on :8090, and the engine. llm-init always proxies to http://audio-engine:8000,
 so the pod resolves that name to itself and five engines can share the
-namespace. The server reaches each at <name>-svc:8090 (note.builtinModels).
+namespace. Note uses :8090 for all inference and control. While the console
+waits for readiness, Note checks the engine's /v1/models for a load error on
+the internal service port. Neither port is an application entrance.
 The GPU of a consumer (asr, nemotron, aligner), Intel device nodes included, is added
 to the engine container by the platform (HAMi) at admission, from the mode
 chosen at install: nothing here requests or mounts one.
@@ -15,6 +17,40 @@ metadata:
   name: note-model-wrappers
   namespace: {{ .Release.Namespace }}
 data:
+  intel-render-groups.py: |
+    import os
+    import pwd
+    import stat
+    from pathlib import Path
+
+    # Restore the Olares user and its image groups before running any engine code.
+    uid = gid = 1000
+    groups = {gid}
+    try:
+        account = pwd.getpwuid(uid)
+    except KeyError:
+        pass  # Some images have no passwd entry for the numeric uid.
+    else:
+        groups.update(os.getgrouplist(account.pw_name, gid))
+
+    # OpenVINO tries PCI aliases first. Even for the same render device these
+    # can have a different owner and permissions from the renderD* node.
+    dri = Path("/dev/dri")
+    for node in (*dri.glob("by-path/*-render"), *dri.glob("renderD*")):
+        try:
+            device = node.stat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISCHR(device.st_mode) or device.st_uid == uid:
+            continue
+        if device.st_mode & 0o060 == 0o060 and device.st_mode & 0o006 != 0o006:
+            groups.add(device.st_gid)
+
+    os.setgroups(sorted(groups))
+    os.setgid(gid)
+    os.setuid(uid)
+    os.execv("/bin/sh", ["sh", "/wrappers/engine.sh"])
+
   # Wait for the helpers llm-init publishes into the run directory and for
   # the model to be downloaded, then run the engine under supervise_engine
   # so Model Console can relaunch it without restarting the pod.
@@ -105,6 +141,9 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: engine
+      port: 8000
+      targetPort: engine
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -140,6 +179,9 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: engine
+      port: 8000
+      targetPort: engine
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -175,6 +217,9 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: engine
+      port: 8000
+      targetPort: engine
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -210,6 +255,9 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: engine
+      port: 8000
+      targetPort: engine
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -245,3 +293,6 @@ spec:
     - name: http
       port: 8090
       targetPort: 8090
+    - name: engine
+      port: 8000
+      targetPort: engine
