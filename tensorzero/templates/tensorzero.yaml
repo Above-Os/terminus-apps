@@ -8,7 +8,7 @@ metadata:
   labels:
     io.kompose.service: tensorzero
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.tensorzero.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: tensorzero
@@ -22,35 +22,7 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        fsGroup: 1000
       initContainers:
-        - name: fix-permissions
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
-          command:
-            - sh
-            - '-c'
-          args:
-            - |
-              mkdir -p /var/lib/clickhouse
-              chown -R 1000:1000 /var/lib/clickhouse
-              chmod -R 755 /var/lib/clickhouse
-          resources:
-            limits:
-              cpu: 100m
-              memory: 64Mi
-            requests:
-              cpu: 10m
-              memory: 16Mi
-          volumeMounts:
-            - name: tensorzero-data
-              mountPath: /var/lib/clickhouse
-              subPath: clickhouse
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
-
         # Initialize user-editable config files (tensorzero.toml, env.sh) into the
         # persistent appData directory. On first start (or if a file is missing),
         # we seed it from the ConfigMap defaults; if the file already exists we
@@ -74,8 +46,6 @@ spec:
                   echo "[init-user-config] /data/config/$f already exists, keeping user version"
                 fi
               done
-              chown -R 1000:1000 /data/config
-              chmod 644 /data/config/tensorzero.toml /data/config/env.sh
           resources:
             limits:
               cpu: 100m
@@ -96,7 +66,12 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: clickhouse
           image: "docker.io/beclab/clickhouse-clickhouse-server:25.5"
@@ -106,7 +81,10 @@ spec:
             - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
               value: "1"
             - name: CLICKHOUSE_PASSWORD
-              value: "chpassword"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: CLICKHOUSE_PASSWORD
           resources:
             limits:
               cpu: 2
@@ -143,7 +121,7 @@ spec:
             timeoutSeconds: 1
 
         - name: gateway
-          image: docker.io/beclab/tensorzero-gateway:2026.4.0
+          image: docker.io/tensorzero/gateway:2026.6.0
           command: ["/bin/bash", "/etc/gateway/start.sh"]
           resources:
             limits:
@@ -164,11 +142,8 @@ spec:
             # first start, then served from the persistent appData volume so
             # that user edits survive pod restarts and chart upgrades.
             - name: tensorzero-data
-              mountPath: /app/config/tensorzero.toml
-              subPath: config/tensorzero.toml
-            - name: tensorzero-data
-              mountPath: /etc/gateway/env.sh
-              subPath: config/env.sh
+              mountPath: /app/config
+              subPath: config
           # Postgres + ClickHouse migrations can take 60s+ on a cold start.
           # startupProbe gives the gateway up to 5 minutes (30 * 10s) to come
           # up before the liveness probe takes over, avoiding spurious restarts.
@@ -195,12 +170,15 @@ spec:
             timeoutSeconds: 5
 
         - name: ui
-          image: docker.io/beclab/tensorzero-ui:2026.4.0
+          image: docker.io/tensorzero/ui:2026.6.0
           env:
             - name: TENSORZERO_GATEWAY_URL
               value: "http://localhost:3000"
             - name: TENSORZERO_POSTGRES_URL
-              value: "postgres://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ .Values.postgres.databases.tensorzerodb }}?sslmode=disable"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: TENSORZERO_POSTGRES_URL
           resources:
             limits:
               cpu: 1

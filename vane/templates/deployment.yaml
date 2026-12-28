@@ -1,7 +1,6 @@
 {{- $appDomainENV := split "," .Values.domain.vane -}}
 {{- $appDomain := index $appDomainENV "_0" -}}
 {{- $topDomain := regexReplaceAll ".*?([^.]+\\.[^.]+)$" $appDomain "$1" -}}
-{{- $isNewVersion := and .Values.sysVersion (semverCompare ">=1.12.3-0" (toString .Values.sysVersion)) -}}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -14,49 +13,38 @@ data:
     SIMILARITY_MEASURE = "cosine" # "cosine" or "dot"
     KEEP_ALIVE = "30m" # How long to keep Ollama models loaded into memory. Increased from 5m to reduce model reload overhead. (Instead of using -1 use "-1m")
 
+    # API keys are injected at pod start from Secret {{ .Release.Name }}-secrets (not stored in ConfigMap).
     [MODELS.OPENAI]
-    API_KEY = "{{ .Values.olaresEnv.OPENAI_APIKEY }}"
+    API_KEY = ""
 
     [MODELS.GROQ]
-    API_KEY = "{{ .Values.olaresEnv.GROQ_APIKEY }}"
+    API_KEY = ""
 
     [MODELS.ANTHROPIC]
-    API_KEY = "{{ .Values.olaresEnv.ANTHROPIC_APIKEY }}"
+    API_KEY = ""
 
     [MODELS.GEMINI]
-    API_KEY = "{{ .Values.olaresEnv.GEMINI_APIKEY }}"
+    API_KEY = ""
 
     [MODELS.CUSTOM_OPENAI]
-    API_KEY = "{{ .Values.olaresEnv.CUSTOM_OPENAI_APIKEY }}"
+    API_KEY = ""
     API_URL = "{{ .Values.olaresEnv.CUSTOM_OPENAI_URL }}"
     MODEL_NAME = "{{ .Values.olaresEnv.CUSTOM_OPENAI_MODEL_NAME }}"
 
     [MODELS.OLLAMA]
-    {{- if $isNewVersion }}
-    API_URL = "http://d54536a50.shared.{{ $topDomain }}" # Ollama API URL for system version >= 1.12.3
-    {{- else }}
-    API_URL = "http://ollama.ollama-{{ .Values.admin }}:11434" # Ollama API URL
-    {{- end }}
+    API_URL = "{{ .Values.olaresEnv.OLLAMA_BASE_URL | default "" }}"
     {{- if .Values.olaresEnv.OLLAMA_CONNECTION_NAME }}
     NAME = "{{ .Values.olaresEnv.OLLAMA_CONNECTION_NAME }}" # Connection name for Ollama
     {{- else }}
     NAME = "Ollama" # Default connection name for Ollama
     {{- end }}
-    {{- if .Values.olaresEnv.OLLAMA_API_KEY }}
-    API_KEY = "{{ .Values.olaresEnv.OLLAMA_API_KEY }}" # Ollama API key (if required)
-    {{- else }}
-    API_KEY = "" # Ollama typically doesn't require API key, leave empty
-    {{- end }}
+    API_KEY = ""
 
     [MODELS.DEEPSEEK]
     API_KEY = ""
 
     [API_ENDPOINTS]
-    {{- if $isNewVersion }}
-    SEARXNG = "http://d1236e020.shared.{{ $topDomain }}" # SearxNG API URL for system version >= 1.12.3
-    {{- else }}
-    SEARXNG = "http://searxng.searxng-{{ .Values.admin }}:8080" # SearxNG API URL
-    {{- end }}
+    SEARXNG = "{{ .Values.olaresEnv.SEARXNG_API_URL | default "http://127.0.0.1:8080" }}"
 
 ---
 apiVersion: apps/v1
@@ -67,7 +55,7 @@ metadata:
   labels:
     io.kompose.service: vane
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.vane.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: vane
@@ -79,68 +67,165 @@ spec:
         io.kompose.service: vane
     spec:
       initContainers:
+      - name: prepare-legacy-files
+        image: "docker.io/beclab/busybox:1.37"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        command: ["sh", "-ec"]
+        args:
+          - |
+            # Previous versions wrote configuration, database and upload files as root.
+            # Replace only read-only regular files with a private, byte-verified copy.
+            for file in /data/* /uploads/* /indexed/uploaded_files.json; do
+              [ -f "$file" ] && [ ! -L "$file" ] && [ ! -w "$file" ] || continue
+              next=$(mktemp "${file%/*}/.vane-file.XXXXXX")
+              trap 'rm -f "$next"' EXIT
+              cat "$file" > "$next"
+              cmp -s "$file" "$next"
+              mv -f "$next" "$file"
+              trap - EXIT
+            done
+        volumeMounts:
+        - name: app-data
+          mountPath: /data
+        - name: appuploads
+          mountPath: /uploads
+        - name: app-data
+          mountPath: /indexed
+          subPath: uploads
       - name: getconfigfile
-        image: "docker.io/itzcrazykns1337/vane:main"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        image: "docker.io/itzcrazykns1337/vane:v1.12.2"
         imagePullPolicy: IfNotPresent
-        command: ["sh", "-c", "if [ ! -f '/home/vane/config.toml' ]; then cp '/home/vane-config/config.toml' '/home/vane/config.toml'; fi"]
+        command: ["node", "-e"]
+        args:
+          - |
+            const fs = require('fs');
+            const cfgPath = '/home/vane/config.toml';
+            const tplPath = '/home/vane-config/config.toml';
+            // Earlier releases could leave an empty directory at the file path.
+            if (fs.lstatSync(cfgPath, { throwIfNoEntry: false })?.isDirectory()) {
+              fs.rmdirSync(cfgPath);
+            }
+            if (!fs.existsSync(cfgPath)) {
+              fs.copyFileSync(tplPath, cfgPath);
+            }
+            let t = fs.readFileSync(cfgPath, 'utf8');
+            const sections = {
+              'MODELS.OPENAI': 'OPENAI_APIKEY',
+              'MODELS.GROQ': 'GROQ_APIKEY',
+              'MODELS.ANTHROPIC': 'ANTHROPIC_APIKEY',
+              'MODELS.GEMINI': 'GEMINI_APIKEY',
+              'MODELS.CUSTOM_OPENAI': 'CUSTOM_OPENAI_APIKEY',
+              'MODELS.OLLAMA': 'OLLAMA_API_KEY',
+            };
+            for (const [section, envName] of Object.entries(sections)) {
+              const raw = process.env[envName] || '';
+              // Skip empty values so UI-managed keys are not wiped on restart.
+              if (!raw) continue;
+              const escaped = raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+              const secRe = section.replace(/\./g, '\\.');
+              const re = new RegExp(
+                '(\\[' + secRe + '\\][\\s\\S]*?API_KEY\\s*=\\s*)(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')'
+              );
+              if (re.test(t)) {
+                t = t.replace(re, '$1"' + escaped + '"');
+              }
+            }
+            // Replace the file in the writable parent even if the old file is owned by root.
+            const nextPath = cfgPath + '.tmp-' + require('crypto').randomUUID();
+            fs.writeFileSync(nextPath, t, { flag: 'wx', mode: 0o600 });
+            fs.renameSync(nextPath, cfgPath);
+        env:
+        - name: OPENAI_APIKEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: OPENAI_APIKEY
+        - name: GROQ_APIKEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: GROQ_APIKEY
+        - name: ANTHROPIC_APIKEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: ANTHROPIC_APIKEY
+        - name: GEMINI_APIKEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: GEMINI_APIKEY
+        - name: CUSTOM_OPENAI_APIKEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: CUSTOM_OPENAI_APIKEY
+        - name: OLLAMA_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: OLLAMA_API_KEY
         volumeMounts:
         - mountPath: /home/vane
           name: appconfig
         - mountPath: /home/vane-config/config.toml
           name: config
           subPath: config.toml
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /app-cache-root
-        resources:
-          limits:
-            cpu: 100m
-            memory: 64Mi
-          requests:
-            cpu: 10m
-            memory: 16Mi
-        volumeMounts:
-          - name:  app-cache-root
-            mountPath: /app-cache-root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: vane
-        image: "docker.io/itzcrazykns1337/vane:main"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        image: "docker.io/itzcrazykns1337/vane:v1.12.2"
+        command: ["sh", "-ec"]
+        args:
+          - |
+            cd /usr/local/searxng/searxng-src
+            export SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
+            export FLASK_APP=searx/webapp.py
+            /usr/local/searxng/searx-pyenv/bin/python -m flask run --host=0.0.0.0 --port=8080 &
+            cd /home/vane
+            exec node server.js
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          periodSeconds: 5
         env:
         - name: SEARXNG_API_URL
-          {{- if $isNewVersion }}
-          value: "http://d1236e020.shared.{{ $topDomain }}"
-          {{- else }}
-          value: "http://searxng.searxng-{{ .Values.admin }}:8080"
-          {{- end }}
+          value: {{ .Values.olaresEnv.SEARXNG_API_URL | default "http://127.0.0.1:8080" | quote }}
         - name: OLLAMA_API_URL
-          {{- if $isNewVersion }}
-          value: "http://d54536a50.shared.{{ $topDomain }}"
-          {{- else }}
-          value: "http://ollama.ollama-{{ .Values.admin }}:11434"
-          {{- end }}
+          value: {{ .Values.olaresEnv.OLLAMA_BASE_URL | default "" | quote }}
         - name: LLM_PROVIDER
           value: "ollama"
         - name: OLLAMA_BASE_URL
-          {{- if $isNewVersion }}
-          value: "http://d54536a50.shared.{{ $topDomain }}"
-          {{- else }}
-          value: "http://ollama.ollama-{{ .Values.admin }}:11434"
-          {{- end }}
+          value: {{ .Values.olaresEnv.OLLAMA_BASE_URL | default "" | quote }}
         {{- if .Values.olaresEnv.OLLAMA_MODEL }}
         - name: OLLAMA_MODEL
           value: "{{ .Values.olaresEnv.OLLAMA_MODEL }}"
         {{- end }}
         - name: DATABASE_URL
-          value: "postgres://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ .Values.postgres.databases.vane }}"
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: DATABASE_URL
         - name: HOME
           value: "/home/vane"
         - name: HF_HOME
@@ -159,30 +244,34 @@ spec:
             cpu: 50m
             memory: 8Mi
         volumeMounts:
+        # Transformers.js caches local embedding models beside its package.
+        - name: app-data
+          mountPath: /home/vane/node_modules/@huggingface/transformers/.cache
+          subPath: transformers-cache
+        - mountPath: /etc/searxng/settings.yml
+          name: search-settings
+          subPath: settings.yml
+          readOnly: true
         - mountPath: /home/vane/data
-          name: appcache
+          name: app-data
         - mountPath: /home/vane/uploads
           name: appuploads
-        - mountPath: /home/vane/config.toml
-          name: appconfig
-          subPath: config.toml        
       volumes:
+      - name: search-settings
+        secret:
+          secretName: {{ .Release.Name }}-search-settings
       - hostPath:
-          path: '{{ if $isNewVersion }}{{ .Values.userspace.appCache }}/data{{ else }}{{ .Values.userspace.appCache }}/vane/data{{ end }}'
+          path: '{{ .Values.userspace.appData }}/data'
           type: DirectoryOrCreate
-        name: appcache
+        name: app-data
       - hostPath:
-          path: '{{ if $isNewVersion }}{{ .Values.userspace.appCache }}/uploads{{ else }}{{ .Values.userspace.appCache }}/vane/uploads{{ end }}'
+          path: '{{ .Values.userspace.appData }}/uploads'
           type: DirectoryOrCreate
         name: appuploads
       - hostPath:
-          path: '{{ if $isNewVersion }}{{ .Values.userspace.appCache }}/config{{ else }}{{ .Values.userspace.appCache }}/vane/config{{ end }}'
+          path: '{{ .Values.userspace.appData }}/config'
           type: DirectoryOrCreate
         name: appconfig
-      - hostPath:
-          path: '{{ if $isNewVersion }}{{ .Values.userspace.appCache }}{{ else }}{{ .Values.userspace.appCache }}/vane{{ end }}'
-          type: DirectoryOrCreate
-        name: app-cache-root
       - name: config
         configMap:
           name: app-config

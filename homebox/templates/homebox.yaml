@@ -1,4 +1,3 @@
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,7 +6,7 @@ metadata:
   labels:
     app: homebox
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.homebox.replicaCount }}
   selector:
     matchLabels:
       app: homebox
@@ -19,8 +18,12 @@ spec:
         app: homebox
     spec:
       containers:
-        - image: aboveos/aby913-homebox:1.0.0
+        - image: beclab/sysadminsmedia-homebox:0.27.1
           name: homebox
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
           ports:
             - containerPort: 7745
           resources:
@@ -29,7 +32,7 @@ spec:
               memory: 20Mi
             limits:
               cpu: 100m
-              memory: 100Mi
+              memory: 1Gi
           volumeMounts:
             - mountPath: /data
               name: data
@@ -48,6 +51,11 @@ spec:
               value: "file:///?no_tmp_dir=true"
             - name: HBOX_STORAGE_PREFIX_PATH
               value: "data"
+            - name: HBOX_AUTH_API_KEY_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: HBOX_AUTH_API_KEY_PEPPER
             - name: HBOX_DATABASE_DRIVER
               value: "postgres"
             - name: HBOX_DATABASE_HOST
@@ -57,7 +65,10 @@ spec:
             - name: HBOX_DATABASE_USERNAME
               value: "{{ .Values.postgres.username }}"
             - name: HBOX_DATABASE_PASSWORD
-              value: "{{ .Values.postgres.password }}"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: HBOX_DATABASE_PASSWORD
             - name: HBOX_DATABASE_DATABASE
               value: "{{ .Values.postgres.databases.homebox }}"
             - name: HBOX_DATABASE_SSL_MODE

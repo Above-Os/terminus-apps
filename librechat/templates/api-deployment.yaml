@@ -1,4 +1,3 @@
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,7 +7,7 @@ metadata:
     app: librechat
     component: api
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.librechat.replicaCount }}
   selector:
     matchLabels:
       app: librechat
@@ -20,7 +19,13 @@ spec:
       labels:
         app: librechat
         component: api
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       initContainers:
       - name: wait-for-mongodb
         image: "docker.io/beclab/wait-for:0.1.0"
@@ -129,7 +134,7 @@ spec:
         imagePullPolicy: IfNotPresent
       containers:
       - name: librechat-api
-        image: beclab/danny-avila-librechat:chart-1.9.6
+        image: docker.io/librechat/librechat:v0.8.7
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 3080
@@ -155,6 +160,23 @@ spec:
             secretKeyRef:
               name: librechat-secrets
               key: jwt-refresh-secret
+        - name: CREDS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: librechat-secrets
+              key: creds-key
+              optional: true
+        - name: CREDS_IV
+          valueFrom:
+            secretKeyRef:
+              name: librechat-secrets
+              key: creds-iv
+              optional: true
+        - name: MEILI_MASTER_KEY
+          valueFrom:
+            secretKeyRef:
+              name: librechat-meilisearch-secret
+              key: master-key
         command:
         - sh
         - '-c'
@@ -210,6 +232,43 @@ spec:
           if [ "$PROXY" = "PROXY" ]; then
             unset PROXY
           fi
+          # A retained database needs the same encryption pair after its Secret is recreated.
+          creds=$(node <<'JS'
+          const fs = require('node:fs');
+          const { randomUUID } = require('node:crypto');
+          const file = '/app-config/creds.env';
+          function validate(key, iv) {
+            if (!key || key.length !== 64 || /[^a-f0-9]/i.test(key) ||
+                !iv || iv.length !== 32 || /[^a-f0-9]/i.test(iv)) {
+              throw new Error('Incomplete or invalid credential encryption pair. Restore the original CREDS_KEY and CREDS_IV before starting.');
+            }
+            return key + ':' + iv;
+          }
+          let pair;
+          try {
+            const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+            function field(name) {
+              const matches = lines.filter(line => line.startsWith(name + '='));
+              return matches.length === 1 ? matches[0].slice(name.length + 1) : '';
+            }
+            pair = validate(field('CREDS_KEY'), field('CREDS_IV'));
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            const { CREDS_KEY: key, CREDS_IV: iv } = process.env;
+            pair = validate(key, iv);
+            const tmp = file + '.' + randomUUID();
+            try {
+              fs.writeFileSync(tmp, 'CREDS_KEY=' + key + '\nCREDS_IV=' + iv + '\n', { flag: 'wx', mode: 0o600 });
+              fs.linkSync(tmp, file);
+            } finally {
+              fs.rmSync(tmp, { force: true });
+            }
+          }
+          process.stdout.write(pair);
+          JS
+          ) || exit 1
+          export CREDS_KEY="${creds%:*}" CREDS_IV="${creds#*:}"
+          unset creds
           # Start the application
           exec node /app/api/server/index.js
         volumeMounts:
@@ -221,22 +280,30 @@ spec:
           readOnly: true
         - name: api-keys-config
           mountPath: /app-config
+        - name: librechat-uploads
+          mountPath: /app/uploads
+        - name: librechat-logs
+          mountPath: /app/logs
+        - name: librechat-skill
+          mountPath: /app/skill
+        - name: librechat-images
+          mountPath: /app/client/public/images
         livenessProbe:
           httpGet:
-            path: /api/health
+            path: /livez
             port: 3080
-          initialDelaySeconds: 30
+          initialDelaySeconds: 10
           periodSeconds: 30
           timeoutSeconds: 10
           failureThreshold: 3
         readinessProbe:
           httpGet:
-            path: /api/health
+            path: /readyz
             port: 3080
-          initialDelaySeconds: 20
-          periodSeconds: 10
+          initialDelaySeconds: 5
+          periodSeconds: 5
           timeoutSeconds: 5
-          failureThreshold: 3
+          failureThreshold: 6
         resources:
           requests:
             cpu: 300m
@@ -255,5 +322,21 @@ spec:
       - name: api-keys-config
         hostPath:
           path: '{{ .Values.userspace.appData }}/api-keys-config'
+          type: DirectoryOrCreate
+      - name: librechat-uploads
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/uploads'
+          type: DirectoryOrCreate
+      - name: librechat-logs
+        hostPath:
+          path: '{{ .Values.userspace.appCache }}/logs'
+          type: DirectoryOrCreate
+      - name: librechat-skill
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/skill'
+          type: DirectoryOrCreate
+      - name: librechat-images
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/images'
           type: DirectoryOrCreate
       restartPolicy: Always

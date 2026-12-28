@@ -1,4 +1,4 @@
-﻿{{- $mealieDomainENV := split  ","  .Values.domain.mealie -}}
+{{- $mealieDomainENV := split  ","  .Values.domain.mealie -}}
 {{- $mealieDomain := index $mealieDomainENV "_0" -}}
 
 ---
@@ -11,7 +11,7 @@ metadata:
   labels:
     io.kompose.service: mealie
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.mealie.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: mealie
@@ -22,9 +22,14 @@ spec:
       labels:
         io.kompose.service: mealie
     spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       containers:
         - name: mealie
-          image: docker.io/beclab/mealie-recipes-mealie:v3.9.2
+          image: "docker.io/beclab/mealie-recipes-mealie:v3.30.0"
+          imagePullPolicy: IfNotPresent
           env:
             - name: BASE_URL
               value: 'https://{{ $mealieDomain }}'
@@ -35,13 +40,16 @@ spec:
             - name: DEFAULT_HOUSEHOLD
               value: "Family"
             - name: LOG_LEVEL
-              value: "DEBUG"
+              value: "INFO"
             - name: DB_ENGINE
               value: "postgres"
             - name: POSTGRES_USER
               value: "{{ .Values.postgres.username }}"
             - name: POSTGRES_PASSWORD
-              value: "{{ .Values.postgres.password }}"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: POSTGRES_PASSWORD
             - name: POSTGRES_SERVER
               value: "{{ .Values.postgres.host }}"
             - name: POSTGRES_PORT
@@ -61,7 +69,10 @@ spec:
             - name: SMTP_USER
               value: "{{ .Values.olaresEnv.SMTP_USER }}"
             - name: SMTP_PASSWORD
-              value: "{{ .Values.olaresEnv.SMTP_PASSWORD }}"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: SMTP_PASSWORD
           resources:
             requests:
               cpu: 500m
@@ -70,25 +81,42 @@ spec:
               cpu: 1000m
               memory: 2Gi
           ports:
-            - containerPort: 9000
+            - name: http
+              containerPort: 9000
           volumeMounts:
             - name: mealie-data
               mountPath: /app/data/
+          startupProbe:
+            httpGet:
+              path: /api/app/about
+              port: http
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet:
+              path: /api/app/about
+              port: http
+              scheme: HTTP
+            timeoutSeconds: 5
+            periodSeconds: 20
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /api/app/about
+              port: http
+              scheme: HTTP
+            timeoutSeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
 
       restartPolicy: Always
       volumes:
         - name: mealie-data
           hostPath:
             type: DirectoryOrCreate
-                  {{- if .Values.sysVersion }}
-                    {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appCache }}'
-                    {{- else }}
-            path: '{{ .Values.userspace.appCache }}/mealie'
-                    {{- end }}
-                  {{- else }}
-            path: '{{ .Values.userspace.appCache }}/mealie'
-                  {{- end }}
+            path: '{{ .Values.userspace.appData }}'
 
 ---
 apiVersion: v1

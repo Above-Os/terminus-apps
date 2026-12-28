@@ -1,16 +1,22 @@
----
-olaresManifest.version: '0.11.0'
+olaresManifest.version: '0.12.0'
 olaresManifest.type: app
+apiVersion: 'v3'
+
+workloadReplicas:
+  openwebui: 1
 metadata:
   name: openwebui
   title: Open WebUI
   description: User-friendly WebUI for LLMs
   icon: https://app.cdn.olares.com/appstore/openwebui/icon.png
-  version: '1.0.29'
+  version: "1.0.56"
   appid: openwebui
   categories:
-  - Productivity
   - Utilities_v112
+  - agents
+  tags:
+  - workbench
+  
 entrances:
 - authLevel: private
   host: openwebui
@@ -20,7 +26,8 @@ entrances:
   port: 8080
   title: Open WebUI
 spec:
-  versionName: '0.9.5'
+  runAsUser: true
+  versionName: "0.14.2"
   featuredImage: https://app.cdn.olares.com/appstore/openwebui/1.webp
   promoteImage:
   - https://app.cdn.olares.com/appstore/openwebui/1.webp
@@ -64,70 +71,28 @@ spec:
     - Continuous Updates: We are committed to improving Open WebUI with regular updates, fixes, and new features.
 
   upgradeDescription: |
-    Upgrade Open WebUI to **v0.9.5** (chart **1.0.28**).
+    **1.0.56**
 
-    Packaged (Olares chart)
-    - **CPU-only image:** this chart now ships the standard CPU image only. GPU annotations and the `-cuda` image variant have been removed; the deployment runs the non-GPU build regardless of node configuration.
-    - **DB backup before upgrade (default on):** **`ENABLE_WEBUI_DB_BACKUP`** defaults to **`true`**. On each new chart version, before the app starts, if `webui.db` exists and `data/backups/webui_chart_<chart-version>.db` is not there yet, the init container copies it once (same appData volume). Same chart version restarts never duplicate that file. To **skip** backup for a rollout, set **`ENABLE_WEBUI_DB_BACKUP`** to **`false`** under Settings → Application → environment variables **before** upgrading.
-    - **Schema migration:** v0.9.3 introduces database schema changes; the bundled backup is strongly recommended before rolling out. Multi-worker or load-balanced deployments must be updated together — rolling updates are not supported.
-    - **After upgrade:** Leave **`true`** to keep automatic backups on future chart bumps, or set **`false`** if you do not want further backups until you enable it again.
-    - **Helm without Olares UI:** use `backupWebuiDb.enabled` (defaults `false` in chart values); set `true` only when you want the backup init.
-    - **Existing data:** Your database file under appData is kept; Open WebUI upgrades its schema automatically on startup.
+    Open WebUI 0.14.2 improves security, fixes local text-to-speech and keeps your cached models.
 
-    Open WebUI v0.9.3 → v0.9.5 — main changes
+    - Organize content in the Library, collaborate on canvases and link notes.
+    - Add home screen widgets, send audio and video to supported models and edit images.
+    - Search knowledge bases and load long conversations faster.
 
-    **Security hardening (v0.9.5)**
-    - **Redirect-based SSRF protection:** outbound HTTP requests (web fetch, image loading, OAuth discovery, tool servers, code interpreter) now block 3xx redirects by default via **`AIOHTTP_CLIENT_ALLOW_REDIRECTS`**, closing redirect paths into RFC 1918, loopback, and cloud-metadata endpoints.
-    - **Iframe CSP:** admins can set **`IFRAME_CSP`** to constrain srcdoc iframes used by Artifacts, tool embeds, file previews, and citation modals.
-    - **URL parser hardening:** validation now rejects backslash/tab/CR/LF characters that caused urllib vs aiohttp host disagreement (parser-confusion SSRF bypass).
-    - **Profile image MIME allowlist:** data-URI profile images are restricted to PNG/JPEG/GIF/WEBP (configurable via `PROFILE_IMAGE_ALLOWED_MIME_TYPES`) with `X-Content-Type-Options: nosniff`, blocking stored-XSS via SVG.
-    - **Permission tightening:** public sharing for skills and calendars is gated by dedicated permissions; tool source-code updates require `workspace.tools`/`workspace.tools_import`; channel message edits/deletes and pin actions enforce ownership and write access; feedback `user_id` spoofing is blocked.
-    - **Read-only model params:** the per-model endpoint strips `params` (including system prompts) for callers without write access.
-    - **Image generation URL validation:** generated image URLs go through `validate_url()` before fetching.
+    **Before upgrading**
 
-    **New & improved features (v0.9.3 → v0.9.5)**
-    - **Granular markdown rendering (0.9.5):** user and assistant Markdown rendering can be disabled independently from Interface settings.
-    - **Channel streaming and tools (0.9.5):** mentioning a model in a Channel now streams responses and supports the full chat pipeline (function calling, web search, image gen, user/MCP tools, filters, RAG).
-    - **Terminal proxy headers (0.9.5):** admins can inject custom response headers via **`TERMINAL_PROXY_HEADERS`** (JSON).
-    - **Voice Mode mute (0.9.3):** dedicated mute toggle with **M** shortcut and auto-unmute after assistant playback.
-    - **Faster prompt and chat history loading (0.9.3):** accessible prompts/tags load in a single query; chat history maps load from normalized records.
-    - **Delete from conversation menu / Scroll to Top (0.9.3):** new chat-menu actions for faster cleanup and navigation.
-    - **Unified model unload (0.9.3):** admins can unload running models from the model selector; Ollama and llama.cpp show loaded-state indicators.
-    - **Playground controls panel (0.9.3):** per-run controls (temperature, etc.) without changing model defaults.
-    - **Calendar creation flow (0.9.3):** dedicated modal and sidebar quick-add.
-    - **`USER_GROUPS` prompt variable (0.9.3):** system/template prompts can adapt to the caller's group memberships.
-    - **Brave LLM Context web search (0.9.3):** new provider with configurable context token budget.
-    - **Dynamic header template variables (0.9.3):** chat/message/user variables for connection and tool-server headers.
-    - **MCP OAuth server URL (0.9.3):** separate OAuth server URL for tool servers with split auth endpoints.
-    - **Assistant response editing & continuation (0.9.3):** edit reasoning blocks, tool calls, and text, then continue generation with full context.
-    - **Replaceable tool embeds (0.9.3):** Pipes/Tools can overwrite previous rich-UI embeds via a `replace` flag.
+    - Requires Olares 1.12.7 or later.
+    - Data migrates automatically. Make sure you have enough free disk space and sign in again after the upgrade.
+    - Memories in shared folders will be visible to all folder members. Delete any private memories from those folders before upgrading.
 
-    **Performance & UI**
-    - **Health probes (0.9.3):** `/health` and readiness avoid blocking DB calls, reducing false unready transitions under DB pressure.
-    - **Memory queries (0.9.3):** per-user memory lookups and deletions are now indexed.
-    - **Function dependency installs (0.9.3):** skipped when already preinstalled and unchanged, cutting first-load delays.
-    - **Rich text composer (0.9.3):** toolbar refresh deferred to next animation frame; less typing jank.
-    - **Chat scroll on load (0.9.4):** opening a conversation now reliably scrolls to the bottom (fixes a 0.9.2 `content-visibility` regression).
+    **1.0.55**
 
-    **Reliability & fixes (selected)**
-    - **Notes (0.9.5):** create/open no longer fails with a TypeError on `is_pinned`.
-    - **Legacy chat history self-healing (0.9.5):** broken parent-link graphs are detected and backfilled from embedded JSON.
-    - **Filter selector reactivity (0.9.5):** model filter checkboxes derive state reactively from the current filter list.
-    - **Background code execution (0.9.3):** no longer hangs when switching tabs/conversations; fails fast with a clear timeout.
-    - **Direct-connection task generation (0.9.3):** title/tags/follow-up/emoji/query endpoints work with direct-connection models.
-    - **MCP cleanup (0.9.3):** successful native MCP tool calls no longer get replaced by a 500 during cleanup.
-    - **Streaming markdown (0.9.3):** forced final parse on completion prevents stale/partial output.
-    - **Imported chats (0.9.3):** ChatGPT imports carry proper model/timestamp metadata and surface in Admin Analytics.
-    - **Windows + PostgreSQL (0.9.3):** psycopg async uses a compatible event loop instead of Proactor.
-    - **PDF previews (0.9.3):** text layer restored for selection and find-in-page.
-    - **STT (0.9.3):** transcription is non-blocking; chunked STT limits worker concurrency without an external engine.
-    - **Translations:** Chinese, Catalan, Filipino, Korean (0.9.3) and Portuguese (Brazil) (0.9.5) updated.
-
-    **Changed**
-    - **Signout uses POST (0.9.3):** custom clients/integrations must update logout calls.
-    - **Removed unauthenticated retrieval status endpoint (0.9.5):** `GET /api/v1/retrieval/` removed as dead code.
-
-    Full release notes: https://github.com/open-webui/open-webui/releases/tag/v0.9.5
+    Open WebUI 0.14.0 adds:
+    - Share project folders, models, and knowledge bases with teams. Assign folder tasks and track them on a board.
+    - Keep personal memories within a project folder. Open a citation beside the chat to see the supporting passage, or jump to the cited PDF page when page information is available.
+    - Run programmable automations on a schedule or from a webhook. Sync editable calendars in both directions with CalDAV.
+    This update migrates the database. Back up the database and uploaded files and allow for downtime.
+    https://github.com/open-webui/open-webui/releases/tag/v0.14.0
 
   developer: OpenWebUI
   website: https://openwebui.com/
@@ -136,11 +101,16 @@ spec:
   locale:
   - en-US
   - zh-CN
+  - de-DE
+  - es-ES
+  - it-IT
+  - fr-FR
+  - ja-JP
   doc: https://docs.openwebui.com/
   license:
-  - text: MIT
-    url: https://github.com/open-webui/open-webui?tab=MIT-1-ov-file#readme
-  limitedCpu: 2000m
+  - text: Open WebUI License
+    url: https://github.com/open-webui/open-webui/blob/v0.14.2/LICENSE
+  limitedCpu: 4000m
   limitedDisk: 10Gi
   requiredCpu: 50m
   requiredDisk: 100Mi
@@ -152,38 +122,45 @@ spec:
 permission:
   appCache: true
   appData: true
-  userData:
-  - Home/Huggingface
 options:
+  mobileSupported: true
   apiTimeout: 0
   analytics:
     enabled: false
   dependencies:
   - name: olares
     type: system
-    version: '>=1.12.4-0'
+    version: '>=1.12.7-0'
   resetCookie:
     enabled: false
 envs:
-  - envName: HF_HUB_OFFLINE
-    required: false
-    type: bool
-    editable: true
-    applyOnChange: true
-    default: "false"
-  - envName: OLARES_USER_HUGGINGFACE_TOKEN
-    required: false
-    applyOnChange: true
-    valueFrom:
-      envName: OLARES_USER_HUGGINGFACE_TOKEN
-  - envName: OLARES_USER_HUGGINGFACE_SERVICE
-    required: true
-    applyOnChange: true
-    valueFrom:
-      envName: OLARES_USER_HUGGINGFACE_SERVICE
-  - envName: ENABLE_WEBUI_DB_BACKUP
-    required: false
-    type: bool
-    editable: true
-    applyOnChange: true
-    default: "true"
+- envName: HF_HUB_OFFLINE
+  required: false
+  type: bool
+  editable: true
+  applyOnChange: true
+  default: "false"
+- envName: HF_TOKEN
+  required: false
+  applyOnChange: true
+  valueFrom:
+    envName: OLARES_USER_HUGGINGFACE_TOKEN
+- envName: HF_ENDPOINT
+  required: true
+  applyOnChange: true
+  valueFrom:
+    envName: OLARES_USER_HUGGINGFACE_SERVICE
+- envName: ENABLE_WEBUI_DB_BACKUP
+  required: false
+  type: bool
+  editable: true
+  applyOnChange: true
+  default: "true"
+  description: "Create and integrity-check a SQLite backup including committed WAL data once per new chart version before the app starts (saved to data/backups/ on the same appData volume). Recommended before upgrades that include schema migrations. Set to false to skip the backup for a rollout."
+- envName: ENABLE_WEBUI_SECRET_KEY_PERSIST
+  required: false
+  type: bool
+  editable: true
+  applyOnChange: true
+  default: "true"
+  description: "Persist the WebUI secret key to data/.webui_secret_key on the appData volume so login sessions survive restarts and upgrades. The secret key signs login tokens (JWT); keeping it stable also preserves data encrypted with it. Set to false to regenerate the key on every restart, which signs all users out each time the app restarts."

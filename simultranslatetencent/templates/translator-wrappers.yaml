@@ -1,0 +1,206 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: translator-wrappers
+  namespace: {{ .Release.Namespace }}
+  labels: {io.kompose.service: translator-engine}
+data:
+  s2st.sh: |
+    #!/bin/sh
+    set -eu
+
+    ENGINE=s2st
+    # Source the shared helpers llm-init publishes into RUN_DIR. That copy can arrive late - the two containers are separate Deployments with no ordering between them - so waiting here is the normal path.
+    WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    # Shared storage can briefly report a file that cannot yet be opened.
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/llm-common.XXXXXX")
+    _wc=0
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
+
+    wait_for_sentinel
+
+    export HF_HUB_OFFLINE=1
+    export PYTHONUNBUFFERED=1
+
+    /opt/venvs/frontend/bin/python /wrappers/prepare-assets.py --family tencent --lock /wrappers/asset-lock.json
+
+    run_audio() {
+        log "starting engine offline (audio-python -m wrapper.app)"
+        exec audio-python -m wrapper.app "$@"
+    }
+
+    supervise_engine run_audio "$@"
+  prepare-assets.py: |
+    """Create checked private symlink views without changing the shared Common cache."""
+    import argparse
+    import hashlib
+    import json
+    from pathlib import Path
+    import time
+
+
+    def digest(path):
+        result = hashlib.sha256()
+        with path.open('rb') as reader:
+            for block in iter(lambda: reader.read(8 * 1024**2), b''):
+                result.update(block)
+        return result.hexdigest()
+
+
+    def prepare(lock, family, cache, output, overrides):
+        receipts = []
+        for name in lock['families'][family]:
+            role = lock['roles'][name]
+            snapshot = cache / ('models--' + role['repository'].replace('/', '--')) / 'snapshots' / role['revision']
+            destination = output / name
+            for relative, expected in role['files'].items():
+                source = overrides / expected['override'] if 'override' in expected else snapshot / relative
+                if not source.is_file() or source.stat().st_size != expected['bytes'] or digest(source) != expected['sha256']:
+                    raise RuntimeError('Common-cache asset differs from the tested profile: ' + name + '/' + relative)
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_symlink():
+                    if target.resolve() != source.resolve():
+                        raise RuntimeError('Private model view points elsewhere: ' + str(target))
+                elif target.exists():
+                    raise RuntimeError('Refusing to replace a private non-symlink model asset')
+                else:
+                    target.symlink_to(source)
+                receipts.append({'role': name, 'file': relative, 'sha256': expected['sha256'],
+                                 'snapshot_revision': role['revision'], 'override': 'override' in expected})
+            actual = {str(p.relative_to(destination)) for p in destination.rglob('*') if p.is_file()}
+            if actual != set(role['files']):
+                raise RuntimeError('Private model view has an unexpected asset')
+        output.mkdir(parents=True, exist_ok=True)
+        (output / 'asset-receipt.json').write_text(json.dumps({'family': family, 'assets': receipts,
+            'Common_cache_modified': False, 'inference_parameters_modified': False}, indent=2) + '\n')
+        return receipts
+
+
+    if __name__ == '__main__':
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--family', choices=['tencent', 'youdao'], required=True)
+        parser.add_argument('--lock', type=Path, required=True)
+        parser.add_argument('--cache', type=Path, default=Path('/cache/hf/hub'))
+        parser.add_argument('--output', type=Path, default=Path('/data/s2st/assets'))
+        parser.add_argument('--overrides', type=Path, default=Path('/wrappers'))
+        args = parser.parse_args()
+        lock = json.loads(args.lock.read_text())
+        required = []
+        for name in lock['families'][args.family]:
+            role = lock['roles'][name]
+            snapshot = args.cache / ('models--' + role['repository'].replace('/', '--')) / 'snapshots' / role['revision']
+            for relative, expected in role['files'].items():
+                if 'override' in expected:
+                    if not (args.overrides / expected['override']).is_file():
+                        raise RuntimeError('Required sealed override is missing: ' + relative)
+                else:
+                    required.append(snapshot / relative)
+        started = time.monotonic()
+        while missing := [str(p) for p in required if not p.is_file()]:
+            if time.monotonic() - started > 1800:
+                raise TimeoutError('Required locked assets have not arrived: ' + repr(missing))
+            print(json.dumps({'state': 'waiting_for_required_locked_assets', 'missing_files': missing,
+                              'elapsed_seconds': round(time.monotonic() - started)}), flush=True)
+            time.sleep(5)
+        result = prepare(lock, args.family, args.cache, args.output, args.overrides)
+        print(json.dumps({'state': 'tested_assets_verified_private_views_ready', 'files': len(result)}))
+  asset-lock.json: |
+    {
+      "state": "immutable_public_locators_match_tested_asset_hashes",
+      "roles": {
+        "Tencent_GGUF": {
+          "repository": "tencent/Hy-SimulMT-30B-A3B-GGUF",
+          "revision": "8d4e9381419ac17d17e29359a297109afce02066",
+          "files": {
+            "Hy-SimulMT-30B-A3B-Q4_K_M.gguf": {
+              "bytes": 19746809728,
+              "sha256": "350344d24911ab93fdaee8f9b78e6c06041bff942dc7bc578d8c78d185e4f281"
+            }
+          }
+        },
+        "Tencent_meta": {
+          "repository": "tencent/Hy-SimulMT-30B-A3B",
+          "revision": "56c233df75bf09e386aa6282b01730b461afc83f",
+          "files": {
+            "config.json": {
+              "bytes": 1725,
+              "sha256": "6e41677304dea3a1f56df1f2132382bf31ba06ddde8e92c83227841076853c6f"
+            },
+            "generation_config.json": {
+              "bytes": 123,
+              "sha256": "05daa033d2a05732523a934d536bbebcd5b24dfd2783cd383c23b88a0d8af3a9"
+            },
+            "preprocessor_config.json": {
+              "bytes": 289,
+              "sha256": "baebc93d930815b42b4f8eb46f975bfe25ff47f15e8b9f4d2a93dbf82916f9dc"
+            },
+            "special_tokens_map.json": {
+              "bytes": 468,
+              "sha256": "687791a9ade35069d6ffdd61eb1863839baf1e5ce235d5d48ff61b40dcb72f1a"
+            },
+            "tokenizer.json": {
+              "bytes": 9527108,
+              "sha256": "ad96ef9f641b79bb63807bea87cecf1dd0534325b463dad44cccbb3d0c571db7"
+            },
+            "tokenizer_config.json": {
+              "bytes": 165617,
+              "sha256": "3b5adc69f617f4999e636a53f0024aaded19d0b1830d2c8b4ac43b7af044fd7f"
+            },
+            "chat_template.jinja": {
+              "bytes": 1681,
+              "sha256": "2e355b1abd212976edf1a79907d1c0070983536a7aeb29830638ebb5f8e0ff11",
+              "override": "chat_template.jinja",
+              "source": "src/engine/model-overrides/Tencent_meta/chat_template.jinja"
+            }
+          }
+        },
+        "Tencent_VAD": {
+          "repository": "FireRedTeam/FireRedVAD",
+          "revision": "7990aaccc6b7aec1e527743bd30201f2c4a03b8c",
+          "files": {
+            "Stream-VAD/model.pth.tar": {
+              "bytes": 2283513,
+              "sha256": "ec88a8ae8ac5f004cdbd20c1eac4a9e9d12067c3d51ac5b141afa1f921fb59c9"
+            },
+            "Stream-VAD/cmvn.ark": {
+              "bytes": 1311,
+              "sha256": "c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473"
+            },
+            "VAD/model.pth.tar": {
+              "bytes": 2368049,
+              "sha256": "63f4fb1b00a6b8607c118dd48efc18d5e40d67d99b7bf9aa7a8d61540cf23d71"
+            },
+            "VAD/cmvn.ark": {
+              "bytes": 1311,
+              "sha256": "c87f6f13edf0f0ec7535ddfc9cc3387d9268cb234b70182d566c5e2edf3ca473"
+            }
+          }
+        }
+      },
+      "families": {
+        "tencent": [
+          "Tencent_GGUF",
+          "Tencent_meta",
+          "Tencent_VAD"
+        ]
+      },
+      "mapping_only": "Private appData symlink views include only the tested subset; Common cache is never mutated. Tencent chat template uses the previously sealed text override.",
+      "large_binary_or_media_retained_locally": false,
+      "model_inference_started": false,
+      "observed_utc": "2026-11-26T17:27:02.456289+00:00"
+    }
+  chat_template.jinja: |
+{{ .Files.Get "files/chat_template.jinja" | indent 4 }}

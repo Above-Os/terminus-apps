@@ -1,4 +1,4 @@
-﻿# Source: radicale/templates/common.yaml
+# Source: radicale/templates/common.yaml
 apiVersion: v1
 kind: Service
 metadata:
@@ -8,8 +8,8 @@ metadata:
     app.kubernetes.io/instance: radicale
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
-    app.kubernetes.io/version: 3.1.1.0
-    helm.sh/chart: radicale-1.2.2
+    app.kubernetes.io/version: "3.9.0.0"
+    helm.sh/chart: radicale-1.0.17
   annotations:
 spec:
   type: ClusterIP
@@ -32,11 +32,11 @@ metadata:
     app.kubernetes.io/instance: radicale
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
-    app.kubernetes.io/version: 3.1.1.0
-    helm.sh/chart: radicale-1.2.2
+    app.kubernetes.io/version: "3.9.0.0"
+    helm.sh/chart: radicale-1.0.17
 spec:
   revisionHistoryLimit: 3
-  replicas: 1
+  replicas: {{ .Values.workloads.radicale.replicaCount }}
   strategy:
     type: Recreate
   selector:
@@ -49,31 +49,68 @@ spec:
         app.kubernetes.io/name: radicale
         app.kubernetes.io/instance: radicale
     spec:
-      
       serviceAccountName: default
       automountServiceAccountToken: true
       dnsPolicy: ClusterFirst
       enableServiceLinks: true
+      # Group 2999 lets the app user read collections written by 1.0.16 and
+      # earlier, which ran Radicale as UID/GID 2999.
+      securityContext:
+        fsGroup: 2999
+      initContainers:
+        # Each file or folder still owned by another user is replaced by a copy
+        # owned by the app user. A replaced folder, which cannot be emptied, is
+        # kept beside it as *.old-owner-backup.
+        - name: migrate-ownership
+          image: "docker.io/beclab/tomsquest-docker-radicale:3.9.0.0"
+          command:
+            - python3
+            - -c
+          args:
+            - |
+{{ .Files.Get "files/migrate_ownership.py" | indent 14 }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: radicale-data
+              mountPath: /data
       containers:
         - name: radicale
-          image: "docker.io/beclab/aboveos-tomsquest-docker-radicale:3.1.1.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/beclab/tomsquest-docker-radicale:3.9.0.0"
           imagePullPolicy: IfNotPresent
           resources:
             requests:
-              cpu: 100m
-              memory: 64Mi
+              cpu: 250m
+              memory: 512Mi
             limits:
-              cpu: 500m
-              memory: 128Mi
+              cpu: 1000m
+              memory: 2Gi
           env:
             - name: RADICALE_CONFIG
               value: /config/config
             - name: TZ
               value: UTC
+            - name: TAKE_FILE_OWNERSHIP
+              value: "false"
           ports:
             - name: http
               containerPort: 5232
               protocol: TCP
+          volumeMounts:
+            - name: radicale-data
+              mountPath: /data
           livenessProbe:
             tcpSocket:
               port: 5232
@@ -95,3 +132,16 @@ spec:
             failureThreshold: 30
             timeoutSeconds: 1
             periodSeconds: 5
+      volumes:
+        - name: radicale-data
+          hostPath:
+            type: DirectoryOrCreate
+            {{- if .Values.sysVersion }}
+              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
+            path: '{{ .Values.userspace.appData }}'
+              {{- else }}
+            path: '{{ .Values.userspace.appData }}/radicale'
+              {{- end }}
+            {{- else }}
+            path: '{{ .Values.userspace.appData }}/radicale'
+            {{- end }}

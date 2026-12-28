@@ -1,4 +1,3 @@
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,7 +6,7 @@ metadata:
   labels:
     io.kompose.service: context7
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.context7.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: context7
@@ -21,31 +20,9 @@ spec:
         io.kompose.service: context7
         bytetrade.io/terminal: context7
     spec:
-      initContainers:
-        - name: init-tools
-          image: "docker.io/beclab/upstash-context7-mcp:2.1.4"
-          securityContext:
-            runAsUser: 0
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              apk add --no-cache bash
-              npm install -g ctx7
-              cp -a /usr/local/* /mnt/tools/
-              cp /bin/bash /mnt/tools/bin/bash
-          resources:
-            requests:
-              cpu: 50m
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 512Mi
-          volumeMounts:
-            - name: usr-local
-              mountPath: /mnt/tools
       containers:
         - name: context7
-          image: "docker.io/beclab/upstash-context7-mcp:2.1.4"
+          image: "docker.io/beclab/harveyff-context7:4.1.1"
           securityContext:
             runAsUser: 1000
           env:
@@ -55,7 +32,10 @@ spec:
               value: "8080"
             {{- if .Values.olaresEnv.CONTEXT7_API_KEY }}
             - name: CONTEXT7_API_KEY
-              value: "{{ .Values.olaresEnv.CONTEXT7_API_KEY }}"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: CONTEXT7_API_KEY
             {{- end }}
           resources:
             limits:
@@ -67,9 +47,6 @@ spec:
           ports:
             - containerPort: 8080
               protocol: TCP
-          volumeMounts:
-            - name: usr-local
-              mountPath: /usr/local
           livenessProbe:
             tcpSocket:
               port: 8080
@@ -82,9 +59,6 @@ spec:
             initialDelaySeconds: 15
             periodSeconds: 10
             timeoutSeconds: 5
-      volumes:
-        - name: usr-local
-          emptyDir: {}
       restartPolicy: Always
 
 ---

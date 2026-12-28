@@ -7,36 +7,37 @@ metadata:
   labels:
     app: netdata
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.netdata.replicaCount }}
   selector:
     matchLabels:
       app: netdata
   strategy:
-    type: Recreate      
+    type: Recreate
   template:
     metadata:
       labels:
         app: netdata
     spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       containers:
         - name: netdata
-          image: "docker.io/beclab/netdata-netdata:v2.5.4"
+          image: docker.io/netdata/netdata:v2.13.0
+          imagePullPolicy: IfNotPresent
           env:
-            - name: PGID
-              value: "1000"
-            - name: PUID
-              value: "1000"
             - name: TZ
               value: Etc/UTC
-            - name: DISPLAY
-              value: ":0"
+            - name: NETDATA_LISTENER_PORT
+              value: "19999"
           resources:
             requests:
               cpu: 500m
               memory: 500Mi
             limits:
               cpu: 1000m
-              memory: 1Gi
+              memory: 2Gi
           ports:
             - name: http
               containerPort: 19999
@@ -48,11 +49,36 @@ spec:
             - mountPath: /host/sys
               name: sys-data
               readOnly: true
+            - name: netdata-lib
+              mountPath: /var/lib/netdata
+            - name: netdata-cache
+              mountPath: /var/cache/netdata
+            - name: dem-config
+              mountPath: /etc/netdata/dem/rum.conf
+              subPath: rum.conf
+              readOnly: true
             - name: smtp-config
               mountPath: /etc/msmtprc
               subPath: msmtprc
-          securityContext:
-            privileged: true
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /api/v1/info
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 20
+            timeoutSeconds: 5
+            periodSeconds: 15
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /api/v1/info
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 10
+            timeoutSeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
       volumes:
         - name: proc-data
           hostPath:
@@ -78,11 +104,22 @@ spec:
             {{- else }}
             path: "{{ .Values.userspace.appData }}/netdata/sys"
             {{- end }}
+        - name: netdata-lib
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appData }}/lib"
+        - name: netdata-cache
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appCache }}/cache"
+        - name: dem-config
+          configMap:
+            name: netdata-dem-config
         - name: smtp-config
           configMap:
             name: netdata-smtp-config
             items:
-              - key: msmtprc 
+              - key: msmtprc
                 path: msmtprc
 ---
 apiVersion: v1

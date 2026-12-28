@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openconnector-proxy
+  namespace: {{ .Release.Namespace }}
+data:
+  default.conf: |
+    access_log off;
+    client_max_body_size 64m;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_read_timeout 600s;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+
+    # The private entrance is protected by Olares sign-in.
+    server {
+      listen 8080;
+      location = /olares-mcp {
+        default_type text/plain;
+        return 200 "https://{{ .Values.domain.mcp }}/mcp";
+      }
+      # Exchange the console credential for a session only on this fixed route.
+      location = /api/auth/session {
+        limit_except GET { deny all; }
+        include /etc/console/session.conf;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_cookie_flags oomol_connect_admin_session secure httponly samesite=strict;
+        proxy_pass http://127.0.0.1:3000/api/auth/session;
+      }
+      location / {
+        proxy_pass http://127.0.0.1:3000;
+      }
+    }
+
+    # Never expose dashboard routes or forward browser sessions on the MCP port.
+    server {
+      listen 8081;
+      location = /mcp {
+        if ($http_authorization !~* "^Bearer [^ ]+$") { return 401; }
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Cookie "";
+        proxy_set_header X-API-Key "";
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_hide_header Set-Cookie;
+        proxy_pass http://127.0.0.1:3000/mcp;
+      }
+      location / { return 404; }
+    }

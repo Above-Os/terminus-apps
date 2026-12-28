@@ -1,36 +1,39 @@
-# Hermes Agent on Olares
+# Single supervised runtime container (gateway + dashboard + terminal) + init
+# containers, sharing /opt/data (hostPath). Upstream deprecated the multi-
+# container split (gateway/dashboard separate): dashboard gateway-liveness needs
+# a SHARED PID namespace with the gateway, which K8s can only provide via
+# shareProcessNamespace -- and that breaks s6-overlay (it hard-fails unless it is
+# PID 1). So the supported layout is ONE container: `gateway run` auto-redirects
+# to s6 supervision (auto-restart on crash) and HERMES_DASHBOARD=1 supervises the
+# dashboard alongside it; the Olares terminal exec's into the SAME s6 tree, so
+# the dashboard/Channels/Profiles AND `hermes gateway start/stop/restart` all see
+# and control the real gateway. The `gateway run` CMD becomes a `sleep infinity`
+# heartbeat, so the container stays up (CLI recovery possible) even if the gateway
+# crash-loops.
 #
-# Pod layout:
-#   - One Deployment, three runtime containers + one busybox init container.
-#   - Init `init-chmod-data`: chowns the persistent /opt/data hostPath to
-#     hermes (uid/gid 10000) before any runtime container starts.
-#   - `gateway`     : long-lived messaging-platform gateway + cron scheduler,
-#                     wrapped in a 30s restart loop so a missing .env doesn't
-#                     crash-loop the pod (gateway exits clean when no platforms
-#                     are configured — see release notes for v0.13).
-#   - `dashboard`   : web UI on :9119 (the only HTTP port this app exposes by
-#                     default; surfaces sessions, models, skills, plugins,
-#                     kanban, cron, curator). Reads SQLite + skills + memories
-#                     from /opt/data shared with the other containers.
-#   - `hermesagent` : interactive workspace (sleep infinity). The terminal
-#                     entrance kubectl-execs into this container so users can
-#                     run `hermes setup` / `hermes` / `hermes config set`.
+# Dashboard auth: Hermes v0.18+ requires auth on non-loopback binds. We bind the
+# dashboard to 127.0.0.1:19119 (no Hermes auth gate) and expose :9119 via an
+# nginx sidecar; Olares entrance authLevel: internal is the sole gate.
 #
-# Data lifecycle:
-#   - /opt/data is the SINGLE SOURCE OF TRUTH. All containers share it via
-#     hostPath app-data-home (userspace.appData/home).
-#   - SQLite (state.db, WAL+SHM), config.yaml, .env, SOUL.md, skills/,
-#     memories/, sessions/, cron/, logs/, checkpoints/ all live there.
-#   - No external database. No Redis. No PostgreSQL. The hostPath survives
-#     pod recreation and chart upgrades.
+# The s6-overlay v3 image MUST start as root (s6 chowns /run + /opt/data, then
+# s6-setuidgid-drops to hermes); pinning runAsUser breaks that drop, so we start
+# root and let s6 drop to hermes. The custom image bakes hermes at UID/GID 1000
+# (= Olares user-data owner), so no HERMES_UID/GID override is needed: stage2's
+# build-tree chown is a no-op (no overlayfs copy-up on boot) and the runtime
+# identity (1000) can write the Olares user-data mounts.
 #
-# Identity:
-#   - All runtime containers run as hermes (uid 10000) via pod-scope
-#     securityContext.runAsUser. This guarantees `kubectl exec` from the
-#     terminal entrance also attaches as hermes — without it, K8s exec
-#     defaults to the image USER (root, since the upstream Dockerfile has
-#     no USER directive), and TUI-written files would land as root:root,
-#     unreadable by the gateway/dashboard sidecars.
+# Opt-in Python deps (Feishu, Honcho, Firecrawl, …): rely on upstream
+# HERMES_LAZY_INSTALL_TARGET=/opt/data/lazy-packages (baked in the hermes
+# image). Chart only sets HERMES_HOME=/opt/data; no init-time pip overlays.
+#
+# /opt/hermes is an immutable install tree (read-only). Node/npm writes there
+# fail with EACCES by design. Per upstream Docker guidance, all mutable state
+# goes to /opt/data: we point npm's global prefix at /opt/data/npm-global
+# (NPM_CONFIG_PREFIX) so `npm install -g` and `npx` work and persist, and add
+# that prefix bin to PATH. Local `npm install` works from any writable cwd
+# (e.g. HOME=/opt/data). We do NOT mount over or re-open /opt/hermes.
+{{- $hermesImage := "beclab/harveyff-hermes-agent:v0.23.3-uid1000-multiarch" -}}
+{{- $oe := .Values.olaresEnv | default dict }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -40,7 +43,7 @@ metadata:
   name: "{{ .Release.Name }}"
   namespace: "{{ .Release.Namespace }}"
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.hermesagent.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: hermesagent
@@ -48,61 +51,19 @@ spec:
     type: Recreate
   template:
     metadata:
+      annotations:
+        checksum/dashboard-proxy: {{ include (print $.Template.BasePath "/dashboard-proxy.yaml") . | sha256sum }}
+        checksum/webapp-bootstrap: {{ include (print $.Template.BasePath "/webapp-bootstrap.yaml") . | sha256sum }}
       labels:
         io.kompose.service: hermesagent
         bytetrade.io/terminal: hermesagent
     spec:
-      # Share PID namespace across the workspace, gateway, and dashboard
-      # containers (1.3.1+). Without this, each container scans its own
-      # /proc when answering "is the gateway running?" — the workspace's
-      # `hermes gateway status` and the dashboard's "GATEWAY STATUS"
-      # indicator both falsely report STOPPED because they can't see the
-      # sidecar's `hermes gateway run` process. With shared PID namespace,
-      # all three containers see the same processes and upstream's PID-
-      # scanning status checks Just Work.
-      #
-      # Trade-offs we've already mitigated:
-      #   - PID 1 becomes the K8s `pause` container instead of tini. The
-      #     sidecar's gateway wrapper still installs a SIGTERM trap, so
-      #     pod terminate / `kubectl rollout restart` shuts down cleanly.
-      #   - Containers can `kill` each other's PIDs. All three containers
-      #     run as the same user (uid 10000), in the same Olares app,
-      #     under the same trust boundary — there is no isolation to
-      #     leak. The shim installed by the workspace container guards
-      #     the only destructive raw CLI paths (`hermes gateway
-      #     run/restart/install/stop`) so an over-eager user can't
-      #     accidentally fight the sidecar.
-      #   - Dashboard's "Restart Gateway" button now actually kills the
-      #     sidecar gateway, after which the wrapper auto-restarts it
-      #     within HERMES_GATEWAY_RESTART_DELAY_SECONDS (default 30s).
-      #     Faster path is still `touch /opt/data/.gateway-restart-requested`.
-      shareProcessNamespace: true
-
-      # All runtime containers run as the hermes user (uid/gid 10000) baked
-      # into the upstream image. This keeps a SINGLE identity across the
-      # gateway sidecar, the dashboard sidecar, the workspace TUI container,
-      # AND any `kubectl exec` session opened from the terminal entrance —
-      # so every file written into /opt/data (config.yaml, .env, state.db,
-      # session WAL, skills/, memories/, ...) is owned by hermes:hermes
-      # and visible to all three containers.
-      #
-      # If we relied on the image entrypoint's `gosu hermes` drop alone,
-      # `kubectl exec` would still attach as root (kubectl exec uses the
-      # image USER, not the runtime PID 1 user — Dockerfile has no USER).
-      # That root-vs-hermes split was the cause of "NO SESSIONS YET" on
-      # the dashboard + "Permission denied: '/opt/data/config.yaml'" in
-      # the gateway log. RunAsUser at the pod scope closes that gap.
+      # Do NOT set runAsUser (breaks s6's drop); fsGroup keeps volumes at gid 1000.
       securityContext:
-        runAsUser: 10000
-        runAsGroup: 10000
-        fsGroup: 10000
+        fsGroup: 1000
 
       initContainers:
-        # Bootstrap /opt/data with hermes ownership BEFORE any runtime
-        # container starts. We run this as root (overrides the pod-scope
-        # runAsUser:10000) because the volume may be created by the host as
-        # root on first install. Once chowned, all subsequent containers
-        # can write without elevated privileges.
+        # Chown /opt/data to 1000 before runtime (hostPath may start root-owned).
         - name: init-chmod-data
           image: "beclab/aboveos-busybox:1.37.0"
           securityContext:
@@ -112,165 +73,306 @@ spec:
             - sh
             - "-c"
             - |
-              mkdir -p /opt/data
-              chown -R 10000:10000 /opt/data || true
-              chmod -R u+rwX,g+rwX /opt/data || true
-              echo "[init] /opt/data ready (owner=10000:10000)"
+              mkdir -p /opt/data/.olares-cli/data
+              # Writable npm global prefix on the data volume (npm install -g / npx).
+              mkdir -p /opt/data/npm-global/lib/node_modules /opt/data/npm-global/bin
+              # certbot (brew-base): non-root defaults under $HOME=/opt/data; Olares TLS needs RSA.
+              mkdir -p /opt/data/.config/letsencrypt \
+                       /opt/data/letsencrypt/config \
+                       /opt/data/letsencrypt/work \
+                       /opt/data/letsencrypt/logs
+              if [ ! -f /opt/data/.config/letsencrypt/cli.ini ]; then
+                printf '%s\n' \
+                  '# Olares hermesagent: certbot paths for non-root (hermes) use.' \
+                  'config-dir = /opt/data/letsencrypt/config' \
+                  'work-dir = /opt/data/letsencrypt/work' \
+                  'logs-dir = /opt/data/letsencrypt/logs' \
+                  'key-type = rsa' \
+                  > /opt/data/.config/letsencrypt/cli.ini
+                echo "[init] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
+              fi
+              # Prepare only directories created by this initContainer. Do not
+              # recursively widen permissions on user files or SSH private keys.
+              for d in /opt/data /opt/data/.olares-cli /opt/data/.olares-cli/data \
+                       /opt/data/npm-global /opt/data/npm-global/lib \
+                       /opt/data/npm-global/lib/node_modules /opt/data/npm-global/bin \
+                       /opt/data/.config /opt/data/.config/letsencrypt \
+                       /opt/data/letsencrypt /opt/data/letsencrypt/config \
+                       /opt/data/letsencrypt/work /opt/data/letsencrypt/logs; do
+                chown 1000:1000 "$d"
+                chmod u+rwX "$d"
+              done
+              if [ ! -L /opt/data/.ssh ]; then
+                mkdir -p /opt/data/.ssh
+                chown 1000:1000 /opt/data/.ssh
+                chmod 700 /opt/data/.ssh
+                if [ -f /opt/data/.ssh/id_ed25519 ] && [ ! -L /opt/data/.ssh/id_ed25519 ]; then
+                  chown 1000:1000 /opt/data/.ssh/id_ed25519
+                  chmod 600 /opt/data/.ssh/id_ed25519
+                fi
+              fi
+              # Hook interactive shells into drop-to-hermes (kubectl exec is root).
+              MARKER="# hermesagent: drop-to-hermes"
+              for rc in /opt/data/.bashrc /opt/data/.profile; do
+                if [ ! -f "$rc" ] || ! grep -qF "$MARKER" "$rc" 2>/dev/null; then
+                  {
+                    echo ""
+                    echo "$MARKER"
+                    echo '[ -f /etc/profile.d/99-drop-to-hermes.sh ] && . /etc/profile.d/99-drop-to-hermes.sh'
+                  } >> "$rc"
+                fi
+              done
+              # Keep brew + hermes + npm-global on PATH after bash -l resets profile.
+              PATH_MARKER="# hermesagent: brew-path"
+              for rc in /opt/data/.bashrc /opt/data/.profile; do
+                if ! grep -qF "$PATH_MARKER" "$rc" 2>/dev/null; then
+                  {
+                    echo ""
+                    echo "$PATH_MARKER"
+                    echo 'export HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/home/linuxbrew/.linuxbrew}"'
+                    echo 'export HOMEBREW_NO_AUTO_UPDATE="${HOMEBREW_NO_AUTO_UPDATE:-1}"'
+                    echo 'export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-/opt/data/npm-global}"'
+                    echo 'export NODE_PATH="${NODE_PATH:-/opt/data/npm-global/lib/node_modules:/opt/data/node_modules}"'
+                    echo 'export PATH="/opt/data/npm-global/bin:/opt/hermes/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+                  } >> "$rc"
+                fi
+              done
+              chown 1000:1000 /opt/data/.bashrc /opt/data/.profile 2>/dev/null || true
+              echo "[init] /opt/data ready (owner=1000:1000, .olares-cli seeded)"
           resources: {}
           volumeMounts:
             - mountPath: /opt/data
               name: app-data-home
 
-      containers:
-        # Gateway sidecar: long-lived messaging gateway + (optional) OpenAI-compat API.
-        #
-        # Why the wrapper loop:
-        #   - `hermes gateway run` exits cleanly when /opt/data/.env has no
-        #     messaging-platform tokens configured (Telegram/Discord/Slack/...).
-        #     Without the loop, K8s sees PID 1 exit, restarts the container,
-        #     it exits again, and the pod ends up in CrashLoopBackOff —
-        #     locking out dashboard + workspace too.
-        #   - With the loop, the gateway auto-restarts every 30s. As soon as
-        #     the user runs `hermes setup` (in the Hermes CLI entrance) or
-        #     edits /opt/data/.env from the dashboard, the next iteration
-        #     picks up the new config — no manual restart needed.
-        #   - The image's tini + docker/entrypoint.sh still run as the
-        #     container ENTRYPOINT, so /opt/data bootstrap (mkdir, .env /
-        #     config.yaml / SOUL.md seeding, skills_sync.py) happens once
-        #     per container start. The entrypoint's root-only branch
-        #     (usermod / chown / `gosu hermes`) is now skipped because the
-        #     pod-level securityContext.runAsUser:10000 already starts this
-        #     container as the hermes user.
-        #   - This mirrors the upstream systemd unit (Restart=always
-        #     RestartSec=5 RestartMaxDelaySec=300) installed by
-        #     `hermes gateway install`. See hermes_cli/gateway.py:2070.
-        #
-        # Sentinel-file restart mechanism (1.3.0+):
-        #   `hermes gateway restart` from the workspace TUI does NOT work in
-        #   K8s because PID namespaces are container-local — that command
-        #   silently falls back to running a duplicate gateway in the
-        #   workspace shell, which then races the sidecar for messaging-
-        #   platform tokens (e.g. duplicate Discord replies). To give users
-        #   a usable cross-container restart trigger, this wrapper polls for
-        #   /opt/data/.gateway-restart-requested. Operator workflow:
-        #
-        #       # from any container that mounts /opt/data (workspace TUI,
-        #       # dashboard's embedded chat tab, etc.):
-        #       touch /opt/data/.gateway-restart-requested
-        #
-        #   Within ${HERMES_GATEWAY_SENTINEL_POLL_SECONDS:-2} seconds the
-        #   watcher in this wrapper:
-        #     1. deletes the sentinel (so the next iteration starts clean),
-        #     2. SIGTERMs the running `hermes gateway run` child,
-        #     3. flags this as an operator-requested restart (so the wrapper
-        #        uses the short SENTINEL restart delay instead of the long
-        #        crash-loop backoff).
-        #
-        #   Same sentinel is also honored DURING the post-crash sleep, so
-        #   operators can shorten a long backoff window by touching the file.
-        #
-        # `hermes gateway run` does NOT bind any TCP port by default — the
-        # OpenAI-compatible API server is opt-in (set API_SERVER_HOST and
-        # API_SERVER_KEY in /opt/data/.env). So we probe the data dir on
-        # disk instead of a TCP port to avoid wedging the pod when the API
-        # server is intentionally disabled.
-        - name: gateway
-          image: "beclab/nousresearch-hermes-agent:v2026.5.7"
+        # Materialize Linuxbrew + olares-cli + CLI shims onto the brew-volume.
+        - name: init-install-brew
+          image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          command: ["/bin/bash", "-c"]
           args:
-            - "/bin/bash"
-            - "-c"
+            - |
+              set -uo pipefail
+              if [ ! -d /brew-staging/.linuxbrew ]; then
+                echo "[init-brew] FATAL: /brew-staging/.linuxbrew missing"
+                exit 1
+              fi
+              mkdir -p /home/linuxbrew/.linuxbrew
+              if cmp -s /brew-staging/.linuxbrew/.brew-base-build /home/linuxbrew/.linuxbrew/.brew-base-build 2>/dev/null; then
+                echo "[init-brew] brew base up to date"
+              else
+                echo "[init-brew] materializing brew base..."
+                cp -a /brew-staging/.linuxbrew/. /home/linuxbrew/.linuxbrew/
+              fi
+
+              # drop-to-hermes: interactive root kubectl exec re-execs as hermes (1000).
+              printf '%s\n' \
+                '#!/bin/sh' \
+                '# Olares: drop interactive root shells to hermes (UID 1000).' \
+                '[ "${_HERMES_DROP_TO_HERMES:-}" = 1 ] && return 0' \
+                '[ "$(id -u)" != 0 ] && return 0' \
+                'case "$-" in *i*) ;; *) [ -z "${PS1:-}" ] && return 0 ;; esac' \
+                'S6_SUID=/command/s6-setuidgid' \
+                '[ -x "$S6_SUID" ] || return 0' \
+                'export _HERMES_DROP_TO_HERMES=1' \
+                'export HOME=/opt/data' \
+                'export OLARES_CLI_HOME="${OLARES_CLI_HOME:-/opt/data/.olares-cli}"' \
+                'export OLARES_CLI_DATA_DIR="${OLARES_CLI_DATA_DIR:-/opt/data/.olares-cli/data}"' \
+                'export HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/home/linuxbrew/.linuxbrew}"' \
+                'export HOMEBREW_NO_AUTO_UPDATE="${HOMEBREW_NO_AUTO_UPDATE:-1}"' \
+                'export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-/opt/data/npm-global}"' \
+                'export NODE_PATH="${NODE_PATH:-/opt/data/npm-global/lib/node_modules:/opt/data/node_modules}"' \
+                'export PATH="/opt/data/npm-global/bin:/opt/hermes/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' \
+                'DROP_SHELL=/bin/bash' \
+                '[ -x "$DROP_SHELL" ] || DROP_SHELL=/bin/sh' \
+                'exec "$S6_SUID" hermes "$DROP_SHELL" -l' \
+                > /cli-bin/drop-to-hermes
+              chmod 0755 /cli-bin/drop-to-hermes
+
+              chown -R 1000:1000 /home/linuxbrew || true
+              echo "[init-brew] done"
+          resources: {}
+          volumeMounts:
+            - mountPath: /home/linuxbrew
+              name: brew-volume
+            - mountPath: /cli-bin
+              name: cli-bin
+
+        # Flatten olares-* skills from the brew-base image (/skills-staging) into
+        # /opt/data/skills (per-dir refresh; skipped if /skills-staging absent).
+        - name: init-skills
+          image: "beclab/harveyff-openclaw-brew-base:2026.9.2-cli"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          command: ["/bin/sh", "-c"]
+          args:
             - |
               set -u
-              RETRY_DELAY="${HERMES_GATEWAY_RESTART_DELAY_SECONDS:-30}"
-              SENTINEL="${HERMES_GATEWAY_RESTART_SENTINEL:-/opt/data/.gateway-restart-requested}"
-              POLL="${HERMES_GATEWAY_SENTINEL_POLL_SECONDS:-2}"
-              SENTINEL_DELAY="${HERMES_GATEWAY_SENTINEL_RESTART_DELAY_SECONDS:-3}"
-              FLAG="/tmp/.gateway-wrapper-sentinel-fired"
-
-              # Trap SIGTERM so a `kubectl rollout restart` / pod delete tears
-              # down the inner gateway + watcher promptly instead of waiting
-              # on the outer sleep.
-              cleanup() {
-                echo "[gateway-wrapper] SIGTERM received, exiting"
-                [ -n "${watcher:-}" ] && kill -TERM "$watcher" 2>/dev/null || true
-                [ -n "${child:-}"   ] && kill -TERM "$child"   2>/dev/null || true
+              if [ ! -d /skills-staging ]; then
+                echo "[init-skills] /skills-staging not in image; skipping (rebuild brew-base with skills to enable)"
                 exit 0
-              }
-              trap cleanup TERM
-
-              # Clear any stale sentinel/flag left over from a crashed wrapper
-              rm -f "$SENTINEL" "$FLAG" 2>/dev/null || true
-
-              while :; do
-                echo "[gateway-wrapper] starting hermes gateway run (HERMES_HOME=${HERMES_HOME})"
-                hermes gateway run &
-                child=$!
-
-                # Background watcher: polls the sentinel; on touch, kills the
-                # child and records WHY (so the main loop picks the short delay).
-                (
-                  while kill -0 "$child" 2>/dev/null; do
-                    if [ -f "$SENTINEL" ]; then
-                      echo "[gateway-wrapper] restart requested via $SENTINEL"
-                      rm -f "$SENTINEL" 2>/dev/null
-                      : > "$FLAG"
-                      kill -TERM "$child" 2>/dev/null
-                      break
-                    fi
-                    sleep "$POLL"
-                  done
-                ) &
-                watcher=$!
-
-                wait "$child"
-                rc=$?
-
-                # Reap the watcher whether it triggered or self-exited
-                kill "$watcher" 2>/dev/null || true
-                wait "$watcher" 2>/dev/null || true
-
-                if [ -f "$FLAG" ]; then
-                  rm -f "$FLAG"
-                  delay="$SENTINEL_DELAY"
-                  reason="restart requested via sentinel"
-                else
-                  delay="$RETRY_DELAY"
-                  reason="natural exit (code=${rc})"
-                fi
-                echo "[gateway-wrapper] gateway ${reason}; sleeping ${delay}s before restart"
-
-                # Sleep, but allow the sentinel to short-circuit the backoff
-                # (so operators don't have to wait through a 30s crash backoff
-                # after fixing config).
-                end_ts=$(( $(date +%s) + delay ))
-                while [ "$(date +%s)" -lt "$end_ts" ]; do
-                  if [ -f "$SENTINEL" ]; then
-                    echo "[gateway-wrapper] sentinel observed during backoff, restarting immediately"
-                    rm -f "$SENTINEL" 2>/dev/null
-                    break
-                  fi
-                  sleep 1
-                done
+              fi
+              mkdir -p /opt/data/skills
+              chown 1000:1000 /opt/data/skills || true
+              for d in /skills-staging/*/; do
+                name="$(basename "$d")"
+                rm -rf "/opt/data/skills/$name"
+                cp -a "$d" "/opt/data/skills/$name"
+                chown -R 1000:1000 "/opt/data/skills/$name"
               done
+              echo "[init-skills] Olares skills flattened into /opt/data/skills:"
+              ls -1 /skills-staging
+          resources: {}
+          volumeMounts:
+            - mountPath: /opt/data
+              name: app-data-home
+
+        - name: init-webapp
+          image: "{{ $hermesImage }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          command: ["/opt/hermes/.venv/bin/python", "/opt/olares-bootstrap/bootstrap.py"]
+          env:
+            - name: HERMES_HOME
+              value: /opt/data
+            - name: HOME
+              value: /opt/data
+          volumeMounts:
+            - name: app-data-home
+              mountPath: /opt/data
+            - name: webapp-bootstrap
+              mountPath: /opt/olares-bootstrap
+              readOnly: true
+
+      containers:
+        # Single supervised runtime: `gateway run` registers the s6 slot,
+        # supervises the gateway (auto-restart on crash), and sleeps as the
+        # container heartbeat; HERMES_DASHBOARD=1 supervises the dashboard in
+        # the same PID namespace so Channels/Profiles/Terminal all see the
+        # real gateway and `hermes gateway start/stop/restart` works natively.
+        - name: hermesagent
+          image: "{{ $hermesImage }}"
+          imagePullPolicy: IfNotPresent
+          # Keep the image's entrypoint dispatcher, which starts s6 as PID 1;
+          # only override CMD.
+          args:
+            - gateway
+            - run
           ports:
+            - name: dashboard
+              containerPort: 19119
+              protocol: TCP
             - name: gateway
               containerPort: 8642
               protocol: TCP
           env:
-            - name: TZ
-              value: Etc/UTC
+            - name: TERM
+              value: xterm-256color
+            - name: HOME
+              value: /opt/data
             - name: HERMES_HOME
               value: /opt/data
-            - name: HERMES_GATEWAY_RESTART_DELAY_SECONDS
-              value: "30"
-            # Sentinel-file restart (see comment above on the wrapper).
-            - name: HERMES_GATEWAY_RESTART_SENTINEL
-              value: "/opt/data/.gateway-restart-requested"
-            - name: HERMES_GATEWAY_SENTINEL_POLL_SECONDS
-              value: "2"
-            - name: HERMES_GATEWAY_SENTINEL_RESTART_DELAY_SECONDS
-              value: "3"
+            - name: HERMES_DASHBOARD
+              value: "1"
+            # Loopback bind: Hermes skips dashboard auth gate; nginx sidecar
+            # exposes :9119 to the pod network for Olares internal entrance.
+            - name: HERMES_DASHBOARD_HOST
+              value: "127.0.0.1"
+            - name: HERMES_DASHBOARD_PORT
+              value: "19119"
+            - name: HOMEBREW_PREFIX
+              value: /home/linuxbrew/.linuxbrew
+            - name: HOMEBREW_NO_AUTO_UPDATE
+              value: "1"
+            - name: NPM_CONFIG_PREFIX
+              value: /opt/data/npm-global
+            - name: NODE_PATH
+              value: /opt/data/npm-global/lib/node_modules:/opt/data/node_modules
+            - name: PATH
+              value: "/opt/data/npm-global/bin:/opt/hermes/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            - name: OLARES_CLI_HOME
+              value: /opt/data/.olares-cli
+            - name: OLARES_CLI_DATA_DIR
+              value: /opt/data/.olares-cli/data
+            # dash reads $ENV before interactive input (kubectl exec sh).
+            - name: ENV
+              value: /etc/profile.d/99-drop-to-hermes.sh
+            # API server binds 0.0.0.0:8642 only when enabled AND a key is set.
+            {{- $apiEnabled := eq (toString (index $oe "API_SERVER_ENABLED")) "true" }}
+            {{- $apiKey := index $oe "HERMES_API_SERVER_KEY" | default "" }}
+            {{- if and $apiEnabled $apiKey }}
+            - name: API_SERVER_ENABLED
+              value: "true"
+            - name: API_SERVER_HOST
+              value: "0.0.0.0"
+            - name: API_SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hermesagent-secrets
+                  key: API_SERVER_KEY
+            {{- $cors := index $oe "API_SERVER_CORS_ORIGINS" | default "" }}
+            {{- if $cors }}
+            - name: API_SERVER_CORS_ORIGINS
+              value: {{ $cors | quote }}
+            {{- end }}
+            {{- $modelName := index $oe "API_SERVER_MODEL_NAME" | default "" }}
+            {{- if $modelName }}
+            - name: API_SERVER_MODEL_NAME
+              value: {{ $modelName | quote }}
+            {{- end }}
+            {{- end }}
+            # Optional provider keys from Olares user settings (Settings → Integration).
+            {{- $openai := index $oe "OPENAI_API_KEY" | default "" }}
+            {{- if $openai }}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hermesagent-secrets
+                  key: OPENAI_API_KEY
+            {{- end }}
+            {{- $anthropic := index $oe "ANTHROPIC_API_KEY" | default "" }}
+            {{- if $anthropic }}
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hermesagent-secrets
+                  key: ANTHROPIC_API_KEY
+            {{- end }}
+            # Messaging allowlists (v0.19 still warns without these on gateways).
+            {{- if eq (toString (index $oe "GATEWAY_ALLOW_ALL_USERS" | default "false")) "true" }}
+            - name: GATEWAY_ALLOW_ALL_USERS
+              value: "true"
+            {{- end }}
+            {{- $gwUsers := index $oe "GATEWAY_ALLOWED_USERS" | default "" }}
+            {{- if $gwUsers }}
+            - name: GATEWAY_ALLOWED_USERS
+              value: {{ $gwUsers | quote }}
+            {{- end }}
+            {{- $tgUsers := index $oe "TELEGRAM_ALLOWED_USERS" | default "" }}
+            {{- if $tgUsers }}
+            - name: TELEGRAM_ALLOWED_USERS
+              value: {{ $tgUsers | quote }}
+            {{- end }}
+            {{- $dcUsers := index $oe "DISCORD_ALLOWED_USERS" | default "" }}
+            {{- if $dcUsers }}
+            - name: DISCORD_ALLOWED_USERS
+              value: {{ $dcUsers | quote }}
+            {{- end }}
+            # Cron + busy-input (Quicksilver / v0.19).
+            - name: HERMES_CRON_TIMEOUT
+              value: {{ index $oe "HERMES_CRON_TIMEOUT" | default "600" | quote }}
+            - name: HERMES_CRON_MAX_PARALLEL
+              value: {{ index $oe "HERMES_CRON_MAX_PARALLEL" | default "4" | quote }}
+            - name: HERMES_GATEWAY_BUSY_INPUT_MODE
+              value: {{ index $oe "HERMES_GATEWAY_BUSY_INPUT_MODE" | default "queue" | quote }}
+            - name: HERMES_GATEWAY_BUSY_ACK_ENABLED
+              value: {{ index $oe "HERMES_GATEWAY_BUSY_ACK_ENABLED" | default "true" | quote }}
           startupProbe:
             exec:
               command: ["/bin/sh", "-c", "test -d /opt/data"]
@@ -278,23 +380,34 @@ spec:
             periodSeconds: 10
             failureThreshold: 60
           readinessProbe:
+            # The dashboard binds loopback. A kubelet TCP probe targets the Pod
+            # IP, which can fail even while the supervised dashboard is healthy.
             exec:
-              command: ["/bin/sh", "-c", "test -d /opt/data"]
+              command:
+                - /opt/hermes/.venv/bin/python3
+                - -c
+                - "import socket; socket.create_connection(('127.0.0.1', 19119), timeout=3).close()"
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 5
           resources:
             limits:
-              cpu: "3"
-              memory: 8Gi
+              cpu: "8"
+              memory: 20Gi
             requests:
-              cpu: 500m
-              memory: 1Gi
+              cpu: "1"
+              memory: 2Gi
           volumeMounts:
             - mountPath: /opt/data
               name: app-data-home
+            - mountPath: /home/linuxbrew
+              name: brew-volume
             - mountPath: /dev/shm
               name: dshm
+            - mountPath: /etc/profile.d/99-drop-to-hermes.sh
+              name: cli-bin
+              subPath: drop-to-hermes
+              readOnly: true
             {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
             - mountPath: /home/userdata/home/
               name: olares-home-dir
@@ -306,120 +419,58 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
 
-        # Dashboard sidecar: web UI on 9119, reads gateway health on localhost.
-        #
-        # Flag rationale:
-        #   --host 0.0.0.0  K8s service must reach us on the pod IP, not loopback.
-        #   --insecure      Required to allow binding to non-localhost (the flag
-        #                   is a safety gate against accidentally exposing API
-        #                   keys on a host network — that risk doesn't apply
-        #                   here because the only way in is via the Olares
-        #                   ingress, which auth-gates with Olares SSO).
-        #   --no-open       Don't try to xdg-open a browser inside the container.
-        #   --tui           Expose the in-browser Chat tab (embedded `hermes
-        #                   --tui` over PTY/WebSocket). This lets Olares users
-        #                   chat with the agent directly from the dashboard
-        #                   without ever opening the CLI terminal entrance.
-        - name: dashboard
-          image: "beclab/nousresearch-hermes-agent:v2026.5.7"
+        # TCP/HTTP proxy: pod :9119 → loopback dashboard :19119 (shared net ns).
+        - name: dashboard-proxy
+          image: "docker.io/beclab/aboveos-nginx:1.27.0"
           imagePullPolicy: IfNotPresent
-          args:
-            - "dashboard"
-            - "--host"
-            - "0.0.0.0"
-            - "--insecure"
-            - "--no-open"
-            - "--tui"
           ports:
             - name: dashboard
               containerPort: 9119
               protocol: TCP
-          env:
-            - name: TZ
-              value: Etc/UTC
-            - name: GATEWAY_HEALTH_URL
-              value: "http://localhost:8642"
-          startupProbe:
-            tcpSocket:
-              port: 9119
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            failureThreshold: 60
+          volumeMounts:
+            - name: dashboard-proxy-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
           readinessProbe:
             tcpSocket:
               port: 9119
-            periodSeconds: 30
+            initialDelaySeconds: 5
+            periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 5
           resources:
             limits:
-              cpu: "500m"
-              memory: 1Gi
-            requests:
-              cpu: 100m
-              memory: 256Mi
-          volumeMounts:
-            - mountPath: /opt/data
-              name: app-data-home
-          securityContext:
-            allowPrivilegeEscalation: false
-
-        # Workspace container for TUI: kept alive so the terminal entrance can
-        # `kubectl exec` into it and run `hermes setup` / `hermes` / etc.
-        #
-        # We deliberately set `args` (not `command`) — that lets the image's
-        # tini + docker/entrypoint.sh run first, do its /opt/data bootstrap
-        # (mkdir, .env / config.yaml / SOUL.md seeding, skills_sync.py), and
-        # then `exec "$@"` into `sleep infinity` because `sleep` is on PATH.
-        # The entrypoint's root-only branch (usermod / chown / `gosu hermes`)
-        # is skipped because the pod-scope securityContext.runAsUser:10000
-        # already starts this container as hermes.
-        #
-        # - HERMES_HOME points at the shared /opt/data volume (same as the
-        #   gateway/dashboard containers) so the TUI sees the same config,
-        #   sessions, skills and memories.
-        # - PATH prepends /opt/hermes/.venv/bin so `hermes` is on PATH without
-        #   needing to `source activate` the venv first.
-        - name: hermesagent
-          image: "beclab/nousresearch-hermes-agent:v2026.5.7"
-          imagePullPolicy: IfNotPresent
-          args: ["sleep", "infinity"]
-          env:
-            - name: TZ
-              value: Etc/UTC
-            - name: TERM
-              value: xterm-256color
-            - name: HERMES_HOME
-              value: /opt/data
-            - name: PATH
-              value: "/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-          resources:
-            limits:
-              cpu: "1"
-              memory: 3Gi
-            requests:
               cpu: 200m
-              memory: 256Mi
-          volumeMounts:
-            - mountPath: /opt/data
-              name: app-data-home
-            {{- if eq (toString .Values.olaresEnv.ALLOW_HOME_DIR_ACCESS) "true" }}
-            - mountPath: /home/userdata/home/
-              name: olares-home-dir
-            {{- end }}
-            {{- if eq (toString .Values.olaresEnv.ALLOW_EXTERNAL_DIR_ACCESS) "true" }}
-            - mountPath: /home/userdata/external/
-              name: olares-external-dir
-            {{- end }}
+              memory: 128Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
           securityContext:
             allowPrivilegeEscalation: false
 
       restartPolicy: Always
       volumes:
+        - name: webapp-bootstrap
+          configMap:
+            name: hermesagent-webapp-bootstrap
+            defaultMode: 292
         - name: app-data-home
           hostPath:
             path: "{{ .Values.userspace.appData }}/home"
             type: DirectoryOrCreate
+        - name: brew-volume
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/brew"
+            type: DirectoryOrCreate
+        - name: cli-bin
+          emptyDir: {}
+        - name: dashboard-proxy-config
+          configMap:
+            name: hermesagent-dashboard-proxy
+            defaultMode: 438
+            items:
+              - key: nginx.conf
+                path: nginx.conf
         - name: dshm
           emptyDir:
             medium: Memory
@@ -437,13 +488,6 @@ spec:
             type: DirectoryOrCreate
         {{- end }}
 ---
-# Only the dashboard is exposed as a Service. The gateway sidecar does NOT
-# bind a TCP port by default — its OpenAI-compatible API server is opt-in
-# (set API_SERVER_HOST + API_SERVER_KEY in /opt/data/.env). We don't ship a
-# gateway Service because there is no matching `entrances:` entry in
-# OlaresManifest.yaml; users who enable the API server can talk to it from
-# inside the pod via http://localhost:8642 (the workspace and dashboard
-# sidecars already do this).
 apiVersion: v1
 kind: Service
 metadata:
@@ -456,5 +500,35 @@ spec:
     - name: "9119"
       port: 9119
       targetPort: 9119
+  selector:
+    io.kompose.service: hermesagent
+---
+# Gateway OpenAI-compatible API service (stable DNS; binds only when API key set).
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    io.kompose.service: hermesagent
+  name: hermesgateway
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  ports:
+    - name: "8642"
+      port: 8642
+      targetPort: 8642
+  selector:
+    io.kompose.service: hermesagent
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermeswebapp
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  ports:
+    - name: webapp
+      port: 9120
+      targetPort: 9120
   selector:
     io.kompose.service: hermesagent

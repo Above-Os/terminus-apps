@@ -1,0 +1,144 @@
+{{- $n := toString .Values.workloads.fleet.replicaCount }}
+{{- if not (has $n (list "0" "1")) }}{{ fail "expected zero or one Fleet writer" }}{{ end }}
+{{- $f := .Values.fleet }}
+{{- if not (has $f.identity (list "managed" "olares")) }}{{ fail "invalid identity source" }}{{ end }}
+{{- $ca := or $f.postgresCA (ne $f.postgresCAPem "") }}
+{{- $native := eq $f.identity "olares" }}
+{{- $platformDB := and $native (not $ca) (not $f.databaseSecret) }}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]{1,128}$" $f.id) }}{{ fail "invalid fleet id" }}{{ end }}
+{{- if not (regexMatch "^[1-9][0-9]{0,18}$" (toString $f.generation)) }}{{ fail "invalid generation" }}{{ end }}
+{{- $img := .Values.image }}
+{{- if not (regexMatch "^[a-z0-9./_-]+$" $img.repository) }}{{ fail "image repository only" }}{{ end }}
+{{- if and $img.digest (not (regexMatch "^sha256:[0-9a-f]{64}$" $img.digest)) }}{{ fail "invalid image digest" }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: {io.kompose.service: fleet}
+spec:
+  replicas: {{ .Values.workloads.fleet.replicaCount }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: fleet}
+  template:
+    metadata:
+      labels: {app: fleet, io.kompose.service: fleet}
+      annotations:
+        fleet/gateway: {{ include (print $.Template.BasePath "/gateway.yaml") . | sha256sum | quote }}
+        fleet/database: {{ include (print $.Template.BasePath "/database.yaml") . | sha256sum | quote }}
+        fleet/ca: {{ $f.postgresCAPem | sha256sum | quote }}
+        fleet/credentials: {{ $f.secretRevision | quote }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if $native }}
+      serviceAccountName: fleet-directory
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      volumes:
+        {{- if $native }}
+        - name: directory
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3600}
+        {{- end }}
+        - name: config
+          configMap: {name: fleet-gateway}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- if $f.postgresCAPem }}
+        - name: ca
+          configMap: {name: fleet-postgres-ca}
+        {{- else if $f.postgresCA }}
+        - name: ca
+          secret:
+            secretName: {{ $f.secret | quote }}
+            items: [{key: postgres-ca.pem, path: postgres-ca.pem}]
+        {{- end }}
+      containers:
+        - name: fleet
+          image: "{{ $img.repository }}:{{ .Chart.AppVersion }}{{ with $img.digest }}@{{ . }}{{ end }}"
+          imagePullPolicy: {{ $img.pullPolicy }}
+          securityContext: &restricted
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          env:
+            - {name: FLEET_MODE, value: {{ $f.identity | quote }}}
+            - {name: FLEET_ID, value: {{ $f.id | quote }}}
+            {{- with (default dict .Values.domain).fleetdata }}
+            - {name: FLEET_DEVICE_ORIGIN, value: {{ printf "https://%s" . | quote }}}
+            {{- end }}
+            - {name: FLEET_GENERATION, value: {{ $f.generation | quote }}}
+            - {name: FLEET_MANAGEMENT_ADDR, value: "127.0.0.1:18080"}
+            - {name: FLEET_DEVICE_ADDR, value: "127.0.0.1:18081"}
+            {{- if $platformDB }}
+            - {name: FLEET_DATABASE_PLATFORM, value: "1"}
+            {{- end }}
+            {{- if not $native }}
+            - name: FLEET_PLATFORM_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ required "missing identity secret" $f.secret | quote }}, key: platform-key}
+            {{- end }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ $f.databaseSecret | default "fleet-database" | quote }}, key: DATABASE_URL}
+          {{- if or $ca $native }}
+          volumeMounts:
+            {{- if $native }}
+            - {name: directory, mountPath: /var/run/secrets/olares, readOnly: true}
+            {{- end }}
+            {{- if $ca }}
+            - {name: ca, mountPath: /run/ca, readOnly: true}
+            {{- end }}
+          {{- end }}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          startupProbe:
+            httpGet: {path: /api/live, port: 8080}
+            periodSeconds: 3
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /api/live, port: 8080}
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /api/health, port: 8080}
+            periodSeconds: 5
+            timeoutSeconds: 4
+        - name: gateway
+          image: {{ .Values.gatewayImage | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [nginx, -c, /config/nginx.conf, -g, "daemon off;"]
+          securityContext: *restricted
+          ports:
+            - {name: management, containerPort: 8080}
+            - {name: devices, containerPort: 8081}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          readinessProbe:
+            httpGet: {path: /api/health, port: 8081}
+            timeoutSeconds: 4
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8081}
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fleet-svc
+spec:
+  selector: {app: fleet}
+  ports:
+    - {name: management, port: 8080, targetPort: management}
+    - {name: devices, port: 8081, targetPort: devices}

@@ -1,22 +1,60 @@
 # Helm values for rendering gitlab/templates/gitlab.yaml (gitlab/gitlab 9.10.1).
-# CE, slim install, namespaced RBAC for ingress (align with gitlabpure conventions).
+# CE, slim install (align with gitlabpure conventions).
 # HorizontalPodAutoscaler manifests from helm output are removed in scripts/render-gitlab-template.py (static replicas instead).
-# Ingress / GitLab external URLs: set domain.* in values.yaml (same style as legacy gitlab.yaml.v16.bak).
+# GitLab external URLs: set domain.* in values.yaml (same style as legacy gitlab.yaml.v16.bak).
 # Runner/KAS/webservice use in-cluster Workhorse URL; gitlab.yml host matches that FQDN (port 8181, http).
 global:
   edition: ce
   application:
     allowClusterRoles: false
   ingress:
+    enabled: false
     configureCertmanager: false
+  appConfig:
+    defaultProjectsFeatures:
+      containerRegistry: false
 certmanager-issuer:
   email: admin@example.com
 installCertmanager: false
 prometheus:
   install: false
+gitlab:
+  webservice:
+    metrics:
+      enabled: false
+  sidekiq:
+    metrics:
+      enabled: false
+  gitaly:
+    metrics:
+      enabled: false
+  kas:
+    metrics:
+      enabled: false
 gitlab-runner:
   install: true
-# Note: gitlab chart 9.10.1 rejects nginx-ingress.rbac.scope=true (validates in NOTES).
+  podAnnotations:
+    gitlab.com/prometheus_scrape: null
+    gitlab.com/prometheus_port: null
+  rbac:
+    rules:
+      - resources: [pods]
+        verbs: [create, delete, get, list, watch]
+      - resources: [pods/attach, pods/exec]
+        verbs: [create, delete, get, patch]
+      - resources: [pods/log]
+        verbs: [get, list]
+      - resources: [secrets]
+        verbs: [create, delete, get, update]
+      - resources: [serviceaccounts]
+        verbs: [get]
+      - resources: [services]
+        verbs: [create, get]
+      - resources: [events]
+        verbs: [list]
+# Olares entrances route straight to the backend Services (OAC B-404, B-407, B-303), so no ingress controller or Ingress objects.
+nginx-ingress:
+  enabled: false
 redis:
   networkPolicy:
     enabled: false

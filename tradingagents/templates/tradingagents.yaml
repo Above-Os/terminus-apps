@@ -6,7 +6,7 @@ metadata:
   labels:
     io.kompose.service: tradingagents
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.tradingagents.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: tradingagents
@@ -19,23 +19,7 @@ spec:
         io.kompose.network/chrome-default: "true"
         bytetrade.io/terminal: tradingagents
     spec:
-      securityContext:
-        fsGroup: 1000
       initContainers:
-        - name: init-chmod-data
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
-          command:
-            - sh
-            - "-c"
-            - |
-              mkdir -p /data
-              mkdir -p /data/reports
-              chown -R 1000:1000 /data
-          volumeMounts:
-            - name: data
-              mountPath: /data
-          securityContext:
-            runAsUser: 0
         # Seed $appData/.env from ConfigMap (nofx-style; edit .env on host under Data/...).
         - name: init-seed-dotenv
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
@@ -44,10 +28,10 @@ spec:
             - "-c"
             - |
               set -e
+              mkdir -p /data/reports
               if [ ! -f /data/.env ]; then
                 cp /seed/dotenv /data/.env
                 chmod 600 /data/.env
-                chown 1000:1000 /data/.env
               fi
           volumeMounts:
             - name: data
@@ -56,7 +40,12 @@ spec:
               mountPath: /seed
               readOnly: true
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         # Stable shell for beclab/terminal (clawdbot-style). No probes — never killed for 8080 issues.
         - name: tradingagents-shell
@@ -80,6 +69,14 @@ spec:
               value: /bin/bash
             - name: TERM
               value: xterm-256color
+            {{- $e := .Values.olaresEnv | default dict }}
+            {{- range $name := list "OLLAMA_BASE_URL" "OPENAI_API_KEY" "DEEPSEEK_API_KEY" "ANTHROPIC_API_KEY" "GOOGLE_API_KEY" "DASHSCOPE_API_KEY" "ZHIPU_API_KEY" "OPENROUTER_API_KEY" "XAI_API_KEY" "ALPHA_VANTAGE_API_KEY" }}
+            {{- $val := index $e $name }}
+            {{- if $val }}
+            - name: {{ $name | quote }}
+              value: {{ $val | quote }}
+            {{- end }}
+            {{- end }}              
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -116,14 +113,6 @@ spec:
               value: "8080"
             - name: SHELL
               value: /bin/bash
-            {{- $e := .Values.olaresEnv | default dict }}
-            {{- range $name := list "OPENAI_API_KEY" "DEEPSEEK_API_KEY" "ANTHROPIC_API_KEY" "GOOGLE_API_KEY" "DASHSCOPE_API_KEY" "ZHIPU_API_KEY" "OPENROUTER_API_KEY" "XAI_API_KEY" "ALPHA_VANTAGE_API_KEY" }}
-            {{- $val := index $e $name }}
-            {{- if $val }}
-            - name: {{ $name | quote }}
-              value: {{ $val | quote }}
-            {{- end }}
-            {{- end }}
           resources:
             requests:
               cpu: 256m
@@ -147,8 +136,7 @@ spec:
       volumes:
         - name: data
           hostPath:
-            # Same as nofx: Olares injects per-app path only (no extra /tradingagents segment).
-            path: '{{ .Values.userspace.appData | default "" }}'
+            path: '{{ .Values.userspace.appData }}'
             type: DirectoryOrCreate
         - name: dotenv-template
           configMap:

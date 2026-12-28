@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: docmost
@@ -6,7 +6,7 @@ metadata:
   labels:
     io.kompose.service: docmost
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.docmost.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: docmost
@@ -19,7 +19,11 @@ spec:
     spec:
       containers:
         - name: docmost
-          image: "docker.io/beclab/docmost-docmost:0.21.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+          image: "docmost/docmost:0.98.0"
           env:
             - name: PGID
               value: "1000"
@@ -37,7 +41,17 @@ spec:
                   name: docmost
                   key: app-password
             - name: DATABASE_URL
-              value: "postgresql://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ .Values.postgres.databases.docmost}}?schema=public"
+              valueFrom:
+                secretKeyRef:
+                  name: docmost
+                  key: DATABASE_URL
+            {{- if and .Values.olaresEnv .Values.olaresEnv.SMTP_PASSWORD }}
+            - name: SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: docmost
+                  key: SMTP_PASSWORD
+            {{- end }}
             - name: REDIS_URL
               value: "redis://docmost-redis:6379/0"
           envFrom:
@@ -63,27 +77,7 @@ spec:
         - name: docmost-data
           hostPath:
             type: DirectoryOrCreate
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appCache }}'
-              {{- else }}
-            path: '{{ .Values.userspace.appCache }}/docmost'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appCache }}/docmost'
-            {{- end }}
-        - name: redis-data
-          hostPath:
-            type: DirectoryOrCreate
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appData }}/redisdata'
-              {{- else }}
-            path: '{{ .Values.userspace.appData }}/docmost/redisdata'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appData }}/docmost/redisdata'
-            {{- end }}
+            path: '{{ .Values.userspace.appData }}'
 ---
 apiVersion: v1
 kind: Service

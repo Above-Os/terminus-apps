@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
@@ -6,7 +6,7 @@ metadata:
   name: playwright-service
   namespace: "{{ .Release.Namespace }}"
 spec:
-  replicas: 1
+  replicas: {{ (index .Values.workloads "playwright-service").replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: playwright-service
@@ -17,18 +17,47 @@ spec:
     spec:
       containers:
         - name: playwright
-          image: "docker.io/beclab/firecrawl-playwright-service:v2.9.0"
+          image: "docker.io/beclab/harveyff-firecrawl-playwright-service:2.11.158"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # `pnpm start` goes through corepack, which downloads pnpm from
+          # registry.npmjs.org on every start because the image only cached
+          # it for root.
+          command: ["node", "dist/api.js"]
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3000
           envFrom:
             - configMapRef:
                 name: firecrawl-config
+          env:
+            - name: PORT
+              value: "3000"
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
-              cpu: 100m
-              memory: 200Mi
+              cpu: 200m
+              memory: 512Mi
             limits:
-              memory: 2Gi
+              memory: 4Gi
               cpu: 2
       restartPolicy: Always
 ---

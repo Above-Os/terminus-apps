@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
@@ -6,7 +6,7 @@ metadata:
   name: cloudreve
   namespace: {{ .Release.Namespace }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.cloudreve.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: cloudreve
@@ -18,8 +18,49 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: cloudreve
     spec:
+      initContainers:
+        - name: select-database
+          image: docker.io/beclab/postgres:17.5-alpine
+          command: ["sh", "/scripts/select-database.sh"]
+          securityContext:
+            runAsUser: 0
+          env:
+            - name: PGHOST
+              value: {{ .Values.postgres.host | quote }}
+            - name: PGPORT
+              value: {{ .Values.postgres.port | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.postgres.databases.cloudreve | quote }}
+            - name: PGUSER
+              value: {{ .Values.postgres.username | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: PGPASSWORD
+            - name: PGCONNECT_TIMEOUT
+              value: "10"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: db-selector
+              mountPath: /scripts
+              readOnly: true
+            - name: pg-config
+              mountPath: /postgres
+              readOnly: true
+            - name: backend-data
+              mountPath: /stored
+              readOnly: true
+            - name: config
+              mountPath: /selected
       containers:
-        - image: cloudreve/cloudreve:4.5.1
+        - image: cloudreve/cloudreve:4.19.1
           name: cloudreve
           ports:
             - containerPort: 5212
@@ -43,11 +84,8 @@ spec:
               memory: 2Gi
           volumeMounts:
             - name: config
-              mountPath: /cloudreve/conf.ini
+              mountPath: /cloudreve/data/conf.ini
               subPath: conf.ini
-            - name: db
-              mountPath: /cloudreve/cloudreve.db
-              subPath: cloudreve.db
             - name: uploads
               mountPath: /cloudreve/uploads
             - name: avatar
@@ -68,7 +106,10 @@ spec:
           image: "docker.io/beclab/p3terx-aria2-pro:202209060423"
           env:
             - name: RPC_SECRET
-              value: {{ randAlphaNum 16 | b64enc }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: RPC_SECRET
             - name: RPC_PORT
               value: '6801'
           resources:
@@ -87,17 +128,16 @@ spec:
         - name: temp-data
           emptyDir: { }
         - name: config
+          emptyDir: {}
+        - name: db-selector
           configMap:
             name: cloudreve-config
+        - name: pg-config
+          secret:
+            secretName: {{ .Release.Name }}-secrets
             items:
               - key: conf.ini
                 path: conf.ini
-        - name: db
-          configMap:
-            name: cloudreve-config
-            items:
-              - key: cloudreve.db
-                path: cloudreve.db
         - name: uploads
           hostPath:
             type: DirectoryOrCreate

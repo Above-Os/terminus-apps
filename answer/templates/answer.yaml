@@ -1,4 +1,4 @@
-﻿{{- $answerDomainENV := split  ","  .Values.domain.answer -}}
+{{- $answerDomainENV := split  ","  .Values.domain.answer -}}
 {{- $answerDomain := index $answerDomainENV "_0" -}}
 
 ---
@@ -11,7 +11,7 @@ metadata:
   labels:
     io.kompose.service: answer
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.answer.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: answer
@@ -22,9 +22,42 @@ spec:
       labels:
         io.kompose.service: answer
     spec:
+      initContainers:
+        - name: migrate-data
+          image: docker.io/library/python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - python
+            - -I
+            - -c
+            - |
+{{ .Files.Get "files/migrate.py" | indent 14 }}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 1, memory: 256Mi}
+          volumeMounts:
+            - name: answer-data-legacy
+              mountPath: /old-data
+              readOnly: true
+            - name: answer-data
+              mountPath: /new-data
       containers:
         - name: answer
-          image: "docker.io/beclab/apache-answer:1.7.1"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/apache/answer:2.0.3"
           env:
             - name: INSTALL_PORT
               value: "80"
@@ -35,7 +68,10 @@ spec:
             - name: DB_USERNAME
               value: {{ .Values.postgres.username }}
             - name: DB_PASSWORD
-              value: {{ .Values.postgres.password }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DB_PASSWORD
             - name: DB_HOST
               value: {{ .Values.postgres.host }}
             - name: DB_NAME
@@ -51,7 +87,10 @@ spec:
             - name: ADMIN_NAME
               value: {{ .Values.olaresEnv.ADMIN_NAME }}
             - name: ADMIN_PASSWORD
-              value: {{ .Values.olaresEnv.ADMIN_PASSWORD }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: ADMIN_PASSWORD
             - name: ADMIN_EMAIL
               value: {{ .Values.olaresEnv.ADMIN_EMAIL }}
             - name: EXTERNAL_CONTENT_DISPLAY
@@ -77,15 +116,11 @@ spec:
         - name: answer-data
           hostPath:
             type: DirectoryOrCreate
-                  {{- if .Values.sysVersion }}
-                    {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
+            path: '{{ .Values.userspace.appData }}'
+        - name: answer-data-legacy
+          hostPath:
+            type: DirectoryOrCreate
             path: '{{ .Values.userspace.appCache }}'
-                    {{- else }}
-            path: '{{ .Values.userspace.appCache }}/answer'
-                    {{- end }}
-                  {{- else }}
-            path: '{{ .Values.userspace.appCache }}/answer'
-                  {{- end }}
 ---
 apiVersion: v1
 kind: Service

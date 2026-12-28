@@ -1,14 +1,17 @@
+{{- $uploadLocation := get (.Values.olaresEnv | default dict) "UPLOAD_LOCATION" | default "" | toString -}}
+{{- if $uploadLocation -}}
+{{- if or (not (hasPrefix "/external_storage/" $uploadLocation)) (contains ".." $uploadLocation) (contains "//" $uploadLocation) (contains "\\" $uploadLocation) (contains "\n" $uploadLocation) (contains "\r" $uploadLocation) -}}
+{{- fail "UPLOAD_LOCATION must be a directory below /external_storage/ without parent traversal or repeated separators" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: v1
 data:
   config.json: |
     {
       oauth: {
         autoLaunch: false,
-        autoRegister: true,
-        clientId: "{{ .Values.oidc.client.id }}",
-        clientSecret: "{{ .Values.oidc.client.secret }}",
-        enabled: true,
-        issuerUrl: "{{ .Values.oidc.issuer }}",
+        autoRegister: false,
+        enabled: false,
         scope: "openid email profile"
       }
     }
@@ -26,7 +29,7 @@ metadata:
   name: immich
   namespace: '{{ .Release.Namespace }}'
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.immich.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: immich
@@ -34,28 +37,43 @@ spec:
     type: Recreate
   template:
     metadata:
+      annotations:
+        checksum/thumbnail-recovery: {{ include (print $.Template.BasePath "/thumbnail-recovery.yaml") . | sha256sum }}
       creationTimestamp: null
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: immich
     spec:
       initContainers:
-        - name: init-chmod-data
+        {{- if $uploadLocation }}
+        - name: check-nas-storage
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
-            - "-c"
+            - -ec
             - |
-              chown -R 1000:1000 /app-data-root
-          resources: {}
-          volumeMounts:
-            - name: app-data-root
-              mountPath: /app-data-root
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
+              # A missing NAS must never become a local upload directory.
+              awk '$5 == "/nas-data" { for (i=6; i<=NF; i++) if ($i == "-" && $(i+1) ~ /^(nfs|nfs4|cifs|smb3)$/) found=1 } END { exit !found }' /proc/self/mountinfo || {
+                echo "UPLOAD_LOCATION is not mounted from NFS or SMB. Mount the NAS in Olares Files first." >&2
+                exit 1
+              }
+              probe=$(mktemp /nas-data/.immich-write-check.XXXXXX)
+              trap 'rm -f "$probe"' EXIT
+              test -w /nas-data
+          resources:
+            limits:
+              cpu: 100m
+              memory: 32Mi
+            requests:
+              cpu: 10m
+              memory: 8Mi
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+          volumeMounts:
+            - name: appcache
+              mountPath: /nas-data
+        {{- end }}
       containers:
         - name: immich
           env:
@@ -74,7 +92,10 @@ spec:
             - name: DB_USERNAME
               value: {{ .Values.postgres.username }}
             - name: DB_PASSWORD
-              value: {{ .Values.postgres.password }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DB_PASSWORD
             - name: DB_DATABASE_NAME
               value: {{ .Values.postgres.databases.immich }}
             - name: IMMICH_PORT
@@ -82,16 +103,8 @@ spec:
             - name: IMMICH_MACHINE_LEARNING_URL
               value: "http://immich-machine-learning:3003"
             - name: OAUTH_ENABLED
-              value: "true"
-            - name: OAUTH_CLIENT_ID
-              value: "{{ .Values.oidc.client.id }}"
-            - name: OAUTH_CLIENT_SECRET
-              value: "{{ .Values.oidc.client.secret }}"
-            - name: OAUTH_ISSUER_URL
-              value: "{{ .Values.oidc.issuer }}"
-            - name: OAUTH_SCOPE
-              value: "openid,profile,email"
-          image: "beclab/immich-app-immich-server:v2.7.5"
+              value: "false"
+          image: "beclab/immich-app-immich-server:v3.4.3"
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3001
@@ -141,43 +154,66 @@ spec:
               mountPropagation: Bidirectional
           securityContext:
             privileged: true
+            {{- if $uploadLocation }}
+            runAsUser: 1000
+            runAsGroup: 1000
+            {{- else }}
+            # Local libraries can contain integrity markers written by the
+            # original server as UID 0. Keep that user for local storage.
+            runAsUser: 0
+            runAsGroup: 0
+            {{- end }}
+        - name: thumbnail-recovery
+          image: beclab/immich-app-immich-server:v3.4.3
+          # Keep recovery failures independent of Immich readiness and release Node memory when done.
+          command: ["sh", "-ec", "until node /recovery/recover.cjs; do sleep 120; done; exec sleep infinity"]
+          env:
+            - name: DB_HOSTNAME
+              value: {{ .Values.postgres.host }}
+            - name: DB_USERNAME
+              value: {{ .Values.postgres.username }}
+            - name: DB_DATABASE_NAME
+              value: {{ .Values.postgres.databases.immich }}
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DB_PASSWORD
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { cpu: 100m, memory: 128Mi }
+          volumeMounts:
+            - name: recovery-script
+              mountPath: /recovery
+              readOnly: true
       restartPolicy: Always
       volumes:
+        - name: recovery-script
+          configMap:
+            name: {{ .Release.Name }}-thumbnail-recovery
         - name: appcache
           hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
+            {{- if $uploadLocation }}
+            path: {{ printf "%s/%s" (trimSuffix "/" (required "NAS storage requires the Olares external-storage mount" .Values.sharedlib | toString)) (trimPrefix "/external_storage/" $uploadLocation) | quote }}
+            type: Directory
+            {{- else }}
             path: '{{ .Values.userspace.appData }}/data/upload'
-              {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich/data/upload'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich/data/upload'
-            {{- end }}
             type: DirectoryOrCreate
-        - name: learningcache
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appData }}/machine-learning'
-              {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich/machine-learning'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich/machine-learning'
             {{- end }}
-            type: DirectoryOrCreate
-        - name: app-data-root
+        # Not mounted. Releases before 1.0.41 left appData/redis owned by UID 0, and Olares
+        # prepares hostPath ownership only when a pod is created. Declaring it here repairs the
+        # directory when the server is recreated, without restarting Redis and losing unsaved jobs.
+        - name: redis-data
           hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appData }}'
-              {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appData }}/immich'
-            {{- end }}
+            path: '{{ .Values.userspace.appData }}/redis'
             type: DirectoryOrCreate
         - name: home
           hostPath:

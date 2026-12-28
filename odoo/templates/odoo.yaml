@@ -7,7 +7,7 @@ metadata:
   labels:
     app: odoo
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.odoo.replicaCount }}
   selector:
     matchLabels:
       app: odoo
@@ -17,10 +17,13 @@ spec:
     metadata:
       labels:
         app: odoo
+      annotations:
+        {{- /* odoo.conf is mounted with subPath, which never picks up ConfigMap updates. */}}
+        checksum/odoo-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       containers:
         - name: odoo
-          image: "docker.io/beclab/odoo:18.0-20250618"
+          image: "docker.io/beclab/library-odoo:18.0-20261215"
           securityContext:
             runAsUser: 0
           env:
@@ -37,7 +40,10 @@ spec:
             - name: USER
               value: "{{ .Values.postgres.username }}"
             - name: PASSWORD
-              value: "{{ .Values.postgres.password }}"
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: PASSWORD
             - name: DB_NAME
               value: "{{ .Values.postgres.databases.odoo }}"
           command: ["odoo"]

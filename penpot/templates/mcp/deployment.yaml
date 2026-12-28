@@ -1,5 +1,3 @@
-{{- $penpotMcpWsDomainENV := split  ","  .Values.domain.penpotMcpWs -}}
-{{- $penpotMcpWsDomain := index $penpotMcpWsDomainENV "_0" -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -9,7 +7,7 @@ metadata:
   labels:
     app: penpot-mcp
 spec:
-  replicas: 1
+  replicas: {{ (index .Values.workloads "penpot-mcp").replicaCount }}
   selector:
     matchLabels:
       app: penpot-mcp
@@ -22,39 +20,21 @@ spec:
     spec:
       containers:
         - name: penpot-mcp
-          image: "node:22-alpine"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "penpotapp/mcp:2.17"
           imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              corepack enable
-              npm i -g @penpot/mcp@2.14.1
-              PKG_DIR="$(npm root -g)/@penpot/mcp"
-              VITE_CFG="$PKG_DIR/packages/plugin/vite.config.ts"
-              if [ -f "$VITE_CFG" ]; then
-                sed -i 's/allowedHosts: \[\]/allowedHosts: true/g' "$VITE_CFG"
-                echo "----- patched vite.config.ts -----"
-                grep allowedHosts "$VITE_CFG" || true
-                echo "----------------------------------"
-              else
-                echo "WARN: vite.config.ts not found at $VITE_CFG"
-              fi
-              exec penpot-mcp
           env:
             - name: PENPOT_MCP_SERVER_HOST
               value: "0.0.0.0"
-            - name: PENPOT_MCP_PLUGIN_SERVER_HOST
-              value: "0.0.0.0"
-            - name: WS_URI
-              value: "wss://{{ $penpotMcpWsDomain }}"
             - name: NODE_OPTIONS
               value: "--max-old-space-size=1536"
           ports:
-            - name: plugin
-              containerPort: 4400
-              protocol: TCP
             - name: mcp-http
               containerPort: 4401
               protocol: TCP

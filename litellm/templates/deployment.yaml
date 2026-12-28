@@ -1,4 +1,3 @@
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,7 +6,7 @@ metadata:
   labels:
     io.kompose.service: litellm
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.litellm.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: litellm
@@ -18,6 +17,51 @@ spec:
       labels:
         io.kompose.service: litellm
     spec:
+      initContainers:
+        - name: backup-postgres-before-upgrade
+          image: docker.io/beclab/postgres:17.5-alpine
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              umask 077
+              DEST=/backup
+              MARKER="${DEST}/.backup_complete"
+              mkdir -p "$DEST"
+              if [ -f "$MARKER" ]; then
+                echo "[backup] marker present, skip."
+                exit 0
+              fi
+              table=$(psql "$DATABASE_URL" -tAc "SELECT to_regclass('public._prisma_migrations')")
+              if [ -z "$table" ]; then
+                echo "[backup] no _prisma_migrations, skip."
+                exit 0
+              fi
+              pg_dump --dbname="$DATABASE_URL" --format=custom --file="${DEST}/litellm.dump"
+              if [ ! -s "${DEST}/litellm.dump" ]; then
+                echo "[backup] dump missing or empty, stop."
+                exit 1
+              fi
+              pg_restore --list "${DEST}/litellm.dump" >/dev/null
+              echo "backed up" > "$MARKER"
+              echo "[backup] wrote ${DEST}/litellm.dump"
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DATABASE_URL
+          volumeMounts:
+            - name: backup
+              mountPath: /backup
       containers:
       - args:
           - --port
@@ -25,19 +69,41 @@ spec:
           - --config
           - /app/proxy_config.yaml
         name: litellm
-        image: "beclab/litellm-litellm:v1.83.3-stable"
+        image: "docker.io/beclab/berriai-litellm:v1.106.2"
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
         ports:
           - containerPort: 4000
             protocol: TCP
         env:
           {{- if and .Values.olaresEnv.LITELLM_MASTER_KEY (ne .Values.olaresEnv.LITELLM_MASTER_KEY "") }}
           - name: LITELLM_MASTER_KEY
-            value: {{ .Values.olaresEnv.LITELLM_MASTER_KEY | quote }}
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Release.Name }}-secrets
+                key: LITELLM_MASTER_KEY
           {{- end }}
+          {{- if .Values.olaresEnv.LITELLM_MIGRATE_FROM_MASTER_KEY }}
+          - name: LITELLM_MIGRATE_FROM_MASTER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Release.Name }}-secrets
+                key: LITELLM_MIGRATE_FROM_MASTER_KEY
+          {{- end }}
+          # Only a Helm upgrade retaining the historical public default is eligible.
+          # Empty keys and fresh installations never bypass the upstream check.
+          - name: LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY
+            value: {{ and .Release.IsUpgrade (eq (sha256sum (.Values.olaresEnv.LITELLM_MASTER_KEY | default "" | trim)) "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b") | quote }}
           - name: UI_USERNAME
             value: {{ .Values.olaresEnv.UI_USERNAME | quote }}
+          - name: DISABLE_ENV_CREDENTIAL_LOGIN
+            value: {{ eq (lower (toString (.Values.olaresEnv.DISABLE_ENV_CREDENTIAL_LOGIN | default "false"))) "true" | quote }}
           - name: UI_PASSWORD
-            value: {{ .Values.olaresEnv.UI_PASSWORD | quote }}
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Release.Name }}-secrets
+                key: UI_PASSWORD
           {{- if and (hasKey .Values.olaresEnv "LITELLM_DROP_PARAMS") (ne (toString .Values.olaresEnv.LITELLM_DROP_PARAMS) "") }}
           - name: LITELLM_DROP_PARAMS
             value: {{ .Values.olaresEnv.LITELLM_DROP_PARAMS | quote }}
@@ -45,7 +111,10 @@ spec:
           - name: STORE_MODEL_IN_DB
             value: "true"
           - name: DATABASE_URL
-            value: "postgres://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:5432/{{ .Values.postgres.databases.litellm }}"
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Release.Name }}-secrets
+                key: DATABASE_URL
           {{- if and (eq (toString .Values.olaresEnv.USE_SYSTEM_SMTP_SETTINGS) "true") (eq (toString .Values.olaresEnv.SMTP_ENABLED) "true") }}
           - name: SMTP_HOST
             value: "{{ .Values.olaresEnv.SMTP_HOST }}"
@@ -54,7 +123,10 @@ spec:
           - name: SMTP_USERNAME
             value: "{{ .Values.olaresEnv.SMTP_USERNAME }}"
           - name: SMTP_PASSWORD
-            value: "{{ .Values.olaresEnv.SMTP_PASSWORD }}"
+            valueFrom:
+              secretKeyRef:
+                name: {{ .Release.Name }}-secrets
+                key: SMTP_PASSWORD
           - name: SMTP_SENDER_EMAIL
             value: "{{ .Values.olaresEnv.SMTP_SENDER_EMAIL }}"
           - name: SMTP_TLS
@@ -99,6 +171,10 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: "{{ .Values.userspace.appData }}/litellm"
+        - name: backup
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appData }}/backups/chart-{{ .Chart.Version }}"
         - name: init-config
           configMap:
             name: litellm-config

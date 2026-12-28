@@ -1,0 +1,45 @@
+metadata:
+  description: "Qwen3.8-27B (GGUF UD-Q4_K_XL) servi avec llama.cpp. llm-init et le moteur d’inférence partagent l’état d’exécution via Common et peuvent fonctionner sur des nœuds différents."
+  title: Qwen3.8-27B (llama.cpp)
+spec:
+  upgradeDescription: |
+    **1.0.25**
+
+    Seul le moteur pour GPU Intel dédié utilise le compte root pour accéder au GPU. La console du modèle et les autres modes fonctionnent sans droits root.
+
+    Nécessite Olares 1.12.7 ou une version ultérieure. Olares prépare les répertoires du modèle. Les paramètres de Common sont conservés et ceux de Cache ne sont plus importés. Avant la mise à jour, sauvegardez les paramètres présents uniquement dans Cache.
+
+    Prise en charge des cartes graphiques Intel dédiées avec 26 Gio de mémoire vidéo. NVIDIA et GB10 conservent la version b12352.
+
+    v1.0.24
+    - Choisissez `none` pour `reasoning_effort` afin de désactiver le raisonnement pour la requête de chat en cours.
+  fullDescription: |
+    **Intel acceleration**
+    - `intel-gpu`: Intel discrete GPU, 26Gi VRAM and 6Gi system-memory reservation (50Gi limit).
+    - Engine image: `beclab/ggml-org-llama.cpp:server-intel-b11718`.
+    - Intel preset: `-c 104448 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 -b 2048 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 2 LLAMA_ARG_OVERRIDE_TENSOR=blk.14.ffn_down.weight=CPU -t 6 -tb 6`. Custom engine arguments are preserved.
+
+    **Présentation du modèle**
+    Qwen3.8-27B est un modèle vision-langage de la série Qwen (Alibaba), basé sur l'architecture Qwen3.5. Il prend en charge le raisonnement, l'appel d'outils et la compréhension native des images/vidéos, avec une fenêtre de contexte de 256K. Cette application sert la version GGUF `UD-Q4_K_XL` de `unsloth/Qwen3.8-27B-GGUF` via llama.cpp.
+
+    **Configuration prédéfinie**
+    - Modèle : `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (avec le projecteur `mmproj-F16.gguf` pour la vision)
+    - Capacités : raisonnement, outils, vision
+    - Arguments du moteur : `-c 104448 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 2 -kvu --spec-type draft-mtp --spec-draft-n-max 2` (contexte 102K, décodage spéculatif MTP)
+    - Mémoire GPU requise : `23Gi`
+
+    **Modes d'accélération**
+    | Mode           | Appareil          | Détails                                          |
+    |----------------|-------------------|--------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Utilise `23Gi` de mémoire GPU ; `-ngl all` pour le GPU complet |
+    | `nvidia-gb10`  | GPU (Spark)       | Identique ci-dessus, mais la mémoire est gérée par le pod |
+
+    **Fonctionnement**
+    Model Console télécharge et prépare d'abord le modèle, puis `llama.cpp` commence à le servir lorsqu'il est prêt. Ces deux composants s'exécutent séparément, mais partagent les fichiers et les informations de progression.
+
+    **Stack**
+    - **llama.cpp** (`server-cuda13-b12352`) : Exécute le modèle et sert les requêtes API (port 8081)
+    - **Model Console** : Télécharge le modèle, affiche la progression et fournit la OpenAI API sur le port 8090, en relayant les requêtes vers `llamacpp`.
+
+    **Stockage du modèle**
+    Tous les fichiers du modèle sont stockés dans un dossier partagé sous `appCommon/huggingface`, monté en tant que `/cache/hf/hub`. Toutes les applications similaires utilisent cet emplacement pour les modèles.

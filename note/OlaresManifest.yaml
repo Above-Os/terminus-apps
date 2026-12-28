@@ -1,0 +1,193 @@
+apiVersion: v3
+olaresManifest.version: '0.16.0'
+olaresManifest.type: app
+metadata:
+  name: note
+  appid: note
+  title: Note
+  description: Local meeting transcripts with speaker identities, glossary and AI minutes, with its own accounts
+  icon: https://app.cdn.olares.com/appstore/note/icon.png
+  version: 0.7.11
+  categories:
+  - workspace  
+
+spec:
+  versionName: "0.7.11"
+  runAsUser: true
+  upgradeDescription: |
+    - Note 0.7.11 — The glossary now matches the sidebar in light and dark modes. Note waits until transcription finishes before reporting that no terms matched.
+    - After you enable automatic minutes for new meetings, the checkbox disappears. You can turn automatic minutes off in Settings → Workflow.
+  fullDescription: |
+    Note turns recordings into local, verifiable transcripts: who spoke, when each word was said, and which source passage supports an action item. Personal and project glossaries keep important names consistent.
+
+    Speech recognition (Qwen3-ASR 1.7B), speaker diarization (Nemotron 3), forced alignment, voice activity detection and speaker embeddings run inside Note. Translation and minutes go through Olares Router to models installed on this Olares — nothing is sent to a third party.
+
+    **Key features**
+
+    - Check local Router readiness before processing and recover interrupted stages.
+    - Separate speakers, review voice identities, and label who spoke when.
+    - Improve important names with personal and project glossaries.
+    - Transcribe speech with word-level timings so text and audio stay in sync.
+    - Track structured action items with owners, due dates, status, and sources.
+    - Optionally generate versioned summaries, translations, and subtitles.
+    - Upload a file in the browser.
+    - Keep Note's own accounts: the owner adds admins and members, each with their own password and optional two-factor sign-in.
+    - Create personal API keys for restricted external audio uploads and progress checks.
+
+    This app needs Olares 1.12.9 or later on amd64 and an NVIDIA GPU or an Intel Arc discrete GPU. Transcription works without Router. Translation and AI minutes require Router and a translation or chat model, respectively. Each Olares user installs their own copy, and people without an Olares account can use it with an account from its owner. Importing from Files and the in-cluster agent API are not available.
+  developer: Olares
+  submitter: Olares
+  locale:
+    - en-US
+    - zh-CN
+    - fr-FR
+    - de-DE
+    - ja-JP
+    - it-IT
+    - es-ES
+  supportArch:
+    - amd64
+permission:
+  appData: true
+  # The Hugging Face cache and each Model Console's run directory.
+  appCommon: true
+entrances:
+  - name: note
+    host: note-svc
+    port: 8080
+    title: Note
+    icon: https://app.cdn.olares.com/appstore/note/icon.png
+    # Note's own sign-in guards it; an Olares login in front would ask
+    # people without an Olares account for one.
+    authLevel: public
+    openMethod: window
+  - name: note-api
+    host: note-svc
+    port: 8081
+    title: Note Upload API
+    icon: https://app.cdn.olares.com/appstore/note/icon.png
+    authLevel: public
+    invisible: true
+options:
+  # The entrance proxy cuts every request at 15s by default, which would kill
+  # both the progress event stream and any upload larger than a short clip.
+  apiTimeout: 0
+  dependencies:
+    - name: olares
+      version: '>=1.12.9-0'
+      type: system
+    # The transcription models run inside Note (workloadOptions below).
+    - name: router
+      version: '>=1.0.0-0'
+      type: application
+      mandatory: false
+    - name: llamacpphymt218bggufv3
+      version: '>=1.0.0-0'
+      type: application
+      mandatory: false
+middleware:
+  postgres:
+    username: note
+    password: note
+    databases:
+      - name: note
+        distributed: false
+# The ASR envelope also covers the app, VAD and embeddings. Each model
+# includes its own Model Console (200m/256Mi requested, 1 CPU/4Gi limited).
+workloadOptions:
+  note:
+    replicas: 1
+    allow:
+      - type: device.bluetooth
+        containers: [note]
+  asr:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 2000m
+          limitedCpu: "17"
+          requiredMemory: 6400Mi
+          limitedMemory: 38Gi
+          requiredDisk: 2Gi
+          limitedDisk: 300Gi
+          requiredGPUMemory: 12Gi
+          limitedGPUMemory: 12Gi
+        - mode: intel-gpu
+          requiredCpu: 2000m
+          limitedCpu: "17"
+          requiredMemory: 6400Mi
+          limitedMemory: 38Gi
+          requiredDisk: 2Gi
+          limitedDisk: 300Gi
+          requiredGPUMemory: 5Gi
+          limitedGPUMemory: 5Gi
+  nemotron:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 1200m
+          limitedCpu: "4"
+          requiredMemory: 3328Mi
+          limitedMemory: 10Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 2Gi
+          limitedGPUMemory: 2Gi
+        - mode: intel-gpu
+          requiredCpu: 1200m
+          limitedCpu: "4"
+          requiredMemory: 8448Mi
+          limitedMemory: 16Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
+  aligner:
+    replicas: 1
+    accelerator:
+      containers: [engine]
+      modes:
+        - mode: nvidia
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
+        - mode: intel-gpu
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+          requiredGPUMemory: 4Gi
+          limitedGPUMemory: 4Gi
+        - mode: intel
+          requiredCpu: 700m
+          limitedCpu: "5"
+          requiredMemory: 2304Mi
+          limitedMemory: 20Gi
+          requiredDisk: 50Mi
+          limitedDisk: 50Gi
+  vad:
+    replicas: 1
+  embed:
+    replicas: 1
+envs:
+  - envName: HF_ENDPOINT
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_SERVICE
+  - envName: HF_TOKEN
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_TOKEN

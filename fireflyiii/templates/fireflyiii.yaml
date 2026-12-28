@@ -36,7 +36,7 @@ metadata:
   labels:
     io.kompose.service: fireflyiii
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.fireflyiii.replicaCount }}
   selector:
     matchLabels:
       io.kompose.service: fireflyiii
@@ -47,9 +47,33 @@ spec:
       labels:
         io.kompose.service: fireflyiii
     spec:
+      initContainers:
+        - name: migrate-appcache-to-appdata
+          image: "docker.io/library/python:3.12-alpine"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python", "-I", "-c"]
+          args:
+            - |
+              {{- include "fireflyiii.migrateStorage" . | nindent 14 }}
+          volumeMounts:
+            - name: fireflyiii-data-legacy
+              mountPath: /old-data
+              readOnly: true
+            - name: fireflyiii-data
+              mountPath: /new-data
       containers:
         - name: fireflyiii
-          image: docker.io/beclab/fireflyiii-core:version-6.4.16
+          securityContext:
+            runAsUser: 33
+            runAsGroup: 1000
+          image: docker.io/fireflyiii/core:version-6.7.9
           envFrom:
             - configMapRef:
                 name: fireflyiii-env
@@ -66,15 +90,59 @@ spec:
             - name: MAIL_USERNAME
               value: "{{ .Values.olaresEnv.MAIL_USERNAME }}"
             - name: MAIL_PASSWORD
-              value: "{{ .Values.olaresEnv.MAIL_PASSWORD }}"
+              valueFrom:
+                secretKeyRef:
+                  name: fireflyiii-secrets
+                  key: MAIL_PASSWORD
             - name: MAIL_FROM
               value: "{{ .Values.olaresEnv.MAIL_FROM }}"
             - name: MAIL_ENCRYPTION
               value: "{{ $smtpSecure }}"
             {{- end }}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    set -e
+                    for attempt in $(seq 1 90); do
+                      if php -r 'exit(@file_get_contents("http://127.0.0.1:8080/login") === false ? 1 : 0);'; then
+                        break
+                      fi
+                      if [ "$attempt" -eq 90 ]; then
+                        echo "[passport] Firefly III did not become ready in time." >&2
+                        exit 1
+                      fi
+                      sleep 2
+                    done
+
+                    if php -r '
+                      require "vendor/autoload.php";
+                      $app = require "bootstrap/app.php";
+                      $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                      $exists = Laravel\Passport\Client::query()
+                        ->where("revoked", false)
+                        ->where(function ($query) {
+                          $query->where("provider", "users")->orWhereNull("provider");
+                        })
+                        ->get()
+                        ->contains(fn ($client) => $client->hasGrantType("personal_access"));
+                      exit($exists ? 0 : 1);
+                    '; then
+                      echo "[passport] Personal access client already exists."
+                    else
+                      php artisan passport:client \
+                        --personal \
+                        --provider=users \
+                        --name="Firefly III Personal Access Client" \
+                        --no-interaction >/dev/null
+                      echo "[passport] Personal access client created."
+                    fi
           readinessProbe:
             httpGet:
-              path: /
+              path: /login
               port: {{ .Values.port | default 3000 }}
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -83,7 +151,7 @@ spec:
             failureThreshold: 10
           livenessProbe:
             httpGet:
-              path: /
+              path: /login
               port: {{ .Values.port | default 3000 }}
             initialDelaySeconds: 30
             periodSeconds: 30
@@ -109,15 +177,11 @@ spec:
         - name: fireflyiii-data
           hostPath:
             type: DirectoryOrCreate
-                {{- if .Values.sysVersion }}
-                  {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
+            path: '{{ .Values.userspace.appData }}'
+        - name: fireflyiii-data-legacy
+          hostPath:
+            type: DirectoryOrCreate
             path: '{{ .Values.userspace.appCache }}'
-                  {{- else }}
-            path: '{{ .Values.userspace.appCache }}/fireflyiii'
-                  {{- end }}
-                {{- else }}
-            path: '{{ .Values.userspace.appCache }}/fireflyiii'
-                {{- end }}
 
 ---
 apiVersion: v1
@@ -139,34 +203,82 @@ status:
   loadBalancer: {}
 
 ---
-apiVersion: batch/v1
-kind: CronJob
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: fireflyiii-cron
+  name: fireflyiiicron
   namespace: {{ .Release.Namespace }}
   labels:
     app: fireflyiii-cron
 spec:
-  schedule: "0 3 * * *"
-  jobTemplate:
+  replicas: {{ .Values.workloads.fireflyiiicron.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fireflyiii-cron
+  template:
+    metadata:
+      labels:
+        app: fireflyiii-cron
     spec:
-      template:
-        metadata:
-          labels:
-            app: fireflyiii-cron
-        spec:
-          containers:
-            - name: cron
-              image: alpine
-              command: [
-                "sh",
-                "-c",
-                "wget -qO- http://fireflyiii:8080/api/v1/cron/$STATIC_CRON_TOKEN"
-              ]
-              env:
-                - name: STATIC_CRON_TOKEN
-                  valueFrom:
-                    secretKeyRef:
-                      name: fireflyiii-secrets
-                      key: STATIC_CRON_TOKEN
-          restartPolicy: OnFailure
+      containers:
+        - name: cron
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/library/nginx:1.30.8-alpine3.24
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command:
+            - sh
+            - -ec
+            - |
+              case "$TZ" in
+                ""|/*|*..*) TZ=UTC ;;
+              esac
+              if [ ! -f "/usr/share/zoneinfo/$TZ" ]; then
+                echo "Unknown scheduler time zone; using UTC" >&2
+                TZ=UTC
+              fi
+              export TZ
+              cat > /tmp/firefly-cron-request <<'REQUEST'
+              status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 120 \
+                "http://fireflyiii:{{ .Values.port | default 3000 }}/api/v1/cron/$STATIC_CRON_TOKEN")
+              result=$?
+              case "$result:$status" in
+                0:2??) exit 0 ;;
+                *) echo "Firefly III cron request failed (curl=$result, HTTP=$status)" >&2; exit 1 ;;
+              esac
+              REQUEST
+              # BusyBox crond switches to the crontab owner. Run the daily
+              # request directly as the container user instead.
+              trap 'exit 0' TERM INT
+              last_day=""
+              while :; do
+                now=$(date +%F-%H%M)
+                day=${now%-*}
+                if [ "${now##*-}" = 0300 ] && [ "$day" != "$last_day" ]; then
+                  last_day=$day
+                  sh /tmp/firefly-cron-request || :
+                fi
+                sleep 20 &
+                wait $!
+              done
+          env:
+            - name: TZ
+              value: {{ (default dict .Values.olaresEnv).APP_TIMEZONE | default "UTC" | quote }}
+            - name: STATIC_CRON_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fireflyiii-secrets
+                  key: STATIC_CRON_TOKEN

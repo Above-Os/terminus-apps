@@ -1,0 +1,161 @@
+{{- $gpu := .Values.gpu | default ((.Values.GPU | default dict).Type) | default "cpu" -}}
+{{- $transcodeLimit := (get (.Values.olaresEnv | default dict) "PLEX_TRANSCODE_SIZE_LIMIT" | default "10Gi" | toString | trim) -}}
+{{- if not (regexMatch "^[1-9][0-9]*Gi?$" $transcodeLimit) -}}
+  {{- fail "PLEX_TRANSCODE_SIZE_LIMIT must be a positive whole number followed by G or Gi (for example, 20G or 20Gi)" -}}
+{{- end -}}
+{{- $transcodeLimit = printf "%sGi" ($transcodeLimit | trimSuffix "Gi" | trimSuffix "G") -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plex
+  namespace: '{{ .Release.Namespace }}'
+  {{- if eq $gpu "nvidia" }}
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: "plex"
+  {{- end }}
+spec:
+  replicas: {{ .Values.workloads.plex.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: plex
+  template:
+    metadata:
+      labels:
+        app: plex
+        applications.app.bytetrade.io/macvlan-init: "true"
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: prepare-plex-service
+          image: plexinc/pms-docker:1.43.5.11079-b3b13e506
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              test "$(id -u)" = "$(id -u plex)"
+              test "$(id -g)" = "$(id -g plex)"
+              src=/etc/services.d/plex/run
+              test "$(grep -Ec '^exec ([^ ]*/)?s6-setuidgid plex ' "$src")" -eq 1
+              sed -E 's@^exec ([^ ]*/)?s6-setuidgid plex @exec @' "$src" > /service/run
+              chmod 0555 /service/run
+          volumeMounts:
+            - name: plex-service
+              mountPath: /service
+      containers:
+        - name: plex
+          image: plexinc/pms-docker:1.43.5.11079-b3b13e506
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          ports:
+            - name: http
+              containerPort: 32400
+          env:
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: video,compute,utility
+            - name: PLEX_UID
+              value: '1000'
+            - name: PLEX_GID
+              value: '1000'
+            - name: CHANGE_CONFIG_DIR_OWNERSHIP
+              value: 'false'
+            - name: ADVERTISE_IP
+              value: 'https://{{ .Values.domain.plex }}/'
+            - name: PLEX_CLAIM
+              valueFrom:
+                secretKeyRef:
+                  name: plex-claim
+                  key: PLEX_CLAIM
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: '4'
+              memory: 4Gi
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+          volumeMounts:
+            # s6-overlay-preinit only needs setuid root to create this directory.
+            - name: s6-runtime
+              mountPath: /run/s6
+            - name: plex-service
+              mountPath: /etc/services.d/plex/run
+              subPath: run
+              readOnly: true
+            - name: config
+              mountPath: /config
+            - name: transcode
+              mountPath: /transcode
+            - name: movies
+              mountPath: /media/Movies
+              readOnly: true
+            - name: music
+              mountPath: /media/Music
+              readOnly: true
+        - name: setup
+          image: beclab/python:3.12.12-alpine3.22
+          command: [python, -B, /app/setup.py]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          ports:
+            - name: setup
+              containerPort: 8080
+          env:
+            - name: ALLOWED_ORIGIN
+              value: 'https://{{ .Values.domain.setup }}'
+            - name: PLEX_WEB_URL
+              value: 'https://{{ .Values.domain.plex }}/web/index.html'
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: setup
+          volumeMounts:
+            - name: setup-script
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: s6-runtime
+          emptyDir: {}
+        - name: plex-service
+          emptyDir: {}
+        - name: setup-script
+          configMap:
+            name: plex-setup
+        - name: config
+          hostPath:
+            path: {{ .Values.userspace.appData }}
+            type: DirectoryOrCreate
+        - name: transcode
+          emptyDir:
+            sizeLimit: {{ $transcodeLimit | quote }}
+        - name: movies
+          hostPath:
+            path: {{ .Values.userspace.userData }}/Movies
+            type: DirectoryOrCreate
+        - name: music
+          hostPath:
+            path: {{ .Values.userspace.userData }}/Music
+            type: DirectoryOrCreate

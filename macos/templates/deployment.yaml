@@ -1,6 +1,6 @@
 # macos config lifecycle (like librechat api-keys):
 # 1) ConfigMap macos-env: first install from .Values; upgrade preserves existing (lookup).
-# 2) Init sync: merge ConfigMap (non-empty) > PVC .env > empty, write to appData/macos/config/.env.
+# 2) Init sync: merge ConfigMap (non-empty) > PVC .env > empty, write to appCache/config/.env.
 # 3) Runtime: VERSION/CDN_HOST from /config/.env; DISK_SIZE/RAM_SIZE/CPU_CORES from env.
 ---
 apiVersion: v1
@@ -32,7 +32,7 @@ metadata:
   labels:
     name: macos
 spec:
-  replicas: 1
+  replicas: {{ .Values.workloads.macos.replicaCount }}
   selector:
     matchLabels:
       app: macos
@@ -40,10 +40,21 @@ spec:
     type: Recreate
   template:
     metadata:
+      annotations:
+        config.linkerd.io/skip-inbound-ports: "5900"
+        checksum/nginx: {{ include (print $.Template.BasePath "/configmap-nginx.yaml") . | sha256sum }}
       labels:
         app: macos
     spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
       initContainers:
+
         - name: sync-env-to-pvc
           image: docker.io/beclab/aboveos-busybox:1.37.0
           imagePullPolicy: IfNotPresent
@@ -120,6 +131,10 @@ spec:
               name: storage
             - mountPath: /config
               name: macos-config
+            - mountPath: /etc/nginx/default.conf
+              name: nginx-conf
+              subPath: default.conf
+              readOnly: true
             - mountPath: /dev/kvm
               name: dev-kvm
             - mountPath: /dev/net/tun
@@ -134,13 +149,16 @@ spec:
       terminationGracePeriodSeconds: 120
       volumes:
         - hostPath:
-            path: '{{ .Values.userspace.appCache }}'
+            path: '{{ .Values.userspace.appCache }}/storage'
             type: DirectoryOrCreate
           name: storage
         - hostPath:
-            path: '{{ .Values.userspace.appData }}/config'
+            path: '{{ .Values.userspace.appCache }}/config'
             type: DirectoryOrCreate
           name: macos-config
+        - configMap:
+            name: macos-nginx
+          name: nginx-conf
         - hostPath:
             path: /dev/kvm
           name: dev-kvm

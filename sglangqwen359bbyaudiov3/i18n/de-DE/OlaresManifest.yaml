@@ -1,0 +1,37 @@
+metadata:
+  description: "Qwen3.5-9B (AWQ-4bit) mit SGLang, 15Gi (15360Mi) GPU-Speicher, damit es neben Audiomodellen läuft. llm-init und die Inferenz-Engine teilen den Laufzeitstatus über Common und können auf unterschiedlichen Knoten ausgeführt werden."
+  title: Qwen3.5-9B by Audio
+
+spec:
+  upgradeDescription: |
+    v1.0.8: Die SGLang-Engine läuft jetzt ohne Root-Rechte. Modelldateien und Einstellungen bleiben erhalten. Der erste Start nach dem Update kann länger dauern, während der Kompilierungscache neu aufgebaut wird.
+
+    v1.0.7: Die Einrichtung läuft jetzt als normaler Benutzer. Der Root-Schritt zur Rechtekorrektur entfällt, und die Migration des Laufzeitstatus läuft als Benutzer 1000. Vorhandene Modelle, Einstellungen und der gemeinsame Modellcache bleiben erhalten.
+  fullDescription: |
+    **Modellübersicht**
+    Qwen3.5-9B ist ein dichtes Vision-Language-Modell aus der Qwen-Serie (Alibaba). Es unterstützt Thinking, Tool Calling und Vision in einem kompakten 9B-Footprint. Diese App stellt die `AWQ-4bit`-quantisierten Gewichte von `cyankiwi/Qwen3.5-9B-AWQ-4bit` über SGLang bereit.
+
+    Eine praktische Wahl, wenn Sie ein fähiges multimodales Modell mit geringeren Ressourcenanforderungen brauchen. Qwen3.5-Modelle unterstützen Thinking, Tools und Vision für Chat- und Agenten-Workflows.
+
+    **Preset-Konfiguration**
+    - Modell: `cyankiwi/Qwen3.5-9B-AWQ-4bit`
+    - Fähigkeiten: thinking, tools, vision
+    - Engine-Args: `--context-length 65536 --mem-fraction-static 0.8 --chunked-prefill-size 2048 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --kv-cache-dtype fp8_e4m3`
+    - Erforderlicher GPU-Speicher: `15Gi (15360Mi)`
+    - SGLang zeichnet sich durch Prefix Caching und strukturierte Ausgabe (JSON, Tool Calls, Agents) aus; Prefix Caching ist standardmäßig aktiviert.
+
+    **Beschleuniger-Modi**
+    | Modus          | Gerät             | Details                                                              |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia` | GPU (CUDA) | `15360Mi` GPU-Speicher; statischer Pool auf 80% und 12Gi begrenzt |
+    | `nvidia-gb10`  | GPU (Spark)       | Wie `nvidia`: `15Gi (15360Mi)` Speicher, vom Pod verwaltet                     |
+
+    **So funktioniert es**
+    Zuerst lädt Model Console das Modell herunter und bereitet es vor, dann beginnt SGLang mit dem Serving, wenn es bereit ist. Diese beiden Teile laufen in getrennten Deployments, teilen aber den HF-Cache und den Run-State über App-Common-Speicher.
+
+    **Stack**
+    - **SGLang** (Port 30000): führt das Modell aus und bedient API-Anfragen
+    - **Model Console** (Port 8090): lädt das Modell herunter, zeigt den Fortschritt und stellt die OpenAI API bereit, mit Proxy zu SGLang
+
+    **Modellspeicher**
+    Alle Modelldateien werden in einem gemeinsamen Ordner unter `appCommon/huggingface` gespeichert, gemountet als `/cache/hf/hub`. Alle ähnlichen Apps nutzen diesen Ort für Modelle.

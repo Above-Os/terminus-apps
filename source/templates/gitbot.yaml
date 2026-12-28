@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: source-gitbot
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    app: source-gitbot
+spec:
+  replicas: {{ .Values.workloads.sourcegitbot.replicaCount }}
+  selector:
+    matchLabels:
+      app: source-gitbot
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: source-gitbot
+    spec:
+      containers:
+        - name: source-gitbot
+          image: aboveos/appstore-gitbot:v2.3.4
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ .Release.Name }}-secrets"
+                  key: INTERNAL_API_TOKEN
+            - name: ADMINV2_BASE_URL
+              value: http://source:4003
+            - name: APP_STORE_SERVER
+              value: http://source-server-svc:8081
+            - name: FORGE_WEBHOOK_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: appstore-adminv2-config
+                  key: FORGE_WEBHOOK_URL
+                  optional: false
+            - name: PG_DSN
+              value: postgres://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ .Values.postgres.databases.source }}
+            - name: HTTP_READ_TIMEOUT
+              value: "2m"
+            - name: HTTP_WRITE_TIMEOUT
+              value: "15m"
+          ports:
+            - containerPort: 8085
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: source-gitbot-svc
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    app: source-gitbot
+spec:
+  type: ClusterIP
+  selector:
+    app: source-gitbot
+  ports:
+    - name: http
+      port: 8085
+      targetPort: 8085
+      protocol: TCP

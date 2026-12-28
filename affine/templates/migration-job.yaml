@@ -1,8 +1,9 @@
+{{- if gt (int .Values.workloads.affine.replicaCount) 0 }}
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: affine-migration
+  name: affine-migration-{{ .Release.Revision }}
   namespace: '{{ .Release.Namespace }}'
   labels:
     app: affine-migration
@@ -13,10 +14,20 @@ spec:
     metadata:
       labels:
         app: affine-migration
+        gateway.olares.io/shared-caller-outbound: "false"
+      annotations:
+        linkerd.io/inject: disabled
     spec:
       restartPolicy: OnFailure
       initContainers:
       - name: wait-for-postgres
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -27,6 +38,13 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
       - name: wait-for-redis
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -38,11 +56,25 @@ spec:
         imagePullPolicy: IfNotPresent
       containers:
       - name: affine-migration
-        image: "beclab/toeverything-affine:0.25.7"
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        image: "beclab/toeverything-affine:0.27.4"
         command: ['sh', '-c', 'set -e && echo "Starting migration..." && ls -la ./scripts/ && node ./scripts/self-host-predeploy.js && echo "Migration completed successfully"']
         env:
+        - name: HOME
+          value: /home/node
+        - name: AFFINE_CONFIG_PATH
+          value: /home/node/.affine/config
         - name: DATABASE_URL
-          value: "postgresql://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ .Values.postgres.databases.affine }}"
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Release.Name }}-secrets
+              key: DATABASE_URL
         - name: REDIS_SERVER_HOST
           value: "redis-svc"
         - name: AFFINE_INDEXER_ENABLED
@@ -55,7 +87,7 @@ spec:
             cpu: 100m
             memory: 256Mi
         volumeMounts:
-        - mountPath: /root/.affine/config
+        - mountPath: /home/node/.affine/config
           name: config
       volumes:
       - hostPath:
@@ -70,4 +102,5 @@ spec:
           {{- end }}
           type: DirectoryOrCreate
         name: config
+{{- end }}
 

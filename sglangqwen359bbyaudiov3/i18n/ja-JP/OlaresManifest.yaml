@@ -1,0 +1,37 @@
+metadata:
+  description: "SGLang で提供する Qwen3.5-9B（AWQ-4bit）。音声モデルと同時に動かすため GPU メモリは 15Gi (15360Mi)。llm-init と推論エンジンは Common を介して実行状態を共有し、異なるノードで動作できます。"
+  title: Qwen3.5-9B by Audio
+
+spec:
+  upgradeDescription: |
+    v1.0.8：SGLang 推論エンジンが root 権限なしで動作するようになりました。モデルファイルと設定は保持されます。更新後の初回起動時は、コンパイルキャッシュの再構築に時間がかかる場合があります。
+
+    v1.0.7：初期化処理を一般ユーザーで実行するようにしました。root による権限修正ステップを削除し、実行状態の移行はユーザー 1000 で行います。既存のモデル、設定、共有モデルキャッシュは保持されます。
+  fullDescription: |
+    **モデル概要**
+    Qwen3.5-9B は Qwen シリーズ（Alibaba）の密なビジョン・ランゲージモデルです。コンパクトな 9B フットプリントで thinking、ツール呼び出し、ビジョンをサポートします。このアプリは `cyankiwi/Qwen3.5-9B-AWQ-4bit` の `AWQ-4bit` 量子化重みを SGLang 経由で提供します。
+
+    リソース要件を抑えつつ有能なマルチモーダルモデルが必要なときの実用的な選択肢です。Qwen3.5 モデルはチャットとエージェントのワークフロー向けに thinking、tools、ビジョンをサポートします。
+
+    **プリセット構成**
+    - モデル: `cyankiwi/Qwen3.5-9B-AWQ-4bit`
+    - 能力: thinking, tools, vision
+    - エンジン引数: `--context-length 65536 --mem-fraction-static 0.8 --chunked-prefill-size 2048 --reasoning-parser qwen3 --tool-call-parser qwen3_coder --kv-cache-dtype fp8_e4m3`
+    - 必要 GPU メモリ: `15Gi (15360Mi)`
+    - SGLang はプレフィックスキャッシュと構造化出力（JSON、ツール呼び出し、エージェント）に優れ、プレフィックスキャッシュはデフォルトで有効です。
+
+    **アクセラレータモード**
+    | モード         | デバイス          | 詳細                                                                 |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia` | GPU (CUDA) | GPU メモリ `15360Mi`；静的プールの上限は 80% および 12Gi |
+    | `nvidia` | GPU (CUDA) | GPU メモリ `15360Mi`；静的プールの上限は 80% および 12Gi |
+
+    **動作の仕組み**
+    まず Model Console がモデルをダウンロードして準備し、準備ができたら SGLang がサービングを開始します。この 2 つは別々の Deployment で動作しますが、App Common ストレージ経由で HF キャッシュと実行状態を共有します。
+
+    **スタック**
+    - **SGLang**（ポート 30000）: モデルを実行し API リクエストを処理
+    - **Model Console**（ポート 8090）: モデルをダウンロードし進捗を表示し、OpenAI API を提供、SGLang へプロキシ
+
+    **モデルストレージ**
+    すべてのモデルファイルは `appCommon/huggingface` の共有フォルダに保存され、`/cache/hf/hub` としてマウントされます。同様のアプリはすべてこの場所をモデルに使用します。

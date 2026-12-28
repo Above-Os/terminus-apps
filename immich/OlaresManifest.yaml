@@ -1,15 +1,25 @@
-olaresManifest.version: '0.11.0'
+olaresManifest.version: '0.12.0'
 olaresManifest.type: app
+apiVersion: 'v3'
+
+workloadReplicas:
+  immich-machine-learning: 1
+  immich-redis: 1
+  immich: 1
 metadata:
   name: immich
   icon: https://app.cdn.olares.com/appstore/immich/icon.png
   description: High performance self-hosted photo and video management solution.
   appid: immich
   title: Immich
-  version: '1.0.26'
+  version: '1.0.43'
   categories:
   - Lifestyle
-  - Entertainment
+  - homelab
+  tags:
+  - lifestyle
+  - photos
+
 entrances:
 - name: immich
   host: immich-svc
@@ -19,7 +29,8 @@ entrances:
   authLevel: internal
   openMethod: window
 spec:
-  versionName: '2.7.5'
+  runAsUser: true
+  versionName: '3.4.3'
   featuredImage: https://app.cdn.olares.com/appstore/immich/01.png
   promoteImage:
   - https://app.cdn.olares.com/appstore/immich/01.png
@@ -49,40 +60,14 @@ spec:
 
     **Reverse Geocoding**
     Wondering where a particular photo was taken? Immich adds location information to your media.
-    
-  upgradeDescription: |
-    Upgrade app version from v2.6.2 to v2.7.5
-    
-    Welcome to Immich v2.7.5. This upgrade covers the v2.7.x release series, including enhancements to the asset viewer, security improvements, deduplication improvements, and numerous bug fixes.
-    
-    Highlights (v2.7.0):
-    
-    Remove from Album (Asset Viewer):
-    A new "Remove from album" action is available in the asset viewer for both album and asset owners.
-    
-    Editor Shortcuts:
-    Press 'e' to open the editor, '[' or ']' to rotate +/- 90 degrees, and 'ENTER' to save and close.
-    
-    Create Face On-the-Fly:
-    You can now create a new face/person directly from the face tagging editor interface.
-    
-    Deduplication Improvements:
-    The server now automatically suggests which asset to keep based on image size and EXIF data, and synchronizes metadata including albums, favorites, rating, description, visibility, location, and tags.
-    
-    Helmet Configuration (CSP):
-    You can now opt in to a Content Security Policy by setting IMMICH_HELMET_FILE=true. Custom policies are also supported via a configuration file path.
-    
-    Version Check Infrastructure:
-    Version checks now use version.immich.cloud instead of github.com for improved privacy.
-    
-    Notable Bug Fixes
-    - Live photo and video download in Safari now works correctly.
-    - Escape HTML in Panorama Photo Viewer (XSS fix).
-    - Rate limit and deduplication added to version check.
-    - Image rendering fixes on mobile app.
-    - People search fixed for 3 or less characters.
 
-    Full release notes: https://github.com/immich-app/immich/releases/tag/v2.7.5
+  upgradeDescription: |
+    Requires Olares 1.12.7 or later.
+
+    Upgrade Immich from v3.4.2 to v3.4.3. This security release fixes a critical vulnerability that allowed remote code execution through ExifTool when uploading files. Upgrade as soon as possible. It also fixes the Prometheus metrics listener.
+    https://github.com/immich-app/immich/releases/tag/v3.4.3
+
+    Olares prepares the storage directories. Local storage retains the server’s original user so existing libraries remain writable. NAS storage continues to use UID 1000. Face recognition, smart search, and text recognition models are downloaded again once after the upgrade, which requires an internet connection. The previous model cache is no longer used and is kept in place. To free up space, delete Data > immich > machine-learning in Files.
 
   developer: immich-app
   website: https://immich.app
@@ -91,6 +76,11 @@ spec:
   locale:
   - en-US
   - zh-CN
+  - de-DE
+  - es-ES
+  - it-IT
+  - fr-FR
+  - ja-JP
   doc: https://immich.app/docs/overview/introduction
   license:
   - text: AGPL-3.0
@@ -101,13 +91,14 @@ spec:
   - amd64
   - arm64
   requiredCpu: 600m
-  limitedMemory: 6500Mi
+  limitedMemory: 8548Mi
   limitedCpu: 5500m
 permission:
   appData: true
   appCache: true
   userData:
   - Home
+  externalData: true
 middleware:
   postgres:
     username: immich
@@ -126,18 +117,25 @@ middleware:
   redis:
     namespace: db0
 options:
+  mobileSupported: true
   apiTimeout: 0
   dependencies:
   - name: olares
-    version: '>=1.12.2-0'
+    version: '>=1.12.7-0'
     type: system
   oidc:
-    enabled: true
+    enabled: false
     redirectUri: /auth/login
     entranceName: immich
 envs:
-  - envName: HF_ENDPOINT
-    required: true
-    applyOnChange: true
-    valueFrom:
-      envName: OLARES_USER_HUGGINGFACE_SERVICE
+- envName: HF_ENDPOINT
+  required: true
+  applyOnChange: true
+  valueFrom:
+    envName: OLARES_USER_HUGGINGFACE_SERVICE
+- envName: UPLOAD_LOCATION
+  type: string
+  required: false
+  editable: true
+  applyOnChange: true
+  description: 'Leave empty to use default local storage. To store uploads on NAS, mount it in Olares Files first and enter a dedicated folder, for example /external_storage/my-nas/immich. Clearing or changing this value does not move files. Before switching, stop Immich, back up the database and media, and migrate the complete media folder to the selected destination.'
