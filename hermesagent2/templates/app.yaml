@@ -497,6 +497,36 @@ spec:
           mv /trust/.client-pub.tmp /trust/client.pub
           test ! -L /trust/host.pub
           awk '$1=="ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ && NF<=3 {print "[sandbox]:2222", $1, $2; ok++} END {if (ok!=1 || NR!=1) exit 1}' /trust/host.pub > /remote/known_hosts
+          # Agent file tools use the SSH cwd rather than the Webapp session cwd.
+          # Install only for imported uploads. Never replace a user's own path.
+          if { test -f /state/live/.offline-id && test -d /state/live/attachments; } ||
+             test -f /state/rolled-back/.offline-id; then
+            # The sandbox may still be loading the SSH public key during startup.
+            for attempt in 1 2 3 4 5; do
+              if timeout 12 ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+                -o UserKnownHostsFile=/remote/known_hosts -o ConnectTimeout=4 \
+                -i /remote/id -p 2222 sandbox@sandbox 'sh -es' <<'SH'; then
+          cd /home/sandbox
+          test ! -L workspace
+          cd workspace
+          target=/opt/data/live/attachments
+          if test -d "$target"; then
+            if ! test -e attachments && ! test -L attachments; then
+              ln -sT "$target" attachments
+            fi
+          elif test -L attachments && test "$(readlink attachments)" = "$target"; then
+            unlink attachments
+          fi
+          SH
+                break
+              fi
+              if test "$attempt" = 5; then
+                echo "Legacy attachment link unavailable. Check SSH and restart Hermes." >&2
+              else
+                sleep 2
+              fi
+            done
+          fi
         volumeMounts:
         - {name: state, mountPath: /state}
         - {name: trust, mountPath: /trust}

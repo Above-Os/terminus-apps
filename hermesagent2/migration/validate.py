@@ -1402,6 +1402,22 @@ def hide_import():
         shutil.rmtree(dest)
 
 
+def link_chat_attachments(view):
+    # Old @file:attachments/... chips resolve against the migrated session cwd.
+    # Keep the real workspace, chat history and attachment bytes untouched.
+    uploads = view / "attachments"
+    if uploads.is_symlink() or not uploads.is_dir():
+        return
+    workspace = view / "workspace"
+    if workspace.is_symlink():
+        raise ValueError("unsafe workspace in file view")
+    workspace.mkdir(exist_ok=True)
+    workspace.chmod(0o755)
+    link = workspace / "attachments"
+    if not link.exists() and not link.is_symlink():
+        link.symlink_to("../attachments")
+
+
 def project_files(code):
     if not re.fullmatch("[0-9a-f]{64}", code):
         raise ValueError("invalid import id")
@@ -1410,6 +1426,8 @@ def project_files(code):
         raise ValueError("unsafe file view")
     if dest.is_dir() and (dest / ".id").is_file() and not (dest / ".id").is_symlink():
         if (dest / ".id").read_text() == code:
+            # Upgrade a 1.0.6 snapshot in place, without replaying the import.
+            link_chat_attachments(dest)
             return
     for old in VIEW.glob(".partial-*"):
         if old.is_dir() and not old.is_symlink():
@@ -1448,6 +1466,7 @@ def project_files(code):
         for path in stage.rglob("*"):
             if path.is_dir():
                 path.chmod(0o755)
+        link_chat_attachments(stage)
         (stage / ".id").write_text(code)
         stage.chmod(0o755)
         # A previous chart recorded absolute /opt/data/... paths in history.
