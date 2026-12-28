@@ -1,0 +1,28 @@
+{{- if not .Values.fleet.databaseSecret }}
+{{- $pg := .Values.postgres | default dict }}
+{{- $url := "" }}
+{{- /* The platform renders once before provisioning middleware. An empty URL fails preflight. */}}
+{{- if or (omit $pg "databases") $pg.databases }}
+{{- $host := required "postgres.host required" $pg.host }}
+{{- $port := required "postgres.port required" $pg.port }}
+{{- if not (and (regexMatch "^[A-Za-z0-9.-]+$" $host) (regexMatch "^[0-9]+$" (toString $port)) (gt (int $port) 0) (lt (int $port) 65536)) }}
+{{- fail "invalid postgres address" }}
+{{- end }}
+{{- $user := required "missing postgres user" $pg.username | urlquery | replace "+" "%20" }}
+{{- $pw := required "missing postgres password" $pg.password | urlquery | replace "+" "%20" }}
+{{- $db := required "missing fleet database" $pg.databases.fleet | urlquery | replace "+" "%20" }}
+{{- $ca := or .Values.fleet.postgresCA (ne .Values.fleet.postgresCAPem "") }}
+{{- $tls := "verify-full" }}
+{{- if $ca }}{{ $tls = "verify-full&sslrootcert=/run/ca/postgres-ca.pem" }}
+{{- /* Matches FLEET_DATABASE_PLATFORM in deployment.yaml. */}}
+{{- else if eq .Values.fleet.identity "olares" }}{{ $tls = "disable" }}{{ end }}
+{{- $url = printf "postgres://%s:%s@%s:%d/%s?sslmode=%s" $user $pw $host (int $port) $db $tls }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: fleet-database
+type: Opaque
+data:
+  DATABASE_URL: {{ $url | b64enc | quote }}
+{{- end }}

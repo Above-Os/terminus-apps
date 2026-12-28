@@ -72,6 +72,11 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if eq $gpuType "intel-gpu" }}
+      # Some B70 hosts expose the render node with GID 993 or 994.
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -90,14 +95,6 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
@@ -105,10 +102,21 @@ spec:
 {{- end }}
       containers:
         - name: {{ $cname }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/qwen3tts.sh"]
           env:
+            - name: USER
+              value: olares
+            - name: HOME
+              value: /tmp
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -164,6 +172,12 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+{{- if $isIntel }}
+            # Let Olares prepare the actual shared OpenVINO cache for UID 1000.
+            - name: hf-cache
+              subPath: ov-cache
+              mountPath: /cache/hf/hub/ov-cache
+{{- end }}
             - name: data
               mountPath: /tmp
             - name: run-state
@@ -173,10 +187,6 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}

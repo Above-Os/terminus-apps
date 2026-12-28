@@ -5,8 +5,6 @@
 # differs is who drives the CLI. There, a person types into a terminal entrance; here, agentd runs
 # it, records what it did, and answers a fleet.
 #
-#   - init-chmod-data (root): hostPath volumes land owned by root on first create, so the
-#     directories the non-root runtime writes to are made first and chowned.
 #   - init-install-codex (UID 1000): the official standalone installer into /opt/data/.local/bin,
 #     which is where AGENTD_AGENT_PATH points. Installed rather than baked so the CLI can be
 #     upgraded by a chart bump without rebuilding the daemon's image.
@@ -40,34 +38,11 @@ spec:
         fsGroup: 1000
 
       initContainers:
-        - name: init-chmod-data
-          image: "beclab/ubuntu:24.04"
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
-            runAsGroup: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              mkdir -p /opt/data/.local/bin /opt/data/.codex /opt/data/.agentd \
-                       /opt/data/.install-state /opt/data/workspace
-              chown -R 1000:1000 /opt/data
-              echo "[init-chmod-data] /opt/data owned by 1000:1000"
-          resources: {}
-          volumeMounts:
-            - mountPath: /opt/data
-              name: app-data-home
-
-        # The same installer the Codex app uses, for the same reason: it is the vendor's, it puts
-        # the whole standalone package in place rather than one binary, and a sentinel keyed to
-        # version and architecture keeps a restart from re-downloading it — or from reusing an
-        # amd64 binary on an arm64 node.
         - name: init-install-codex
           image: "{{ .Values.image }}"
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           securityContext:
+            runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
             allowPrivilegeEscalation: false
@@ -86,7 +61,7 @@ spec:
             - -c
             - |
               set -euo pipefail
-              mkdir -p "$HOME/.install-state" "$HOME/.local/bin" "$HOME/.codex"
+              mkdir -p "$HOME/.agentd" "$HOME/workspace" "$HOME/.install-state" "$HOME/.local/bin" "$HOME/.codex"
 
               ARCH="$(uname -m)"
               case "$ARCH" in
@@ -133,6 +108,7 @@ spec:
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           workingDir: /opt/data
           securityContext:
+            runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
             allowPrivilegeEscalation: false

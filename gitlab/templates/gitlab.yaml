@@ -37,8 +37,6 @@
 {{- if and .Values.runner .Values.runner.ciServerUrl -}}
 {{- $runnerCiServerUrl = .Values.runner.ciServerUrl -}}
 {{- end -}}
-{{- /* Per-install IngressClass: Namespace is the primary uniqueness boundary; Name included for Olares allowMultipleInstall lint. */ -}}
-{{- $ingressClassName := printf "gitlab-nginx-%s-%s" .Release.Namespace .Release.Name -}}
 {{- $workhorseTrusted := concat $trustedProxies (list "127.0.0.1/32") -}}
 {{- /* ApplicationSetting is database-backed. Apply this values-driven list after migrations. */ -}}
 {{- $outboundLocalRequestsWhitelist := list -}}
@@ -172,34 +170,6 @@ spec:
       release: gitlab
       component: app
 ---
-# Source: gitlab/charts/nginx-ingress/templates/controller-poddisruptionbudget.yaml
-# PDB is not supported for DaemonSets.
-# https://github.com/kubernetes/kubernetes/issues/108124
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress-controller
-  namespace: {{ .Release.Namespace }}
-spec:
-  selector:
-    matchLabels:
-      app: nginx-ingress
-      release: gitlab
-      component: "controller"
-  maxUnavailable: 1
----
 # Source: gitlab/charts/registry/templates/pdb.yaml
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -230,26 +200,6 @@ metadata:
     chart: gitlab-runner-0.86.0
     release: "gitlab"
     heritage: "Helm"
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-serviceaccount.yaml
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress
-  namespace: {{ .Release.Namespace }}
-automountServiceAccountToken: true
 ---
 # Source: gitlab/charts/postgresql/templates/serviceaccount.yaml
 apiVersion: v1
@@ -731,21 +681,6 @@ data:
   krb5.conf: |
     
 # Leave this here - This line denotes end of block to the parser.
----
-# Source: gitlab/charts/gitlab/charts/gitlab-shell/templates/nginx-tcp-configmap.yml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: gitlab-nginx-ingress-tcp
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: gitlab-shell
-    chart: gitlab-shell-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-data:
-  "22": "{{ .Release.Namespace }}/gitlab-gitlab-shell:22::"
 ---
 # Source: gitlab/charts/gitlab/charts/kas/templates/configmap.yaml
 apiVersion: v1
@@ -2432,75 +2367,6 @@ data:
     }
 # Blank line to signal end of Block
 ---
-# Source: gitlab/charts/nginx-ingress/templates/controller-configmap-addheaders.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress-custom-add-headers
-  namespace: {{ .Release.Namespace }}
-data: 
-  Referrer-Policy: strict-origin-when-cross-origin
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-configmap.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress-controller
-  namespace: {{ .Release.Namespace }}
-data:
-  worker-processes: "1"
-  add-headers: {{ .Release.Namespace }}/gitlab-nginx-ingress-custom-add-headers
-  # configuration-snippet is Critical-risk; without these, controller drops snippets (404 / wrong redirects).
-  allow-snippet-annotations: "true"
-  annotations-risk-level: Critical
-  annotation-value-word-blocklist: "load_module,lua_package,_by_lua,location,root,proxy_pass,serviceaccount,{,},',\""
-  # Pass client X-Forwarded-* through chain; GitLab trusted_proxies covers cluster CIDRs.
-  use-forwarded-headers: "true"
-  # Outer proxies (e.g. platform LB) may send RFC 7239 Forwarded with proto=http; Rack can prefer it over
-  # X-Forwarded-Proto and break Rails CSRF. Map per public Host and set via Ingress snippet (no quotes in annotations).
-  http-snippet: |
-    map $host $gitlab_force_forwarded {
-        {{ $gitlabDomain }} "proto=https;host={{ $gitlabDomain }}";
-        {{ $kasDomain }} "proto=https;host={{ $kasDomain }}";
-        default "";
-    }
-  hsts: "true"
-  hsts-include-subdomains: "false"
-  hsts-max-age: "63072000"
-  server-name-hash-bucket-size: "256"
-  server-tokens: "false"
-  ssl-ciphers: "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:!aNULL:!eNULL:!EXPORT:!DES:!MD5:!PSK:!RC4"
-  ssl-protocols: "TLSv1.3 TLSv1.2"
-  upstream-keepalive-connections: "100"
-  upstream-keepalive-requests: "1000"
-  upstream-keepalive-time: "30s"
-  upstream-keepalive-timeout: "5"
-  use-http2: "true"
----
 # Source: gitlab/charts/redis/templates/configmap.yaml
 apiVersion: v1
 kind: ConfigMap
@@ -2922,118 +2788,6 @@ spec:
       storage: "10Gi"
   selector:
 ---
-# Source: gitlab/charts/nginx-ingress/templates/clusterrole.yaml (namespaced Role; aligns with gitlab)
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-  name: gitlab-nginx-ingress-cluster
-  namespace: {{ .Release.Namespace }}
-rules:
-  - apiGroups:
-      - ""
-    resources:
-      - configmaps
-      - endpoints
-      - nodes
-      - pods
-      - secrets
-    verbs:
-      - list
-      - watch
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - list
-      - watch
-  - apiGroups:
-      - ""
-    resources:
-      - nodes
-    verbs:
-      - get
-  - apiGroups:
-      - ""
-    resources:
-      - services
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - ""
-    resources:
-      - events
-    verbs:
-      - create
-      - patch
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses/status
-    verbs:
-      - update
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingressclasses
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - discovery.k8s.io
-    resources:
-      - endpointslices
-    verbs:
-      - list
-      - watch
-      - get
----
-# Source: gitlab/charts/nginx-ingress/templates/clusterrolebinding.yaml (namespaced RoleBinding; aligns with gitlab)
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-  name: gitlab-nginx-ingress-cluster
-  namespace: {{ .Release.Namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: gitlab-nginx-ingress-cluster
-subjects:
-  - kind: ServiceAccount
-    name: gitlab-nginx-ingress
-    namespace: "{{ .Release.Namespace }}"
----
 # Source: gitlab/charts/gitlab-runner/templates/role.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: "Role"
@@ -3068,104 +2822,6 @@ rules:
   resources: ["events"]
   verbs: ["list"]
 ---
-# Source: gitlab/charts/nginx-ingress/templates/controller-role.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress
-  namespace: {{ .Release.Namespace }}
-rules:
-  - apiGroups:
-      - ""
-    resources:
-      - namespaces
-    verbs:
-      - get
-  - apiGroups:
-      - ""
-    resources:
-      - configmaps
-      - pods
-      - secrets
-      - endpoints
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - ""
-    resources:
-      - services
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-    verbs:
-      - get
-      - list
-      - watch
-  # Omit Ingress status permissions if `--update-status` is disabled.
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses/status
-    verbs:
-      - update
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingressclasses
-    verbs:
-      - get
-      - list
-      - watch
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    resourceNames:
-      - ingress-controller-leader
-    verbs:
-      - get
-      - update
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - create
-  - apiGroups:
-      - ""
-    resources:
-      - events
-    verbs:
-      - create
-      - patch
-  - apiGroups:
-      - discovery.k8s.io
-    resources:
-      - endpointslices
-    verbs:
-      - list
-      - watch
-      - get
----
 # Source: gitlab/charts/gitlab-runner/templates/role-binding.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: "RoleBinding"
@@ -3185,33 +2841,6 @@ subjects:
 - kind: ServiceAccount
   name: "gitlab-gitlab-runner"
   namespace: {{ .Release.Namespace }}
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-rolebinding.yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress
-  namespace: {{ .Release.Namespace }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: gitlab-nginx-ingress
-subjects:
-  - kind: ServiceAccount
-    name: gitlab-nginx-ingress
-    namespace: {{ .Release.Namespace }}
 ---
 # Source: gitlab/charts/gitlab/charts/gitaly/templates/service.yaml
 apiVersion: v1
@@ -3363,48 +2992,6 @@ spec:
       port: 9000
       targetPort: 9000
       protocol: TCP
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-service.yaml
-apiVersion: v1
-kind: Service
-metadata:
-  annotations:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-ingress-controller
-  namespace: {{ .Release.Namespace }}
-spec:
-  type: LoadBalancer
-  
-  externalTrafficPolicy: Local
-  ipFamilyPolicy: PreferDualStack
-  ports:
-    - name: http
-      port: 80
-      protocol: TCP
-      targetPort: http
-    - name: https
-      port: 443
-      protocol: TCP
-      targetPort: https
-    - name: gitlab-shell
-      port: 22
-      protocol: TCP
-      targetPort: gitlab-shell
-  selector:
-    app: nginx-ingress
-    release: gitlab
-    component: "controller"
 ---
 # Source: gitlab/charts/postgresql/templates/primary/svc-headless.yaml
 apiVersion: v1
@@ -4853,7 +4440,7 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gitlab-webservice-default
+  name: {{ .Release.Name }}
   namespace: {{ .Release.Namespace }}
   labels:
     app: webservice
@@ -4867,7 +4454,7 @@ metadata:
   annotations:
     
 spec:
-  replicas: {{ (index .Values.workloads "gitlab-webservice-default").replicaCount }}
+  replicas: {{ .Values.workloads.gitlab.replicaCount }}
   selector:
     matchLabels:
       app: webservice
@@ -5500,142 +5087,6 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-deployment.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: {{ .Release.Name }}
-  namespace: {{ .Release.Namespace }}
-  annotations:
-spec:
-  selector:
-    matchLabels:
-      app: nginx-ingress
-      release: gitlab
-      component: "controller"
-  replicas: {{ .Values.workloads.gitlab.replicaCount }}
-  revisionHistoryLimit: 10
-  minReadySeconds: 0
-  template:
-    metadata:
-      labels:
-        app: nginx-ingress
-        chart: nginx-ingress-4.14.3
-        release: gitlab
-        heritage: Helm
-        
-        helm.sh/chart: nginx-ingress-4.14.3
-        app.kubernetes.io/version: "1.14.3"
-        app.kubernetes.io/part-of: nginx-ingress
-        app.kubernetes.io/managed-by: Helm
-        component: "controller"
-        app.kubernetes.io/component: controller
-        
-    spec:
-      dnsPolicy: ClusterFirst
-      securityContext:
-        seccompProfile:
-          type: RuntimeDefault
-      containers:
-        - name: controller
-          image: beclab/gitlab-org-cloud-native-mirror-images-ingress-nginx-controller:sha256-82917be97c0939f6ada1717bb39aa7e66c229d6cfb10dcfc8f1bd42f9efe0f81
-          imagePullPolicy: IfNotPresent
-          lifecycle: 
-            preStop:
-              exec:
-                command:
-                - /wait-shutdown
-          args: 
-            - /nginx-ingress-controller
-            - --publish-service=$(POD_NAMESPACE)/gitlab-nginx-ingress-controller
-            - --election-id=ingress-controller-leader
-            - --controller-class=k8s.io/ingress-nginx
-            - --ingress-class={{ $ingressClassName }}
-            - --configmap=$(POD_NAMESPACE)/gitlab-nginx-ingress-controller
-            - --tcp-services-configmap={{ .Release.Namespace }}/gitlab-nginx-ingress-tcp
-            - --watch-namespace=$(POD_NAMESPACE)
-            - --enable-metrics=false
-          securityContext: 
-            runAsNonRoot: true
-            runAsUser: 101
-            runAsGroup: 82
-            allowPrivilegeEscalation: false
-            seccompProfile: 
-              type: RuntimeDefault
-            capabilities:
-              drop:
-              - ALL
-              add:
-              - NET_BIND_SERVICE
-            readOnlyRootFilesystem: false
-          env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            
-            - name: TZ
-              value: "UTC"
-            - name: LD_PRELOAD
-              value: /usr/local/lib/libmimalloc.so
-          livenessProbe: 
-            failureThreshold: 5
-            httpGet:
-              path: /healthz
-              port: 10254
-              scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 1
-          readinessProbe: 
-            failureThreshold: 3
-            httpGet:
-              path: /healthz
-              port: 10254
-              scheme: HTTP
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            successThreshold: 1
-            timeoutSeconds: 1
-          ports:
-            - name: http
-              containerPort: 80
-              protocol: TCP
-            - name: https
-              containerPort: 443
-              protocol: TCP
-            - name: gitlab-shell
-              containerPort: 22
-              protocol: TCP
-          resources: 
-            requests:
-              cpu: 100m
-              memory: 256Mi
-            limits:
-              cpu: 500m
-              memory: 512Mi
-      
-      serviceAccountName: gitlab-nginx-ingress
-      automountServiceAccountToken: true
-      terminationGracePeriodSeconds: 300
 ---
 # Source: gitlab/charts/registry/templates/deployment.yaml
 apiVersion: apps/v1
@@ -6500,7 +5951,7 @@ spec:
             storage: "8Gi"
 ---
 # Source: gitlab/charts/gitlab/charts/migrations/templates/job.yaml
-{{- if gt (int (index .Values.workloads "gitlab-webservice-default").replicaCount) 0 }}
+{{- if gt (int .Values.workloads.gitlab.replicaCount) 0 }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -6820,207 +6271,6 @@ spec:
           requests:
             cpu: 50m
 {{- end }}
----
-# Source: gitlab/charts/nginx-ingress/templates/controller-ingressclass.yaml
-apiVersion: networking.k8s.io/v1
-kind: IngressClass
-metadata:
-  labels:
-    app: nginx-ingress
-    chart: nginx-ingress-4.14.3
-    release: gitlab
-    heritage: Helm
-    
-    helm.sh/chart: nginx-ingress-4.14.3
-    app.kubernetes.io/version: "1.14.3"
-    app.kubernetes.io/part-of: nginx-ingress
-    app.kubernetes.io/managed-by: Helm
-    component: "controller"
-    app.kubernetes.io/component: controller
-  name: gitlab-nginx-{{ .Release.Namespace }}-{{ .Release.Name }}
-spec:
-  controller: k8s.io/ingress-nginx
----
-# Source: gitlab/charts/gitlab/charts/kas/templates/ingress.yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: gitlab-kas
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: kas
-    chart: kas-9.10.1
-    release: gitlab
-    heritage: Helm
-    
-  annotations:
-    kubernetes.io/ingress.class: {{ $ingressClassName | quote }}
-    kubernetes.io/ingress.provider: "nginx"
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/custom-http-errors: ""
-    # TLS often terminates at outer proxy; inner hop is HTTP — disable ssl-redirect loop and tell GitLab the client used HTTPS.
-    nginx.ingress.kubernetes.io/ssl-redirect: "false"
-    # Align Host with public name (Olares / in-cluster LB may send non-public Host); required for Rails CSRF after login.
-    nginx.ingress.kubernetes.io/upstream-vhost: {{ $kasDomain | quote }}
-    # No double-quotes in snippet: controller ConfigMap annotation-value-word-blocklist rejects ".
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      proxy_set_header Forwarded $gitlab_force_forwarded;
-      proxy_set_header X-Forwarded-Proto https;
-      proxy_set_header X-Forwarded-Ssl on;
-      proxy_set_header X-Forwarded-Port 443;
-      proxy_set_header X-Forwarded-Host {{ $kasDomain }};
-
-spec:
-  ingressClassName: {{ $ingressClassName }}
-  rules:
-    - host: {{ $kasDomain }}
-      http:
-        paths:
-          - path: "/k8s-proxy/"
-            pathType: Prefix
-            backend:
-              service:
-                name: gitlab-kas
-                port:
-                  number: 8154
-          - path: "/"
-            pathType: Prefix
-            backend:
-              service:
-                name: gitlab-kas
-                port:
-                  number: 8150
-  tls:
-    - hosts:
-      - {{ $kasDomain }}
-      secretName: gitlab-wildcard-tls
----
-# Source: gitlab/charts/gitlab/charts/webservice/templates/ingress.yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: gitlab-webservice-default
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: webservice
-    chart: webservice-9.10.1
-    release: gitlab
-    heritage: Helm
-    gitlab.com/webservice-name: default
-    
-  annotations:
-    kubernetes.io/ingress.class: {{ $ingressClassName | quote }}
-    kubernetes.io/ingress.provider: "nginx"
-    
-    nginx.ingress.kubernetes.io/proxy-body-size: "512m"
-    nginx.ingress.kubernetes.io/proxy-connect-timeout: "15"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
-    nginx.ingress.kubernetes.io/service-upstream: "true"
-    nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
-    # TLS often terminates at outer proxy; inner hop is HTTP — avoid 308 redirect loops and fix Rails host/scheme (example.org / force_ssl).
-    nginx.ingress.kubernetes.io/ssl-redirect: "false"
-    # Align Host with public GitLab FQDN so CSRF/session match browser URL (fixes 422 after sign-in behind platform proxy).
-    nginx.ingress.kubernetes.io/upstream-vhost: {{ $gitlabDomain | quote }}
-    # No double-quotes in snippet: controller ConfigMap annotation-value-word-blocklist rejects ".
-    nginx.ingress.kubernetes.io/configuration-snippet: |
-      proxy_set_header Forwarded $gitlab_force_forwarded;
-      proxy_set_header X-Forwarded-Proto https;
-      proxy_set_header X-Forwarded-Ssl on;
-      proxy_set_header X-Forwarded-Port 443;
-      proxy_set_header X-Forwarded-Host {{ $gitlabDomain }};
-spec:
-  ingressClassName: {{ $ingressClassName }}
-  rules:
-    - host: {{ $gitlabDomain }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: gitlab-webservice-default
-                port:
-                  number: 8181
-  tls:
-    - hosts:
-      - {{ $gitlabDomain }}
-      secretName: gitlab-wildcard-tls
----
-# Source: gitlab/charts/minio/templates/ingress.yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: gitlab-minio
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: minio
-    chart: minio-0.4.3
-    release: gitlab
-    heritage: Helm
-    
-  annotations:
-    kubernetes.io/ingress.class: {{ $ingressClassName | quote }}
-    kubernetes.io/ingress.provider: "nginx"
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "900"
-    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    
-spec:
-  ingressClassName: {{ $ingressClassName }}
-  rules:
-    - host: {{ $minioDomain }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: gitlab-minio-svc
-                port:
-                  number: 9000
-  tls:
-    - hosts:
-      - {{ $minioDomain }}
-      secretName: gitlab-wildcard-tls
----
-# Source: gitlab/charts/registry/templates/ingress.yaml
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: gitlab-registry
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app: registry
-    chart: registry-0.7.0
-    release: gitlab
-    heritage: Helm
-    
-  annotations:
-    kubernetes.io/ingress.class: {{ $ingressClassName | quote }}
-    kubernetes.io/ingress.provider: "nginx"
-    nginx.ingress.kubernetes.io/proxy-body-size: "0"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "900"
-    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    
-spec:
-  ingressClassName: {{ $ingressClassName }}
-  rules:
-    - host: {{ $registryDomain }}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: gitlab-registry
-                port:
-                  number: 5000
-  tls:
-    - hosts:
-      - {{ $registryDomain }}
-      secretName: gitlab-wildcard-tls
 ---
 # Source: gitlab/templates/shared-secrets/rbac-config.yaml
 apiVersion: v1
@@ -7668,3 +6918,116 @@ spec:
         secret:
           secretName: "gitlab-postgresql-password"
           optional: true
+---
+# Charts up to 1.0.26 named the NGINX Ingress controller Deployment {{ .Release.Name }}; that name now belongs to
+# webservice. Deployment selectors are immutable, so the old controller must be deleted before Helm applies the new one.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitlab-nginx-cleanup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gitlab
+    release: gitlab
+    heritage: Helm
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-13"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gitlab-nginx-cleanup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gitlab
+    release: gitlab
+    heritage: Helm
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-13"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+rules:
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  resourceNames: [{{ .Release.Name | quote }}]
+  verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gitlab-nginx-cleanup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gitlab
+    release: gitlab
+    heritage: Helm
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-13"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gitlab-nginx-cleanup
+subjects:
+  - kind: ServiceAccount
+    name: gitlab-nginx-cleanup
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gitlab-nginx-cleanup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gitlab
+    release: gitlab
+    heritage: Helm
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-12"
+    "helm.sh/hook-delete-policy": hook-succeeded,before-hook-creation
+spec:
+  ttlSecondsAfterFinished: 100
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: gitlab
+        release: gitlab
+        heritage: Helm
+        gateway.olares.io/shared-caller-outbound: "false"
+      annotations:
+        # One-shot hook Jobs must not receive persistent mesh sidecars.
+        linkerd.io/inject: disabled
+    spec:
+      securityContext:
+        runAsUser: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: gitlab-nginx-cleanup
+      restartPolicy: Never
+      containers:
+        - name: kubectl
+          image: beclab/gitlab-org-build-cng-kubectl:v18.10.1
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              app=$(kubectl --namespace={{ .Release.Namespace }} get deployment {{ .Release.Name | quote }} \
+                --ignore-not-found -o jsonpath='{.spec.selector.matchLabels.app}')
+              if [ "$app" = "nginx-ingress" ]; then
+                kubectl --namespace={{ .Release.Namespace }} delete deployment {{ .Release.Name | quote }} --wait=true
+              fi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            runAsNonRoot: true
+          resources:
+            requests:
+              cpu: 50m
