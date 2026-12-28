@@ -1415,6 +1415,37 @@ def ready(home):
                 raise
 
 
+def prepare_workspace():
+    # OpenClaw seeds SSH once per scope. A destination that has already chatted
+    # has a populated scope. Keep that scope intact for rollback.
+    code = details["id"]
+    if not re.fullmatch("[0-9a-f]{64}", code):
+        raise ValueError("invalid import id")
+    config = live / "openclaw.json"
+    cfg = read_json(config)
+    sandbox = cfg["agents"]["defaults"]["sandbox"]
+    if sandbox.get("backend") == "ssh":
+        sandbox["ssh"]["workspaceRoot"] = "/home/sandbox/import-" + code[:20]
+        put(config, cfg)
+
+    # History resolves media://inbound/<id> inside the private state directory.
+    # The SSH read tool can only see the workspace. Keep independent copies.
+    workspace = live / "workspace"
+    uploads = workspace / "olares-inbound-transfer"
+    if not uploads.is_dir():
+        return
+    media = live / "media"
+    if uploads.is_symlink() or media.is_symlink():
+        raise ValueError("unsafe inbound directory")
+    media.mkdir(exist_ok=True)
+    inbound = media / "inbound"
+    uploads.rename(inbound)
+    target = workspace / "imported-attachments"
+    if target.exists() or target.is_symlink():
+        target = workspace / ("imported-attachments-" + code[:20])
+    shutil.copytree(inbound, target)
+
+
 def check():
     if not (live / "state/openclaw.sqlite").is_file():
         print("Initializing clean global store", flush=True)
@@ -1429,6 +1460,7 @@ def check():
             (temp / "client").rename(live / "client")
             (temp / "state").rename(live / "state")
     restore_assets(live, details)
+    prepare_workspace()
     print("Opening migrated history", flush=True)
     if ready(live) is False:
         defer_discord(live, details)
