@@ -33,30 +33,53 @@ spec:
           args:
             - |
               set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
+              # Work on a private copy. Old user directories can be readable by
+              # www-data but unwritable by UID 1000 even with the same group.
+              cd /new-data
+              test ! -L current
+              if [ -f current/.uid1000-ready ]; then exit 0; fi
+              # Kubelet can pre-create the two subPath mount points.
+              if [ -e current ]; then
+                test -d current
+                unexpected=$(find current -mindepth 1 ! -path current/data ! -path current/extensions -print -quit)
+                test -z "$unexpected"
+                for dir in current/data current/extensions; do
+                  test ! -L "$dir"
+                  if [ -e "$dir" ]; then test -d "$dir"; fi
+                done
+                # The parent belongs to this UID but the placeholders can be root-owned.
+                empty=$(mktemp -d .mounts.XXXXXX)
+                rmdir "$empty"
+                mv current "$empty"
               fi
-
-              # Olares pre-creates empty mount points. They are not application data.
-              if [ ! -f "$DEST/.copying-appcache" ]; then
-                existing=$(find "$DEST" -mindepth 1 ! -path "$DEST/data" ! -path "$DEST/extensions" -print -quit)
-                if [ -n "$existing" ]; then
-                  echo "existing data" > "$MARKER"
-                  exit 0
+              SOURCE=/new-data
+              if [ ! -f .migration_from_appcache_done ] && [ ! -f data/config.php ]; then
+                existing=
+                for dir in data extensions; do
+                  test ! -L "$dir"
+                  if [ -d "$dir" ]; then existing="$existing$(find "$dir" -mindepth 1 -print -quit)"; fi
+                done
+                if [ -z "$existing" ] || [ -f .copying-appcache ]; then SOURCE=/old-data; fi
+              fi
+              umask 027
+              stage=$(mktemp -d .uid1000.XXXXXX)
+              trap 'rm -rf "$stage"' EXIT
+              for dir in data extensions; do
+                mkdir "$stage/$dir"
+                src="$SOURCE/$dir"
+                test ! -L "$src"
+                if [ -d "$src" ]; then
+                  link=$(find "$src" -type l -print -quit)
+                  if [ -n "$link" ]; then echo "Unexpected symlink in $dir" >&2; exit 1; fi
+                  cp -R "$src"/. "$stage/$dir/"
+                elif [ -e "$src" ]; then
+                  echo "Expected directory: $src" >&2
+                  exit 1
                 fi
-                touch "$DEST/.copying-appcache"
-              fi
-              # A failed copy must not make a partial migration look complete.
-              if [ -n "$(find "$SOURCE" -mindepth 1 -print -quit)" ]; then
-                cp -R "$SOURCE"/. "$DEST"/
-              fi
-              echo "complete" > "$MARKER"
-              rm -f "$DEST/.copying-appcache"
+              done
+              touch "$stage/.uid1000-ready"
+              mv "$stage" current
+              trap - EXIT
           volumeMounts:
             - name: freshrss-data-legacy
               mountPath: /old-data
@@ -97,7 +120,7 @@ spec:
           volumeMounts:
             - name: freshrss-data
               mountPath: /data
-              subPath: data
+              subPath: current/data
             - name: freshrss-config
               mountPath: /data/config.custom.php
               subPath: config.custom.php
@@ -174,10 +197,10 @@ spec:
           volumeMounts:
             - name: freshrss-data
               mountPath: /var/www/FreshRSS/data
-              subPath: data
+              subPath: current/data
             - name: freshrss-data
               mountPath: /var/www/FreshRSS/extensions
-              subPath: extensions
+              subPath: current/extensions
             - name: freshrss-config
               mountPath: /var/www/FreshRSS/data/config.custom.php
               subPath: config.custom.php
