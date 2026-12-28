@@ -1,7 +1,20 @@
-﻿apiVersion: apps/v1
+{{- /* Keep existing queues on upgrade. A reinstall gets a new database and must not reuse cached API keys. */ -}}
+{{- $redisDir := "redis" -}}
+{{- if .Release.IsInstall -}}
+  {{- $redisDir = printf "redis-%s" (randAlphaNum 16 | lower) -}}
+{{- else -}}
+  {{- $existing := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-redis" .Release.Name) -}}
+  {{- if $existing -}}
+    {{- $redisDir = (index ($existing.metadata.annotations | default dict) "langfuse.io/redis-dir") | default "redis" -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^redis(-[a-z0-9]{16})?$" $redisDir) }}{{ fail "Invalid Langfuse Redis directory" }}{{ end }}
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-redis
+  annotations:
+    langfuse.io/redis-dir: {{ $redisDir | quote }}
   namespace: {{ .Release.Namespace }}
   labels:
     app: redis
@@ -60,11 +73,11 @@ spec:
           hostPath:
             {{- if .Values.sysVersion }}
               {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/data/redis"
+            path: "{{ .Values.userspace.appData }}/data/{{ $redisDir }}"
               {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/redis"
+            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/{{ $redisDir }}"
               {{- end }}
             {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/redis"
+            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/{{ $redisDir }}"
             {{- end }}
             type: DirectoryOrCreate
