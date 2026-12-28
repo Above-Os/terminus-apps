@@ -51,19 +51,40 @@ spec:
               test -s "$cfg"
               # Reuse existing OpenSSH host keys when switching to the built-in server.
               # FileOrCreate supplies empty placeholders on a new installation.
+              if [ ! -r /data/ssh ] || [ ! -x /data/ssh ]; then
+                echo "Cannot access SSH host keys. Check Olares userspace permissions before starting." >&2
+                exit 1
+              fi
               keys=
               for type in ed25519 ecdsa rsa; do
                 key=/data/ssh/ssh_host_${type}_key
+                if [ ! -f "$key" ] || [ ! -r "$key" ]; then
+                  echo "Missing or unreadable SSH host key mount: $key" >&2
+                  exit 1
+                fi
                 if [ -s "$key" ]; then
-                  test -r "$key"
-                  keys=${keys:+$keys,}$key
+                  if [ ! -r /data/ssh ] || [ ! -x /data/ssh ]; then
+                echo "Cannot access SSH host keys. Check Olares userspace permissions before starting." >&2
+                exit 1
+              fi
+              keys=${keys:+$keys,}$key
                 fi
               done
               if [ -n "$keys" ]; then
                 export GITEA__server__SSH_SERVER_HOST_KEYS="$keys"
               fi
               environment-to-ini --config "$cfg"
-              exec gitea web --config "$cfg"
+              # PID 1 must reap orphaned SSH and Git subprocesses. Supervise
+              # only Gitea, without the image's root setup or OpenSSH service.
+              services=$(mktemp -d /tmp/gitea-s6.XXXXXX)
+              mkdir "$services/web"
+              cat > "$services/web/run" <<'EOF'
+              #!/bin/sh
+              cd /app/gitea || exit 1
+              exec gitea web --config /data/gitea/conf/app.ini
+              EOF
+              chmod 700 "$services/web/run"
+              exec s6-svscan "$services"
           ports:
             - containerPort: 3000
             - containerPort: 2222
