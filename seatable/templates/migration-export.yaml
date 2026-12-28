@@ -1,0 +1,143 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: seatable-migration-export
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1200
+  template:
+    metadata:
+      labels:
+        gateway.olares.io/shared-caller-outbound: "false"
+      annotations:
+        linkerd.io/inject: disabled
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: export-bases
+          image: docker.io/seatable/seatable-enterprise:6.2.13
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          envFrom:
+            - configMapRef:
+                name: seatable-config
+            - secretRef:
+                name: seatable-secrets
+          command: ["python3","-u","-c"]
+          args:
+            - |
+              import hashlib, http.client, json, os, shutil, urllib.parse, uuid, zipfile
+              from pathlib import Path
+
+              os.umask(0o077)
+              root = Path("/transfer")
+              if (root / "restored").exists() or (root / "restoring").exists():
+                  print("Already initialized")
+                  raise SystemExit
+              if not Path("/previous-config/current_version.txt").is_file():
+                  print(
+                      "No legacy configuration. Database initialization will verify the storage path."
+                  )
+                  raise SystemExit
+              headers = {"Host": os.environ["SEATABLE_SERVER_HOSTNAME"], "X-Forwarded-Proto": "https"}
+
+
+              def request(method, path, data=None):
+                  conn = http.client.HTTPConnection("seatable", 80, timeout=240)
+                  conn.request(method, path, data, headers)
+                  res = conn.getresponse()
+                  if res.status != 200:
+                      raise RuntimeError("Legacy API returned HTTP %d" % res.status)
+                  return res
+
+
+              headers["Content-Type"] = "application/x-www-form-urlencoded"
+              form = urllib.parse.urlencode(
+                  {
+                      "username": os.environ["SEATABLE_ADMIN_EMAIL"],
+                      "password": os.environ["SEATABLE_ADMIN_PASSWORD"],
+                  }
+              )
+              headers["Authorization"] = (
+                  "Token " + json.load(request("POST", "/api2/auth-token/", form))["token"]
+              )
+              del headers["Content-Type"]
+
+
+              def snapshot():
+                  result = {}
+                  page = 1
+                  while True:
+                      batch = json.load(
+                          request("GET", "/api/v2.1/admin/dtables/?page=%d&per_page=8" % page)
+                      )
+                      info = batch["page_info"]
+                      if int(info["current_page"]) != page:
+                          raise RuntimeError("Unexpected page")
+                      for item in batch["dtables"]:
+                          if item.get("is_encrypted"):
+                              raise RuntimeError("Encrypted base requires manual migration")
+                          uid = str(uuid.UUID(item["uuid"]))
+                          if uid in result:
+                              raise RuntimeError("Duplicate base during pagination")
+                          result[uid] = [
+                              int(item["workspace_id"]),
+                              item["name"],
+                              item.get("updated_at"),
+                          ]
+                      if not info["has_next_page"]:
+                          return result
+                      page += 1
+
+
+              before = snapshot()
+              manifest = {}
+              for uid, meta in before.items():
+                  partial = root / "export.tmp"
+                  with request(
+                      "GET", "/api/v2.1/admin/dtables/%s/synchronous-export/export-dtable/" % uid
+                  ) as res:
+                      with partial.open("wb") as out:
+                          shutil.copyfileobj(res, out, 1024 * 1024)
+                  with zipfile.ZipFile(partial) as archive:
+                      archive.getinfo("content.json")
+                      if archive.testzip():
+                          raise RuntimeError("Corrupt archive")
+                  with partial.open("rb") as f:
+                      manifest[uid] = meta[:2] + [hashlib.file_digest(f, "sha256").hexdigest()]
+                  partial.replace(root / (uid + ".dtable"))
+              if before != snapshot():
+                  raise RuntimeError(
+                      "Base list or modification time changed during export. Stop writes and retry."
+                  )
+              tmp = root / "inventory.tmp"
+              tmp.write_text(json.dumps({"bases": manifest}))
+              tmp.replace(root / "inventory.json")
+              print("Exported", len(manifest), "bases")
+
+          volumeMounts:
+            - name: previous-config
+              mountPath: /previous-config
+              readOnly: true
+            - name: transfer
+              mountPath: /transfer
+      volumes:
+        - name: previous-config
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/opt/seatable/seatable-data/seatable/conf'
+        - name: transfer
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/seatable-migration-v1'

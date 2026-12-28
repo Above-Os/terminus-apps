@@ -23,41 +23,238 @@ spec:
     spec:
       initContainers:
         - name: init-db-check
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - -c
             - until nc -z seatable-mysql 3306; do echo Waiting for MariaDB...; sleep 2; done;
         - name: init-redis-check
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - -c
             - until nc -z redis 6379; do echo "Waiting for Redis..."; sleep 2; done;
+        - name: prepare-runtime
+          image: "docker.io/seatable/seatable-enterprise:7.0.17"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
+          command: ["bash", "-ec"]
+          args:
+            - |
+              mkdir -p /shared/{nginx-logs,ssl} /shared/seatable/{ccnet,conf,db-data,logs,pids,seafile-data,seahub-data,storage-data}
+              mkdir -p /stage/{home,run,templates,media,scripts}
+              if [ -f /transfer/inventory.json ] && [ ! -f /transfer/restored ] && [ ! -s /shared/seatable/conf/current_version.txt ]; then
+                test -s /legacy-conf/current_version.txt
+                cp -R /legacy-conf/. /shared/seatable/conf/
+              fi
+              settings=/shared/seatable/conf/dtable_web_settings.py
+              if ! grep -qF '# Olares workflow switch' "$settings" 2>/dev/null; then
+                printf '%s\n' '' '# Olares workflow switch' 'import os as _olares_os' 'ENABLE_WORKFLOW = _olares_os.getenv("ENABLE_WORKFLOW", "false").lower() == "true"' >> "$settings"
+              fi
+              cp -R /templates/. /stage/templates/
+              cp -R /opt/seatable/seatable-server-latest/dtable-web/media/. /stage/media/
+              # The image assumes the MariaDB bootstrap account matches the OS user.
+              sed -i 's/mysql -h[$]SEATABLE_MYSQL_DB_HOST/mysql -uroot -h$SEATABLE_MYSQL_DB_HOST/g' /stage/templates/init_sql.py
+              sed -i 's|export HOME=/root|export HOME=/tmp/seat-home|' /stage/templates/{seatable,monitor}.sh
+              sed -i '/^# update truststore/,/^# auto start/d' /stage/templates/enterpoint.sh
+              sed -i -E 's/(create [0-9]+) [^ ]+ [^ ]+/\1/' /stage/templates/logrotate-conf/seatable*
+              cp /stage/templates/seatable.sh /stage/scripts/
+              sed -e 's|error_log off;|error_log stderr;|' -e '/^user /d' -e '/^http {/a\    client_body_temp_path /tmp/client; proxy_temp_path /tmp/proxy; fastcgi_temp_path /tmp/fastcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi;' /etc/nginx/nginx.conf > /stage/nginx.conf
+          volumeMounts:
+            - name: seatable-data
+              mountPath: /shared
+            - name: seatable-dir
+              mountPath: /shared/seatable
+            - name: transfer
+              mountPath: /transfer
+            - name: legacy-conf
+              mountPath: /legacy-conf
+              readOnly: true
+            - name: runtime
+              mountPath: /stage
         - name: copy-license-if-absent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - -c
             - |
+              set -e
               mkdir -p /shared/seatable
               if [ ! -f /shared/seatable/seatable-license.txt ]; then
                 cp /config-default/seatable-license.txt /shared/seatable/seatable-license.txt
               fi
+              cp /shared/seatable/seatable-license.txt /stage/license.txt
           volumeMounts:
+            - name: runtime
+              mountPath: /stage
             - name: seatable-data
               mountPath: /shared
+            - name: seatable-dir
+              mountPath: /shared/seatable
             - name: seatable-license-cm
               mountPath: /config-default
               readOnly: true
       containers:
         - name: seatable
-          image: "docker.io/seatable/seatable-enterprise:6.2.13"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
+          image: "docker.io/seatable/seatable-enterprise:7.0.17"
+          command: ["bash", "-ec"]
+          args:
+            - |
+              export HOME=/tmp/seat-home
+              mkdir -p "$HOME"
+              /usr/sbin/nginx -e stderr -c /tmp/seat-nginx.conf &
+              (while sleep 86400; do logrotate -s /tmp/seat-rotation /templates/logrotate-conf/seatable{,-nginx} || true; done) &
+              /templates/seatable.sh python-env - > /tmp/transfer.log 2>&1 <<'RESTOREPY' &
+              import sys, os, django, json
+
+              sys.path.insert(0, "/opt/seatable/seatable-server-latest/dtable-web")
+              os.environ["DJANGO_SETTINGS_MODULE"] = "seahub.settings"
+              django.setup()
+              from seahub.dtable.models import Workspaces, DTables
+              from django.db import connections, router, transaction
+              from seaserv import seafile_api
+              from seahub.utils.dtable_storage_server_api import storage_api
+              import shutil, time, zipfile, tempfile, hashlib, posixpath
+              from pathlib import Path
+
+              store = Path("/transfer")
+              os.umask(0o077)
+              if (store / "restored").exists():
+                  quit()
+              inv = json.loads((store / "inventory.json").read_text())["bases"]
+
+              for i in range(100):
+                  try:
+                      if {
+                          str(t.uuid): (t.workspace_id, t.name)
+                          for t in DTables.objects.filter(deleted=False)
+                      } != {k: tuple(x[:2]) for k, x in inv.items()}:
+                          raise ValueError("Database differs from inventory")
+                      seafile_api.get_repo_list(0, 1)
+                      if inv:
+                          storage_api.get_dtable(next(iter(inv)))
+                      break
+                  except Exception as e:
+                      if i == 99:
+                          raise
+                      time.sleep(2)
+              print("Services online", flush=True)
+              workspaces = list(Workspaces.objects.all())
+              if set(x[0] for x in inv.values()) - {w.id for w in workspaces}:
+                  raise ValueError("Missing workspace")
+              for wk in workspaces:
+                  refs = [(uid, x) for uid, x in inv.items() if x[0] == wk.id]
+
+                  flag = store / ("ready-" + str(wk.id))
+                  if flag.exists():
+                      continue
+                  repo = seafile_api.create_repo("My Workspace", "My Workspace", "dtable@seafile")
+                  if not (repo):
+                      raise ValueError("Storage verification failed")
+                  for uid, (wid, n, digest) in refs:
+                      table = DTables.objects.get(uuid=uid, workspace_id=wid, name=n)
+                      if not (str(table.uuid) == uid):
+                          raise ValueError("Storage verification failed")
+                      data = store / (uid + ".dtable")
+                      with data.open("rb") as src:
+                          if hashlib.file_digest(src, "sha256").hexdigest() != digest:
+                              raise ValueError("Archive digest mismatch")
+                      z = zipfile.ZipFile(data)
+                      content = json.loads(z.read("content.json"))
+                      for f in z.namelist():
+                          if not f.startswith("asset/") or f.endswith("/"):
+                              continue
+                          relative = f[6:]
+                          if ".." in relative.split("/") or relative.startswith("/"):
+                              raise ValueError("Invalid attachment path")
+                          path = "/asset/" + uid + "/" + relative
+                          folder, filename = posixpath.split(path)
+                          if not seafile_api.get_dir_id_by_path(repo, folder):
+                              seafile_api.mkdir_with_parents(repo, "/", folder[1:], "dtable@seafile")
+                          with tempfile.NamedTemporaryFile() as fd:
+                              with z.open(f) as stream:
+                                  shutil.copyfileobj(stream, fd)
+                              fd.flush()
+                              seafile_api.post_file(repo, fd.name, folder, filename, "dtable@seafile")
+                          if not (seafile_api.get_file_id_by_path(repo, path)):
+                              raise ValueError("Storage verification failed")
+                      obj = {
+                          k: content[k] for k in ["format_version", "version", "tables", "settings"]
+                      }
+                      payload = json.dumps(obj).replace(
+                          "file://dtable-bundle/asset/", f"/workspace/{wid}/asset/{uid}/"
+                      )
+                      storage_api.save_dtable(uid, payload)
+                      if storage_api.get_dtable(uid)["tables"] != json.loads(payload)["tables"]:
+                          raise ValueError("Base verification failed")
+                      # The export already includes all operations up to this version.
+                      # Move the checkpoint in the cloned DB only, preserving the audit log.
+                      db = router.db_for_write(DTables) or "default"
+                      with transaction.atomic(using=db), connections[db].cursor() as cur:
+                          key = uid.replace("-", "")
+                          version = int(obj["version"])
+                          cur.execute(
+                              "SELECT op_id,op_time FROM operation_log WHERE dtable_uuid=%s ORDER BY op_id DESC LIMIT 1",
+                              [key],
+                          )
+                          last = cur.fetchone()
+                          cur.execute(
+                              "SELECT op_id,op_time FROM operation_checkpoint WHERE dtable_uuid=%s FOR UPDATE",
+                              [key],
+                          )
+                          prev = cur.fetchone()
+                          if max([x[0] for x in (last, prev) if x] + [0]) > version:
+                              raise RuntimeError(
+                                  "Newer operations found after export. Stop writes and repeat migration from the original instance."
+                              )
+                          if last and last[0] == version:
+                              cur.execute(
+                                  "INSERT INTO operation_checkpoint (dtable_uuid,op_id,op_time) VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE op_id=VALUES(op_id), op_time=VALUES(op_time)",
+                                  [key, version, last[1]],
+                              )
+                      z.close()
+                      print("Restored base in workspace", wk.id, flush=True)
+                  wk.repo_id = repo
+                  wk.save(update_fields=["repo_id"])
+                  flag.touch()
+              (store / "restored").touch()
+              for uid in inv:
+                  (store / (uid + ".dtable")).unlink(missing_ok=True)
+              (store / "inventory.json").unlink(missing_ok=True)
+              print("Restore complete", flush=True)
+
+              RESTOREPY
+              exec /templates/enterpoint.sh
           ports:
             - containerPort: 80
           env:
             - name: TZ
               value: Etc/UTC
+            - name: ENABLE_WORKFLOW
+              value: {{ .Values.olaresEnv.ENABLE_WORKFLOW | default "false" | quote }}
           envFrom:
             - configMapRef:
                 name: seatable-config
@@ -66,9 +263,8 @@ spec:
           # Probe nginx (:80), not dtable-web (:8000). First boot runs DB SQL
           # upgrades for minutes; a liveness on :8000 restarts the container mid-init.
           readinessProbe:
-            httpGet:
-              path: /
-              port: 80
+            exec:
+              command: ["sh", "-ec", "test -f /transfer/restored && curl -sS -o /dev/null http://127.0.0.1:6666/ping && curl -fsS -o /dev/null http://127.0.0.1/"]
             initialDelaySeconds: 90
             periodSeconds: 15
             timeoutSeconds: 10
@@ -90,15 +286,216 @@ spec:
           volumeMounts:
             - name: seatable-data
               mountPath: /shared
+            - name: seatable-dir
+              mountPath: /shared/seatable
+            - name: runtime
+              mountPath: /opt/seatable/seatable-license.txt
+              subPath: license.txt
+            - name: runtime
+              mountPath: /templates
+              subPath: templates
+            - name: runtime
+              mountPath: /run
+              subPath: run
+            - name: runtime
+              mountPath: /opt/seatable/scripts
+              subPath: scripts
+            - name: runtime
+              mountPath: /tmp/seat-nginx.conf
+              subPath: nginx.conf
+            - name: runtime
+              mountPath: /opt/seatable/seatable-server-7.0.17/dtable-web/media
+              subPath: media
+            - name: seatable-data
+              mountPath: /opt/nginx-logs
+              subPath: nginx-logs
+            - name: seatable-data
+              mountPath: /opt/ssl
+              subPath: ssl
+            - name: seatable-data
+              mountPath: /opt/seatable/ccnet
+              subPath: seatable/ccnet
+            - name: seatable-data
+              mountPath: /opt/seatable/conf
+              subPath: seatable/conf
+            - name: seatable-data
+              mountPath: /opt/seatable/db-data
+              subPath: seatable/db-data
+            - name: seatable-data
+              mountPath: /opt/seatable/logs
+              subPath: seatable/logs
+            - name: seatable-data
+              mountPath: /opt/seatable/pids
+              subPath: seatable/pids
+            - name: seatable-data
+              mountPath: /opt/seatable/seafile-data
+              subPath: seatable/seafile-data
+            - name: seatable-data
+              mountPath: /opt/seatable/seahub-data
+              subPath: seatable/seahub-data
+            - name: seatable-data
+              mountPath: /opt/seatable/storage-data
+              subPath: seatable/storage-data
+            - name: transfer
+              mountPath: /transfer
             - name: seatable-nginx
               mountPath: /etc/nginx/sites-enabled/default
               subPath: default
               readOnly: true
+        - name: dtable-server
+          image: docker.io/seatable/dtable-server-js:7.0.14
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          command:
+          - bash
+          - -ec
+          args:
+          - |
+            export HOME=/tmp
+            until (echo > /dev/tcp/127.0.0.1/8000) 2>/dev/null; do sleep 3; done
+            # Use the existing subPath mounts. Only the main container starts the shared storage daemon.
+            sed -e '/^check_folder$/d' -e '/^start_logrotate$/d' -e '/^    if .*dtable-storage-server.conf.*then$/,/^    fi$/d' /scripts/entrypoint.sh > /tmp/start.sh
+            exec bash /tmp/start.sh
+          envFrom:
+          - configMapRef:
+              name: seatable-config
+          env:
+          - name: SEATABLE_MYSQL_DB_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: SEATABLE_MYSQL_DB_PASSWORD
+          - name: JWT_PRIVATE_KEY
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: JWT_PRIVATE_KEY
+          - name: REDIS_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: REDIS_PASSWORD
+          - name: SEATABLE_LOG_TO_STDOUT
+            value: 'true'
+          - name: DTABLE_SERVER_MEMORY_SIZE
+            value: '1536'
+          volumeMounts:
+          - name: seatable-dir
+            mountPath: /shared/seatable
+          - name: seatable-dir
+            mountPath: /opt/seatable/conf
+            subPath: conf
+          - name: seatable-dir
+            mountPath: /opt/seatable/storage-data
+            subPath: storage-data
+          - name: seatable-dir
+            mountPath: /opt/seatable/logs
+            subPath: logs
+          - name: runtime
+            mountPath: /opt/seatable/seatable-license.txt
+            subPath: license.txt
+            readOnly: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: '1'
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: 5000
+            periodSeconds: 10
+            timeoutSeconds: 5
+        - name: automation-worker
+          image: docker.io/seatable/automation-worker:7.0.14
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 8000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          command:
+          - bash
+          - -ec
+          args:
+          - |
+            export HOME=/tmp
+            until (echo > /dev/tcp/127.0.0.1/8000) 2>/dev/null; do sleep 3; done
+            # Use the existing subPath mounts. Only the main container starts the shared storage daemon.
+            sed -e '/^check_folder$/d' -e '/^start_logrotate$/d' -e '/^    if .*dtable-storage-server.conf.*then$/,/^    fi$/d' /scripts/entrypoint.sh > /tmp/start.sh
+            exec bash /tmp/start.sh
+          envFrom:
+          - configMapRef:
+              name: seatable-config
+          env:
+          - name: SEATABLE_MYSQL_DB_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: SEATABLE_MYSQL_DB_PASSWORD
+          - name: JWT_PRIVATE_KEY
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: JWT_PRIVATE_KEY
+          - name: REDIS_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: REDIS_PASSWORD
+          - name: SECRET_KEY
+            valueFrom:
+              secretKeyRef:
+                name: seatable-secrets
+                key: SECRET_KEY
+          - name: SEATABLE_LOG_TO_STDOUT
+            value: 'true'
+          - name: DTABLE_SERVER_MEMORY_SIZE
+            value: '1536'
+          - name: STORAGE_TYPE
+            value: disk
+          volumeMounts:
+          - name: seatable-dir
+            mountPath: /shared/seatable
+          - name: seatable-dir
+            mountPath: /opt/seatable/conf
+            subPath: conf
+          - name: seatable-dir
+            mountPath: /opt/seatable/logs
+            subPath: logs
+          - name: seatable-dir
+            mountPath: /opt/seatable/seafile-data
+            subPath: seafile-data
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: '1'
+              memory: 1Gi
       volumes:
+        - name: legacy-conf
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/opt/seatable/seatable-data/seatable/conf'
+        - name: transfer
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/seatable-migration-v1'
+        - name: seatable-dir
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/seatable-nonroot/opt/seatable/seatable-data/seatable'
+        - name: runtime
+          emptyDir: {}
         - name: seatable-data
           hostPath:
             type: DirectoryOrCreate
-            path: '{{ .Values.userspace.appData }}/opt/seatable/seatable-data'
+            path: '{{ .Values.userspace.appData }}/seatable-nonroot/opt/seatable/seatable-data'
         - name: seatable-license-cm
           configMap:
             name: seatable-license

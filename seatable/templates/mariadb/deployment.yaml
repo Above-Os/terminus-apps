@@ -17,10 +17,67 @@ spec:
         app: seatable-mysql
     spec:
       terminationGracePeriodSeconds: 90
+      initContainers:
+        - name: provision-directory
+          image: docker.io/beclab/busybox:1.37
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+          command: ["sh","-ec"]
+          args:
+            - |
+              if [ ! -f /transfer/inventory.json ] && [ ! -e /old/ibdata1 ] && [ ! -e /new/data/mysql ]; then touch /transfer/restored; fi
+              if [ -f /transfer/inventory.json ]; then touch /transfer/restoring; fi
+              if [ ! -d /new/data ]; then mkdir -m 0770 /new/data; fi
+              chgrp 999 /new/data
+              chmod 0770 /new/data
+          volumeMounts:
+            - name: transfer
+              mountPath: /transfer
+            - name: mysql-data
+              mountPath: /new
+            - name: legacy-db
+              mountPath: /old
+              readOnly: true
+        - name: copy-offline-db
+          image: docker.io/beclab/busybox:1.37
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+          command: ["sh","-ec"]
+          args:
+            - |
+              umask 077
+              if test -f /new/data/mysql/ibdata1; then exit 0; fi
+              if [ ! -f /transfer/inventory.json ]; then
+                test ! -e /old/ibdata1 || { echo "Legacy database requires pre-upgrade export"; exit 1; }
+                test -f /transfer/restored
+                exit 0
+              fi
+              test -r /old/ibdata1
+              need=$(du -sk /old | awk '{print $1}')
+              free=$(df -Pk /new | awk 'END {print $4}')
+              test "$free" -gt "$need" || { echo "Insufficient database staging space"; exit 1; }
+              mkdir -p /new/data/staging
+              cp -R /old/. /new/data/staging/
+              cmp /old/ibdata1 /new/data/staging/ibdata1
+              mv /new/data/staging /new/data/mysql
+          volumeMounts:
+            - name: transfer
+              mountPath: /transfer
+            - name: mysql-data
+              mountPath: /new
+            - name: legacy-db
+              mountPath: /old
+              readOnly: true
       containers:
         - name: seatable-mysql
           image: "docker.io/beclab/mariadb:11.4.3-noble"
-          args: ["--innodb_snapshot_isolation=OFF"]
+          args: ["--datadir=/var/lib/mysql/data/mysql","--innodb_snapshot_isolation=OFF"]
           lifecycle:
             preStop:
               exec:
@@ -62,10 +119,9 @@ spec:
           livenessProbe:
             exec:
               command:
-                - "/usr/local/bin/healthcheck.sh"
-                - "--connect"
-                - "--mariadbupgrade"
-                - "--innodb_initialized"
+                - sh
+                - -ec
+                - 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mariadb -uroot -N -e "SELECT 1 FROM mysql.global_priv LIMIT 1" | grep -qx 1'
             initialDelaySeconds: 30
             periodSeconds: 20
             timeoutSeconds: 10
@@ -73,17 +129,28 @@ spec:
           readinessProbe:
             exec:
               command:
-                - "/usr/local/bin/healthcheck.sh"
-                - "--connect"
-                - "--innodb_initialized"
+                - sh
+                - -ec
+                - 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mariadb -uroot -N -e "SELECT 1 FROM mysql.global_priv LIMIT 1" | grep -qx 1'
             initialDelaySeconds: 20
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 999
+            runAsGroup: 999
       volumes:
+        - name: transfer
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appData }}/seatable-migration-v1"
+        - name: legacy-db
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appData }}/opt/seatable/mysql-data"
         - name: mysql-data
           hostPath:
-            path: "{{ .Values.userspace.appData }}/opt/seatable/mysql-data"
+            path: "{{ .Values.userspace.appData }}/seatable-nonroot/opt/seatable/mysql-data"
             type: DirectoryOrCreate
