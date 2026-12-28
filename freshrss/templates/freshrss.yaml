@@ -141,6 +141,13 @@ spec:
               export PHP_INI_SCAN_DIR=":$work"
               printf 'date.timezone=%s\npost_max_size=32M\nupload_max_filesize=32M\nsession.upload_progress.enabled=Off\n' "$TZ" > "$work/runtime.ini"
               sed "s/^Listen .*/Listen $LISTEN/" /etc/apache2/sites-available/FreshRSS.Apache.conf > "$work/site.conf"
+              # Apply the image's proxy settings to the private Apache config only.
+              if [ "$TRUSTED_PROXY" = 0 ]; then
+                sed -i '/^[[:space:]]*RemoteIP/s/^/#/' "$work/site.conf"
+              elif [ -n "$TRUSTED_PROXY" ]; then
+                [[ "$TRUSTED_PROXY" =~ ^[0-9a-fA-F.:/\ ]+$ ]] || { echo "Invalid proxy address list" >&2; exit 1; }
+                sed -i "s|^[[:space:]]*RemoteIPInternalProxy .*|RemoteIPInternalProxy $TRUSTED_PROXY|" "$work/site.conf"
+              fi
               sed "s|^IncludeOptional sites-enabled/.*|Include $work/site.conf|" /etc/apache2/apache2.conf > "$work/apache.conf"
               php -f cli/prepare.php
               mapfile -t install_args <<< "$FRESHRSS_INSTALL"
