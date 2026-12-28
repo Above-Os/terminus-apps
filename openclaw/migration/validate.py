@@ -1362,10 +1362,28 @@ def publish(status, **details):
     os.replace(f.name, "/inbox/result.json")
 
 
+def update_attachment_hints():
+    # 1.0.4 users already have a verified profile and an SSH workspace.
+    # Only patch the active import, once. A crash before the marker is safe
+    # because the SQLite transaction only matches legacy absolute paths.
+    marker = live / ".attachment-hints-v1"
+    if marker.exists():
+        return
+    try:
+        subprocess.run(
+            ["node", "/check/attachments.mjs"], cwd=live, check=True,
+            timeout=90, stderr=subprocess.DEVNULL,
+        )
+        put(marker, details["id"], as_json=False)
+    except (OSError, subprocess.SubprocessError):
+        print("Attachment hints unchanged or incomplete. Will retry on next startup.", flush=True)
+
+
 details = json.loads((live / ".migration.json").read_text())
 if details["id"] != (live / ".offline-id").read_text():
     raise ValueError("migration id mismatch")
 if (live / ".verified").exists():
+    update_attachment_hints()
     if (live / ".transfer").exists():
         shutil.rmtree(live / ".transfer")
     publish("IMPORTED", **details)
@@ -1461,6 +1479,7 @@ def check():
             (temp / "state").rename(live / "state")
     restore_assets(live, details)
     prepare_workspace()
+    update_attachment_hints()
     print("Opening migrated history", flush=True)
     if ready(live) is False:
         defer_discord(live, details)
