@@ -306,6 +306,7 @@ spec:
           requests: {cpu: 50m, memory: 64Mi}
           limits: {cpu: '2', memory: 768Mi}
         volumeMounts:
+        - {name: published, mountPath: /published}
         - {name: transfer, mountPath: /kit, readOnly: true}
         - {name: transfer, mountPath: /entry/request.py, subPath: request.py, readOnly: true}
         - {name: legacy, mountPath: /legacy, readOnly: true}
@@ -463,6 +464,7 @@ spec:
         - {name: migration, mountPath: /migration, readOnly: true}
         - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
         - {name: inbox, mountPath: /inbox}
+        - {name: published, mountPath: /published}
         - {name: state, mountPath: /opt/data}
         - {name: transient, mountPath: /tmp, subPath: private}
       - name: ssh-client
@@ -637,6 +639,8 @@ spec:
           requests: {cpu: 25m, memory: 32Mi}
           limits: {cpu: 250m, memory: 128Mi}
       volumes:
+      - name: published
+        hostPath: {path: "{{ .Values.userspace.appData }}/imported-files", type: DirectoryOrCreate}
       - name: legacy
         emptyDir: {}
       - name: migration
@@ -759,6 +763,9 @@ data:
 
     def main(app):
         os.umask(0o077)
+        # Files owns the volume. Only the non-root validation step publishes to it.
+        os.chown("/published", -1, os.getgid())
+        os.chmod("/published", 0o770)
         box, live, previous = boot.inbox, boot.live, boot.previous
         # Advertise the protocol only to user-authorized Files clients.
         boot.atomic(box / "import-v1", app, 0o640)
@@ -785,6 +792,14 @@ data:
             boot.legacy = root / "source"
             boot.legacy.mkdir()
             extract(snapshot, boot.legacy, folder, db)
+            # Route staged uploads through the image's existing workspace filter,
+            # checksum manifest and atomic activation. Reserve only during import.
+            uploads = boot.legacy / "attachments"
+            transit = boot.legacy / "workspace/olares-attachment-transfer"
+            check(not transit.exists(), "reserved-transfer-path")
+            if uploads.is_dir():
+                transit.parent.mkdir(exist_ok=True)
+                uploads.rename(transit)
             policy = box / ("acl-" + token + ".json")
             check(policy.is_file() and not policy.is_symlink() and policy.stat().st_size < 65536, "missing-policy")
             flags = json.loads(policy.read_text())
