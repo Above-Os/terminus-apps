@@ -33,12 +33,16 @@ elif [ -z "$legacy" ]; then
     [ ! -e "$db" ] && [ ! -L "$db" ] || fail
   done
 fi
+# Clean only abandoned temporary files. A stopped upgrade and resume may overlap.
+find /data -maxdepth 1 -type f -name '.key.??????' -user 1000 -mmin +10 -delete
 persist() {
   if [ ! -e "$1" ]; then
     temp=$(mktemp /data/.key.XXXXXX)
     trap 'rm -f "$temp"' EXIT
     printf '%s' "$2" > "$temp"
+    sync "$temp"
     mv "$temp" "$1"
+    sync /data
     trap - EXIT
   fi
   chmod 600 "$1"
