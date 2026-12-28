@@ -405,6 +405,10 @@ spec:
                   and re.fullmatch(r"https://router[.][a-zA-Z0-9.-]+/v1/?", old) and old != url):
               model["baseUrl"] = url
               changed = True
+          import sys
+          sys.path.insert(0, "/check")
+          from workspace import activate
+          changed = activate(path.parent, cfg) or changed
           skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
           if "/remote/skills" not in skill_dirs:
               skill_dirs.append("/remote/skills")
@@ -425,6 +429,8 @@ spec:
           requests: {cpu: 500m, memory: 1408Mi}
           limits: {cpu: '4', memory: 4Gi}
         volumeMounts:
+        - {name: legacy-home, mountPath: /legacy-home, readOnly: true}
+        - {name: transfer, mountPath: /check/workspace.py, subPath: workspace.py, readOnly: true}
         - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
         - {name: transfer, mountPath: /check/attachments.mjs, subPath: attachments.mjs, readOnly: true}
         - {name: migration, mountPath: /migration, readOnly: true}
@@ -560,6 +566,8 @@ spec:
         emptyDir: {sizeLimit: 3Gi}
       - name: tmp
         emptyDir: {sizeLimit: 256Mi}
+      - name: legacy-home
+        hostPath: {path: "{{ .Values.userspace.appData }}/sandbox", type: DirectoryOrCreate}
       - name: state
         hostPath: {path: "{{ .Values.userspace.appData }}/agent", type: DirectoryOrCreate}
       - name: boot
@@ -614,6 +622,8 @@ data:
 {{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
   attachments.mjs: |
 {{ .Files.Get "migration/attachments.mjs" | indent 4 }}
+  workspace.py: |
+{{ .Files.Get "migration/workspace.py" | indent 4 }}
   validate.py: |
 {{ .Files.Get "migration/validate.py" | indent 4 }}
   request.py: |
@@ -665,6 +675,13 @@ data:
     def main(app):
         os.umask(0o077)
         box, live, previous = boot.inbox, boot.live, boot.previous
+        # Olares can pre-create a root-owned mount point on fresh installs.
+        # Preserve that empty placeholder so activate can create a private profile.
+        mount = live / "workspace"
+        if (not live.is_symlink() and live.is_dir() and not mount.is_symlink()
+                and mount.is_dir() and list(live.iterdir()) == [mount]
+                and not any(mount.iterdir()) and live.stat().st_uid != os.getuid()):
+            live.rename(boot.volume / (".empty-mount-" + uuid.uuid4().hex))
         # Advertise the protocol only to user-authorized Files clients.
         boot.atomic(box / "import-v1", app, 0o640)
         for name in ("README.md", "migrate.py"):
