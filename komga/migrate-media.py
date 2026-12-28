@@ -1,44 +1,63 @@
-"""Migrate standard legacy media without chown or access to shared libraries."""
+"""Repair readable legacy media in the smallest replaceable units."""
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import tempfile
 
+
 root = Path("/private")
 data = root / "data"
-books = {".cbz", ".cbr", ".zip", ".rar", ".epub", ".pdf"}
+device = root.stat().st_dev
+os.umask(0o077)
 
 
-def inspect(path):
+class Unsupported(Exception):
+    pass
+
+
+def kind(path):
     info = path.lstat()
-    if stat.S_ISREG(info.st_mode):
-        if info.st_nlink != 1:
-            raise RuntimeError("Hard-linked file in legacy media")
-    elif not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
-        raise RuntimeError("Unsupported link, mount or special file in legacy media")
-    return info
+    if info.st_dev != device or info.st_uid not in (0, os.getuid()):
+        raise Unsupported(path)
+    if stat.S_ISDIR(info.st_mode) and os.access(path, os.R_OK | os.X_OK):
+        return True
+    if stat.S_ISREG(info.st_mode) and os.access(path, os.R_OK):
+        return False
+    raise Unsupported(path)
 
 
-def inventory():
+def candidates(folder):
+    for p in list(folder.iterdir()):
+        if p.name.startswith(".komga-media-"):
+            continue
+        try:
+            directory = kind(p)
+            if p.lstat().st_uid == 0:
+                # A non-writable parent cannot have individual children replaced.
+                yield p
+            elif directory and os.access(p, os.W_OK):
+                yield from candidates(p)
+        except (Unsupported, PermissionError) as error:
+            print("Leaving inaccessible or special entry unchanged:", error, flush=True)
+
+
+def inventory(path):
     result = {}
-    def visit(path):
-        info = inspect(path)
-        result[path] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        if stat.S_ISDIR(info.st_mode):
-            for entry in path.iterdir():
+
+    def visit(p):
+        directory = kind(p)
+        s = p.lstat()
+        result[p] = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if directory:
+            for entry in p.iterdir():
                 visit(entry)
-    visit(data)
+
+    visit(path)
     return result
-
-
-def needs_copy(path):
-    info = path.lstat()
-    return (info.st_uid == 0 and info.st_gid == 0 and
-            (info.st_mode == (stat.S_IFDIR | 0o755) or
-             info.st_mode == (stat.S_IFREG | 0o644) and path.suffix.lower() in books))
 
 
 def digest(path):
@@ -47,50 +66,92 @@ def digest(path):
 
 
 def copy_file(src, dst):
-    inspect(Path(src))
+    if kind(Path(src)):
+        raise Unsupported(src)
+    # Materialize hard links without changing their other names or owners.
     shutil.copyfile(src, dst)
     if digest(src) != digest(dst):
         raise RuntimeError("Media verification failed")
     shutil.copystat(src, dst)
 
 
-# Avoid changing permissions of unrelated files or following links.
-# A normal UID 1000 library does not need copying.
-device = root.stat().st_dev
-if not data.exists() and not data.is_symlink():
-    data.mkdir()
-if data.is_symlink() or not data.is_dir():
-    raise RuntimeError("Invalid private media directory")
-def abort(error):
-    raise error
-if not any(needs_copy(Path(folder) / name)
-           for folder, dirs, files in os.walk(data, onerror=abort)
-           for name in dirs + files):
-    print("No legacy media migration needed")
-    raise SystemExit(0)
+def recover():
+    # The payload inode changes at the instant of RENAME_EXCHANGE. Even
+    # SIGKILL before removing the receipt must never delete an original.
+    for work in root.glob(".komga-media-*"):
+        marker = work / "pending.json"
+        if work.is_symlink() or not marker.is_file() or marker.is_symlink():
+            continue
+        record = json.loads(marker.read_bytes())
+        relative = Path(record["payload"])
+        if relative.is_absolute() or ".." in relative.parts or relative.name != work.name or relative.parts[0] != "data":
+            raise RuntimeError("Invalid migration receipt")
+        payload = root / relative
+        if payload.resolve() != payload or payload.parent == root:
+            raise RuntimeError("Unsafe migration path")
+        if payload.exists() and payload.lstat().st_ino == record["staging_inode"]:
+            if payload.lstat().st_uid != os.getuid() or payload.is_symlink():
+                raise RuntimeError("Unexpected migration staging owner")
+            if payload.is_dir():
+                shutil.rmtree(payload)
+            else:
+                payload.unlink()
+            shutil.rmtree(work)
+        else:
+            marker.unlink()
 
-before = inventory()
-for path in before:
-    if path.stat().st_uid != os.getuid() and not needs_copy(path):
-        raise RuntimeError("Unexpected owner or mode in legacy media")
-required = sum(item[1] + 4096 for item in before.values())
-if shutil.disk_usage(root).free < required:
-    raise RuntimeError("Not enough free space for a verified copy of private media")
+
+def migrate(path):
+    before = inventory(path)
+    required = sum(item[1] + 4096 for item in before.values())
+    if shutil.disk_usage(root).free < required:
+        raise RuntimeError("Not enough free space for verified media migration")
+    work = Path(tempfile.mkdtemp(prefix=".komga-media-", dir=root))
+    payload = path.parent / work.name
+    marker = work / "pending.json"
+    try:
+        directory = kind(path)
+        if directory:
+            payload.mkdir()
+        else:
+            payload.touch(exist_ok=False)
+        (work / "original-path.txt").write_bytes(os.fsencode(path.relative_to(root)))
+        receipt = work / "receipt.tmp"
+        receipt.write_text(json.dumps({
+            "staging_inode": payload.lstat().st_ino,
+            "payload": str(payload.relative_to(root)),
+        }))
+        receipt.replace(marker)
+        if directory:
+            shutil.copytree(path, payload, copy_function=copy_file, dirs_exist_ok=True)
+        else:
+            copy_file(path, payload)
+        if inventory(path) != before:
+            raise RuntimeError("Private media changed while copying")
+    except Exception:
+        if marker.exists():
+            recover()
+        raise
+
+    # Both names remain valid on either side of the atomic exchange.
+    if exchange(-100, os.fsencode(path), -100, os.fsencode(payload), 2):
+        error = ctypes.get_errno()
+        if marker.exists():
+            recover()
+        raise OSError(error, os.strerror(error))
+    marker.unlink()
+    print("Verified media migrated. Original retained in", payload, flush=True)
+
+
 exchange = ctypes.CDLL(None, use_errno=True).renameat2
 exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-work = Path(tempfile.mkdtemp(prefix=".komga-media-", dir=root))
-try:
-    shutil.copytree(data, work / "data", copy_function=copy_file)
-    if inventory() != before:
-        raise RuntimeError("Private media changed while copying")
-except Exception:
-    shutil.rmtree(work)
-    raise
-
-# Linux RENAME_EXCHANGE switches both directories in one operation.
-# Never delete the previous library, including after a crash or rollback.
-if exchange(-100, os.fsencode(data), -100, os.fsencode(work / "data"), 2):
-    error = ctypes.get_errno()
-    shutil.rmtree(work)
-    raise OSError(error, os.strerror(error))
-print("Verified media migrated. Original retained in", work.name)
+if not data.exists() and not data.is_symlink():
+    data.mkdir()
+if data.is_symlink() or not data.is_dir() or data.stat().st_dev != device:
+    raise RuntimeError("Invalid private media directory")
+recover()
+for entry in candidates(data):
+    try:
+        migrate(entry)
+    except (Unsupported, PermissionError) as error:
+        print("Leaving legacy subtree unchanged:", entry, error, flush=True)
