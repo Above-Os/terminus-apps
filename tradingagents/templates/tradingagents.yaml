@@ -20,7 +20,7 @@ spec:
         bytetrade.io/terminal: tradingagents
     spec:
       initContainers:
-        # Seed $appData/.env from ConfigMap (nofx-style; edit .env on host under Data/...).
+        # Preserve the existing .env and reports on upgrade.
         - name: init-seed-dotenv
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
@@ -28,7 +28,7 @@ spec:
             - "-c"
             - |
               set -e
-              mkdir -p /data/reports
+              mkdir -p /data/reports /data/tradingagents
               if [ ! -f /data/.env ]; then
                 cp /seed/dotenv /data/.env
                 chmod 600 /data/.env
@@ -49,18 +49,14 @@ spec:
       containers:
         # Stable shell for beclab/terminal (clawdbot-style). No probes — never killed for 8080 issues.
         - name: tradingagents-shell
-          image: "docker.io/goai007/tradingagents:0.2.5"
+          image: "docker.io/goai007/tradingagents:1.0.4"
           imagePullPolicy: IfNotPresent
-          workingDir: /home/appuser/app
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              ln -sf /app/data/.env /home/appuser/app/.env 2>/dev/null || true
-              if [ -d /home/appuser/app/reports ] && [ ! -L /home/appuser/app/reports ]; then rm -rf /home/appuser/app/reports; fi
-              mkdir -p /app/data/reports
-              ln -sfn /app/data/reports /home/appuser/app/reports
-              exec sleep infinity
+          # The CLI offers the current directory as the default export location.
+          workingDir: /app/data/reports
+          command: ["sleep", "infinity"]
           env:
+            - name: TRADINGAGENTS_HOME
+              value: /app/data/tradingagents
             - name: HOME
               value: /home/appuser
             - name: TZ
@@ -70,49 +66,16 @@ spec:
             - name: TERM
               value: xterm-256color
             {{- $e := .Values.olaresEnv | default dict }}
-            {{- range $name := list "OLLAMA_BASE_URL" "OPENAI_API_KEY" "DEEPSEEK_API_KEY" "ANTHROPIC_API_KEY" "GOOGLE_API_KEY" "DASHSCOPE_API_KEY" "ZHIPU_API_KEY" "OPENROUTER_API_KEY" "XAI_API_KEY" "ALPHA_VANTAGE_API_KEY" }}
+            {{- range $name := list "TAURIC_API_KEY" "TRADINGAGENTS_MODEL" "TRADINGAGENTS_BASE_URL" "TRADINGAGENTS_MODEL_API_KEY" "OLLAMA_BASE_URL" "DEEPSEEK_API_KEY" "OPENAI_API_KEY" "ANTHROPIC_API_KEY" "GOOGLE_API_KEY" "OPENROUTER_API_KEY" }}
             {{- $val := index $e $name }}
             {{- if $val }}
             - name: {{ $name | quote }}
               value: {{ $val | quote }}
             {{- end }}
-            {{- end }}              
+            {{- end }}
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
-          volumeMounts:
-            - name: data
-              mountPath: /app/data
-        # HTTP only; restarts do not affect tradingagents-shell / web terminal sessions.
-        - name: tradingagents
-          image: "docker.io/goai007/tradingagents:0.2.5"
-          imagePullPolicy: IfNotPresent
-          workingDir: /home/appuser/app
-          # Inline .env symlink — do not rely on /usr/local/bin/entrypoint-web.sh (missing in some image tags).
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              if [ -f /app/data/.env ]; then ln -sf /app/data/.env /home/appuser/app/.env; fi
-              if [ -d /home/appuser/app/reports ] && [ ! -L /home/appuser/app/reports ]; then rm -rf /home/appuser/app/reports; fi
-              mkdir -p /app/data/reports
-              ln -sfn /app/data/reports /home/appuser/app/reports
-              exec /opt/venv/bin/python -u serve.py
-          ports:
-            - containerPort: 8080
-          env:
-            - name: TZ
-              value: Etc/UTC
-            - name: PORT
-              value: "8080"
-            - name: SHELL
-              value: /bin/bash
           resources:
             requests:
               cpu: 256m
@@ -123,6 +86,30 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: terminal-bashrc
+              mountPath: /home/appuser/.bashrc
+              subPath: bashrc
+              readOnly: true
+        # HTTP only; restarts do not affect tradingagents-shell / web terminal sessions.
+        - name: tradingagents
+          image: "docker.io/goai007/tradingagents:1.0.4"
+          imagePullPolicy: IfNotPresent
+          workingDir: /home/appuser/app
+          command: ["/usr/bin/python3", "-u", "serve.py"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TZ
+              value: Etc/UTC
+            - name: PORT
+              value: "8080"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -134,6 +121,9 @@ spec:
             periodSeconds: 5
             failureThreshold: 60
       volumes:
+        - name: terminal-bashrc
+          configMap:
+            name: tradingagents-terminal-bashrc
         - name: data
           hostPath:
             path: '{{ .Values.userspace.appData }}'
