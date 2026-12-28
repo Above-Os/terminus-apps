@@ -21,14 +21,57 @@ spec:
       containers:
         - name: gitea
           image: "docker.io/gitea/gitea:28.2.0"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              umask 027
+              mkdir -p /data/git /data/gitea/conf
+              cd /app/gitea
+              cfg=/data/gitea/conf/app.ini
+              if [ ! -e "$cfg" ]; then
+                tmp=$(mktemp /data/gitea/conf/.app.ini.XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                APP_NAME="Gitea: Git with a cup of tea" RUN_MODE=prod \
+                DOMAIN=localhost SSH_DOMAIN=localhost HTTP_PORT=3000 \
+                DISABLE_SSH=false SSH_PORT=22 SSH_LISTEN_PORT=2222 \
+                LFS_START_SERVER=false INSTALL_LOCK=false DISABLE_REGISTRATION=false \
+                REQUIRE_SIGNIN_VIEW=false DB_TYPE=postgres \
+                envsubst < /etc/templates/app.ini > "$tmp"
+                mv "$tmp" "$cfg"
+                trap - EXIT
+              fi
+              test -s "$cfg"
+              # Reuse existing OpenSSH host keys when switching to the built-in server.
+              # FileOrCreate supplies empty placeholders on a new installation.
+              keys=
+              for type in ed25519 ecdsa rsa; do
+                key=/data/ssh/ssh_host_${type}_key
+                if [ -s "$key" ]; then
+                  test -r "$key"
+                  keys=${keys:+$keys,}$key
+                fi
+              done
+              if [ -n "$keys" ]; then
+                export GITEA__server__SSH_SERVER_HOST_KEYS="$keys"
+              fi
+              environment-to-ini --config "$cfg"
+              exec gitea web --config "$cfg"
           ports:
             - containerPort: 3000
-            - containerPort: 22
+            - containerPort: 2222
           env:
-            - name: USER_UID
-              value: "1000"
-            - name: USER_GID
-              value: "1000"
+            - name: GITEA__server__START_SSH_SERVER
+              value: "true"
+            - name: GITEA__server__SSH_LISTEN_PORT
+              value: "2222"
             - name: TZ
               value: Etc/UTC
             - name: GITEA__database__DB_TYPE
@@ -72,6 +115,14 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: ssh-directory
+              mountPath: /data/ssh
+              readOnly: true
+            {{- range $type := list "ed25519" "ecdsa" "rsa" }}
+            - name: ssh-key-{{ $type }}
+              mountPath: /data/ssh/ssh_host_{{ $type }}_key
+              readOnly: true
+            {{- end }}
             - name: timezone
               mountPath: /etc/timezone
               readOnly: true
@@ -83,6 +134,17 @@ spec:
           hostPath:
             path: "{{ .Values.userspace.appData }}/data"
             type: DirectoryOrCreate
+        # Only prepare the three legacy files, never the repository tree.
+        - name: ssh-directory
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/data/ssh"
+            type: DirectoryOrCreate
+        {{- range $type := list "ed25519" "ecdsa" "rsa" }}
+        - name: ssh-key-{{ $type }}
+          hostPath:
+            path: "{{ $.Values.userspace.appData }}/data/ssh/ssh_host_{{ $type }}_key"
+            type: FileOrCreate
+        {{- end }}
         - name: timezone
           hostPath:
             path: "/etc/timezone"
@@ -106,5 +168,5 @@ spec:
       targetPort: 3000
     - name: ssh
       port: 22
-      targetPort: 22
+      targetPort: 2222
   type: ClusterIP
