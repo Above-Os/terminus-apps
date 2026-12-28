@@ -38,33 +38,42 @@ spec:
           - 994
       {{- end }}
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: prepare-blender
+          image: docker.io/linuxserver/blender:5.3.1
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              mkdir -p /config /config/mcp-scripts
-              chown 1000:1000 /config /config/mcp-scripts
-              chmod 0777 /mcp-exchange
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: ["bash", "/scripts/prepare"]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 256Mi}
           volumeMounts:
             - name: config
-              mountPath: /config
-            - name: mcp-exchange
-              mountPath: /mcp-exchange
+              mountPath: /startup
+              subPath: mcp-scripts/startup
+            - name: blender-runtime
+              mountPath: /runtime
+            - name: blender-mcp-scripts
+              mountPath: /scripts
+              readOnly: true
       containers:
         - name: blender
           image: docker.io/linuxserver/blender:5.3.1
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: ["bash", "/scripts/start"]
           env:
-            - name: PUID
-              value: "1000"
-            - name: PGID
-              value: "1000"
+            - name: HOME
+              value: /config
+            - name: AUTO_GPU
+              value: {{ $isGpuMode | quote }}
             - name: TZ
               value: Etc/UTC
             - name: TITLE
@@ -107,9 +116,6 @@ spec:
             # picks NVENC / Zink instead of the Intel render node.
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: all
-            {{- else }}
-            - name: AUTO_GPU
-              value: "false"
             {{- end }}
           ports:
             - name: http
@@ -156,14 +162,25 @@ spec:
             - name: dshm
               mountPath: /dev/shm
             - name: blender-mcp-scripts
-              mountPath: /custom-cont-init.d
+              mountPath: /scripts
               readOnly: true
-            - name: mcp-exchange
+            - name: blender-runtime
               mountPath: /mcp-exchange
+              subPath: exchange
+            - name: blender-runtime
+              mountPath: /etc/xdg/labwc/menu.xml
+              subPath: labwc.xml
+              readOnly: true
+            - name: blender-runtime
+              mountPath: /etc/xdg/openbox/menu.xml
+              subPath: openbox.xml
+              readOnly: true
         - name: blender-mcp
           image: docker.io/beclab/astral-sh-uv:python3.12-bookworm-slim
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
             runAsUser: 1000
             runAsGroup: 1000
           env:
@@ -267,8 +284,9 @@ spec:
           volumeMounts:
             - name: uv-cache
               mountPath: /tmp
-            - name: mcp-exchange
+            - name: blender-runtime
               mountPath: /mcp-exchange
+              subPath: exchange
       restartPolicy: Always
       volumes:
         - name: config
@@ -288,8 +306,10 @@ spec:
             name: blender-mcp-scripts
             defaultMode: 0755
             items:
-              - key: mcp-install
-                path: mcp-install
+              - key: prepare
+                path: prepare
+              - key: start
+                path: start
         {{- if $isNvidiaMode }}
         - name: blender-launcher
           configMap:
@@ -301,7 +321,7 @@ spec:
         {{- end }}
         - name: uv-cache
           emptyDir: {}
-        - name: mcp-exchange
+        - name: blender-runtime
           emptyDir: {}
 ---
 apiVersion: v1
