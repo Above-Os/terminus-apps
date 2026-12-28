@@ -30,7 +30,7 @@ spec:
               import os
               import stat
 
-              def migrate(directory, name, folder=False):
+              def migrate(directory, name, folder=False, visit=None):
                   try:
                       old = os.stat(name, dir_fd=directory, follow_symlinks=False)
                   except FileNotFoundError:
@@ -38,7 +38,11 @@ spec:
                   is_expected = stat.S_ISDIR if folder else stat.S_ISREG
                   if not is_expected(old.st_mode) or (not folder and old.st_nlink != 1):
                       raise RuntimeError("Unsafe legacy entry: " + name)
-                  if old.st_uid != 0:
+                  if old.st_uid not in (0, 1000):
+                      raise RuntimeError("Unexpected legacy owner: " + name)
+                  # With CHOWN alone, a later start cannot enter a private directory
+                  # once we have transferred it to the app. Leave it with its owner.
+                  if old.st_uid == 1000 and (visit is None or stat.S_IMODE(old.st_mode) == 0o700):
                       return
                   flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                   if folder:
@@ -46,10 +50,16 @@ spec:
                   fd = os.open(name, flags, dir_fd=directory)
                   try:
                       current = os.fstat(fd)
-                      if not os.path.samestat(current, old) or current.st_uid != 0 or (not folder and current.st_nlink != 1):
+                      if not os.path.samestat(current, old) or current.st_uid != old.st_uid or (not folder and current.st_nlink != 1):
                           raise RuntimeError("Legacy entry changed: " + name)
-                      os.fchown(fd, 1000, 1000)
-                      print("Migrated", name)
+                      # A child failure must leave its parent accessible on the next attempt.
+                      if visit is not None:
+                          visit(fd, name)
+                      if old.st_uid == 0:
+                          if os.fstat(fd).st_uid != 0:
+                              raise RuntimeError("Legacy owner changed: " + name)
+                          os.fchown(fd, 1000, 1000)
+                          print("Migrated", name)
                   finally:
                       os.close(fd)
 
@@ -59,50 +69,49 @@ spec:
                   for suffix in ("", "-wal", "-shm", "-journal"):
                       migrate(directory, name + suffix)
 
+              def visit_children(child, name):
+                  if name == "knowledge_base":
+                      database(child, "kb.db")
+                  elif name == "plugins":
+                      # ZIP imports created private (0700) plugin directories as root.
+                      for entry in os.listdir(child):
+                          if not entry.isascii() or not entry.replace("-", "_").isidentifier():
+                              continue
+                          info = os.stat(entry, dir_fd=child, follow_symlinks=False)
+                          if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid == 1000:
+                              continue
+                          if info.st_uid != 0:
+                              raise RuntimeError("Unexpected private plugin owner")
+                          plugin = os.open(entry, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child)
+                          try:
+                              opened = os.fstat(plugin)
+                              if not os.path.samestat(opened, info) or opened.st_uid != 0 or stat.S_IMODE(opened.st_mode) != 0o700:
+                                  raise RuntimeError("Plugin directory changed")
+                              try:
+                                  main = os.stat("main.py", dir_fd=plugin, follow_symlinks=False)
+                              except FileNotFoundError:
+                                  continue
+                              if stat.S_ISREG(main.st_mode) and main.st_nlink == 1:
+                                  os.fchown(plugin, 1000, 1000)
+                                  print("Migrated private plugin directory")
+                          finally:
+                              os.close(plugin)
+                  elif name == "logs":
+                      migrate(child, "event_loop_watchdog.log")
+                  elif name == "temp":
+                      migrate(child, "tool_images", folder=True)
+                  elif name == "webchat":
+                      migrate(child, "imgs", folder=True)
+
               # Only the application's own state and fixed, writable directories.
               # Do not recurse into or execute installed plugins.
               for name in ("cmd_config.json", "mcp_server.json"):
                   migrate(root, name)
               database(root, "data_v4.db")
-              for name in ("attachments", "config", "knowledge_base", "logs", "plugins",
-                           "site-packages", "temp", "webchat"):
+              for name in ("attachments", "config", "site-packages"):
                   migrate(root, name, folder=True)
-                  try:
-                      child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
-                  except FileNotFoundError:
-                      continue
-                  try:
-                      if name == "knowledge_base":
-                          database(child, "kb.db")
-                      elif name == "plugins":
-                          # ZIP imports created private (0700) plugin directories as root.
-                          for entry in os.listdir(child):
-                              if not entry.isascii() or not entry.replace("-", "_").isidentifier():
-                                  continue
-                              info = os.stat(entry, dir_fd=child, follow_symlinks=False)
-                              if not stat.S_ISDIR(info.st_mode) or info.st_uid or stat.S_IMODE(info.st_mode) != 0o700:
-                                  continue
-                              plugin = os.open(entry, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=child)
-                              try:
-                                  if not os.path.samestat(os.fstat(plugin), info):
-                                      raise RuntimeError("Plugin directory changed")
-                                  try:
-                                      main = os.stat("main.py", dir_fd=plugin, follow_symlinks=False)
-                                  except FileNotFoundError:
-                                      continue
-                                  if stat.S_ISREG(main.st_mode) and main.st_nlink == 1:
-                                      os.fchown(plugin, 1000, 1000)
-                                      print("Migrated private plugin directory")
-                              finally:
-                                  os.close(plugin)
-                      elif name == "logs":
-                          migrate(child, "event_loop_watchdog.log")
-                      elif name == "temp":
-                          migrate(child, "tool_images", folder=True)
-                      elif name == "webchat":
-                          migrate(child, "imgs", folder=True)
-                  finally:
-                      os.close(child)
+              for name in ("knowledge_base", "logs", "plugins", "temp", "webchat"):
+                  migrate(root, name, folder=True, visit=visit_children)
 
         securityContext:
           runAsUser: 0
