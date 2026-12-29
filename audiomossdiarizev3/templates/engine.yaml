@@ -27,7 +27,7 @@
 {{- end -}}
 {{- $isIntel := eq $gpuType "intel-gpu" -}}
 {{- /* ENGINE_IMAGE has no manifest default: filling one would pin both modes to the same image. */ -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-diarasr-sgl-xpu:v1.1.47" "docker.io/beclab/audio-diarasr-sgl:v1.1.47" $isIntel) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-diarasr-sgl-xpu:v1.1.57" "docker.io/beclab/audio-diarasr-sgl:v1.1.47" $isIntel) -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "--max-audio-seconds 1800") -}}
 {{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
 {{- $cname := printf "audio-%s" $modelSan | trunc 63 | trimSuffix "-" -}}
@@ -59,7 +59,17 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       volumes:
+{{- if $isIntel }}
+        - name: xpu-wheels
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/xpu-wheels"
+            type: DirectoryOrCreate
+{{- end }}
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -76,16 +86,6 @@ spec:
           configMap:
             name: audio-wrappers
             defaultMode: 0555
-{{- if $isIntel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-{{- end }}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -93,9 +93,22 @@ spec:
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/engine.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: RUN_STATE_GENERATION
               value: {{ include "audio.runStateGeneration" . | quote }}
             - name: ENGINE_KIND
@@ -149,28 +162,26 @@ spec:
               containerPort: {{ $enginePort }}
           # No readinessProbe: Ready at start so the app runs while the model downloads; llm-init gates /v1/*.
           volumeMounts:
+{{- if $isIntel }}
+            - name: xpu-wheels
+              mountPath: /cache/xpu-wheels
+{{- end }}
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: data
+              mountPath: /tmp
             - name: data
               mountPath: /cache/hf/modules
               subPath: hf-modules
             - name: data
               mountPath: /tmp/sgl-omni-home/.cache
               subPath: sgl-cache-uid1000
-            - name: data
-              mountPath: /tmp
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
-{{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-{{- end }}
             - name: dshm
               mountPath: /dev/shm
           resources:
