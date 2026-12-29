@@ -13,10 +13,10 @@
 {{- $gpuType = (.Values.GPU | default dict).Type | default "nvidia" -}}
 {{- end -}}
 {{- $isGb10 := or $gb10FromNodes (eq $gpuType "nvidia-gb10") -}}
-{{- /* intel-gpu = discrete Intel Arc (Xe2/Battlemage). Different image, different
-       CLI flags, and it needs /dev/dri + /sys/class/drm mounted by the chart —
-       the platform only binds the card, it does not inject the device nodes. */ -}}
 {{- $isIntel := eq $gpuType "intel-gpu" -}}
+{{- /* The launcher previously created these directories as root. Have Olares
+       prepare only these directories, without walking the model weights. */ -}}
+{{- $hubDirs := list "checkpoints" "clip" "clip_vision" "controlnet" "diffusion_models" "embeddings" "hypernetworks" "lora" "mmdets" "mmdets/bbox" "style_models" "text_encoders" "unet" "upscale_models" "vae" -}}
 {{- $memRequest := "20Gi" -}}
 {{- $memLimit := "70Gi" -}}
 {{- if $isGb10 -}}
@@ -51,7 +51,7 @@ metadata:
   labels:
     io.kompose.service: comfyui
   annotations:
-    applications.app.bytetrade.io/gpu-inject: "true"
+    applications.app.bytetrade.io/gpu-inject: "comfyui"
   # Primary workload: named after the release (== appid comfyuisharev3) for v3
   # workload verification. Service/selector labels stay io.kompose.service: comfyui.
   name: {{ .Release.Name }}
@@ -69,6 +69,10 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: comfyui
     spec:
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -133,7 +137,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: migrate-appdata
         image: {{ $image }}
         command:
@@ -186,20 +195,70 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: upversion
         image: {{ $image }}
         command:
           - sh
           - '-c'
-          - >-
-              chmod +x /runner-scripts/up-version-cp.sh; sh
-              /runner-scripts/up-version-cp.sh; rsync -av --update
-              /runner-scripts/ /root/runner-scripts/;
+          - |
+            set -e
+            # Keep the original profile. A root-owned workflow can be read but not saved
+            # by the launcher. Leave model weights, plugins and media in place.
+            python3 - <<'PY'
+            import os, shutil, tempfile
+            from pathlib import Path
+            parent = Path('/root/ComfyUI')
+            src = parent / 'user'
+            backup = parent / '.user-before-uid1000'
+            if src.is_symlink() or backup.is_symlink():
+                raise RuntimeError('Cannot migrate linked ComfyUI profile directories')
+            # Resume after interruption between the two renames.
+            if not src.exists() and backup.is_dir():
+                backup.rename(src)
+            if src.is_dir() and not backup.exists():
+                def needs_copy(path):
+                    return not path.is_symlink() and path.stat().st_uid == 0 and not os.access(path, os.W_OK)
+                if needs_copy(src) or any(needs_copy(p) for p in src.rglob('*')):
+                    with tempfile.TemporaryDirectory(prefix='.profile-', dir=parent) as tmp:
+                        stage = Path(tmp) / 'user'
+                        shutil.copytree(src, stage, symlinks=True)
+                        src.rename(backup)
+                        try:
+                            stage.rename(src)
+                        except BaseException:
+                            backup.rename(src)
+                            raise
+            PY
+            if [ -d /app/server/dist/locales ]; then
+              cp -R /app/server/dist/locales/. /launcher-locales/
+            fi
+            # Only the plugin index and its backup need to be writable. Keep
+            # the rest of the launcher's application code in the image.
+            index=/app/server/dist/controllers/plugin/all_nodes.mirrored.json
+            if [ -f "$index" ]; then
+              cp "$index" /launcher-index/all_nodes.mirrored.json
+            else
+              printf '{}\n' > /launcher-index/all_nodes.mirrored.json
+            fi
+            : > /launcher-index/all_nodes.mirrored.json.backup
+            bash /runner-scripts/up-version-cp.sh
+            rsync -av --update /runner-scripts/ /root/runner-scripts/
         resources: {}
         volumeMounts:
+          - name: launcher-locales
+            mountPath: /launcher-locales
+          - name: launcher-index
+            mountPath: /launcher-index
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -208,19 +267,25 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: installcomfyui
         image: {{ $image }}
         command:
           - sh
           - '-c'
           - >-
-            if [ ! -d /root/ComfyUI ]; then chmod u+x
-            /runner-scripts/download.sh; /runner-scripts/download.sh; fi
+            if [ ! -d /root/ComfyUI ]; then bash /runner-scripts/download.sh; fi
         resources: {}
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -229,7 +294,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       # Seed or merge extra_model_paths.yaml: keep user edits, fill missing default keys.
       - name: seed-extra-model-paths
         image: {{ $image }}
@@ -265,6 +335,8 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -273,7 +345,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       # Grant ComfyUI-Manager full install rights by default.
       # The main container starts ComfyUI with --listen (non-loopback), so Manager refuses every
       # install unless network_mode = personal_cloud and security_level is normal or below.
@@ -366,6 +443,8 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -374,7 +453,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: migrate-models-appcommon
         image: {{ $image }}
         command:
@@ -493,28 +577,20 @@ spec:
             mountPath: /legacy-model
           - name: modellib-hub
             mountPath: /app-common-model
+          {{- range $i, $dir := $hubDirs }}
+          - name: model-dir-{{ $i }}
+            mountPath: /app-common-model/{{ $dir }}
+          {{- end }}
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            # appData only — do not recurse appCommon shared model/I/O trees.
-            chown -R 1000:1000 /root
-        resources: {}
-        volumeMounts:
-          - name: appdata
-            mountPath: /root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: cleanup-folders
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -533,7 +609,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: fix-crystools-save
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -549,13 +630,18 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       containers:
         - env:
             - name: PGID
-              value: "0"
+              value: "1000"
             - name: PUID
-              value: "0"
+              value: "1000"
             - name: TZ
               value: Etc/UTC
             - name: CLI_ARGS
@@ -571,6 +657,12 @@ spec:
 {{- else }}
               value: '--disable-xformers --disable-cuda-malloc --front-end-version Comfy-Org/ComfyUI_frontend@v1.62.2'
 {{- end }}
+{{- if $isIntel }}
+            - name: ZE_AFFINITY_MASK
+              value: ""
+{{- end }}
+            - name: LOG_DIR
+              value: /app/logs
             - name: HOME
               value: /root
             - name: PIP_CACHE_DIR
@@ -650,9 +742,22 @@ spec:
                   apiVersion: v1
                   fieldPath: spec.nodeName
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: {{ $image }}
           name: comfyui
+          # Dependencies are baked into the image. The entrypoint's redundant
+          # npm install tries to modify the root-owned image at every boot.
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              startup=$(mktemp /tmp/launcher.XXXXXXXX)
+              sed 's@cd /app/server && npm install --production=false@cd /app/server@g' /app/start.sh > "$startup"
+              exec bash "$startup"
           ports:
             - containerPort: 8188
             - containerPort: 8190
@@ -666,8 +771,20 @@ spec:
               cpu: "4"
               memory: {{ $memLimit }}
           volumeMounts:
+            - name: launcher-logs
+              mountPath: /app/logs
+            - name: launcher-locales
+              mountPath: /app/server/dist/locales
+            - name: launcher-index
+              mountPath: /app/server/dist/controllers/plugin/all_nodes.mirrored.json
+              subPath: all_nodes.mirrored.json
+            - name: launcher-index
+              mountPath: /app/server/dist/controllers/plugin/all_nodes.mirrored.json.backup
+              subPath: all_nodes.mirrored.json.backup
             - name: appdata
               mountPath: /root
+            - name: comfy-tree
+              mountPath: /root/ComfyUI
             - name: modellib-hub
               mountPath: /mnt/olares-shared-model
             - name: output
@@ -675,18 +792,6 @@ spec:
             - name: input
               mountPath: /root/ComfyUI/input
 {{- if $isIntel }}
-            # Intel Arc: the accelerator binding owns the device cgroup entry for
-            # the assigned render node (there is no Intel device plugin, and
-            # `privileged: true` is NOT required — the sibling intel-gpu apps on
-            # this platform run unprivileged). What the binding does not do is
-            # create the nodes inside the container, so the chart mounts them.
-            # /sys/class/drm is mounted alongside /dev/dri because Level-Zero
-            # reads card name and topology from sysfs, not from the node alone.
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-              readOnly: true
             # Default /dev/shm in a container is 64MiB. ComfyUI's loader and
             # several custom nodes use shared memory; tmpfs-backed emptyDir is
             # what the other Intel apps on this platform do.
@@ -710,6 +815,12 @@ spec:
           imagePullPolicy: IfNotPresent
       restartPolicy: Always
       volumes:
+        - name: launcher-logs
+          emptyDir: {}
+        - name: launcher-locales
+          emptyDir: {}
+        - name: launcher-index
+          emptyDir: {}
         - name: script
           configMap:
             name: script
@@ -735,6 +846,12 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: {{ .Values.sharedlib }}/ai/comfyui
+        # Nested input/output mounts can create the parent as root.
+        # Expose it separately so Olares prepares it for UID 1000.
+        - name: comfy-tree
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ .Values.userspace.appData }}/comfyui/ComfyUI
         - name: appdata
           hostPath:
             type: DirectoryOrCreate
@@ -757,23 +874,17 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: {{ .Values.userspace.appCommon }}/comfyui/model
+        {{- range $i, $dir := $hubDirs }}
+        - name: model-dir-{{ $i }}
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ $.Values.userspace.appCommon }}/comfyui/model/{{ $dir }}
+        {{- end }}
         - name: volume-script
           configMap:
             name: script
             defaultMode: 420
 {{- if $isIntel }}
-        # Intel Arc device passthrough (same shape as the platform's other
-        # intel-gpu apps: vllmintelqwen359bv3, audioqwen3asr06v3).
-        # type: Directory (not DirectoryOrCreate) — the host must really have
-        # these; creating an empty dir would silently hide a missing driver.
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
