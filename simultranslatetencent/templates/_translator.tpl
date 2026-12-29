@@ -44,6 +44,10 @@ spec:
     metadata:
       labels: {io.kompose.network/chrome-default: "true", io.kompose.service: translator-engine}
     spec:
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       enableServiceLinks: false
       restartPolicy: Always
       volumes:
@@ -56,10 +60,6 @@ spec:
         - name: wrappers
           configMap: {name: translator-wrappers, defaultMode: 0555}
 {{- if $isIntel }}
-        - name: dri
-          hostPath: {path: /dev/dri, type: Directory}
-        - name: drm
-          hostPath: {path: /sys/class/drm, type: Directory}
         - name: dshm
           emptyDir: {medium: Memory, sizeLimit: 2Gi}
 {{- end }}
@@ -67,39 +67,35 @@ spec:
         - ip: "127.0.0.1"
           hostnames: [audio-engine]
       initContainers:
-        - name: init-chown
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown 1000:1000 /cache/hf/hub /cache/hf/hub/.locks && chown -R 1000:1000 /run/llm-init"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
         - name: init-data
           image: docker.io/beclab/aboveos-busybox:1.37.0
-          command: ["sh", "-ec", "mkdir -p /data/s2st && chown 1000:1000 /data /data/s2st"]
-          securityContext: {runAsUser: 0}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["sh", "-ec", "mkdir -p /data/s2st"]
           volumeMounts: [{name: data, mountPath: /data}]
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: {{ $cname }}
-{{- if not $isIntel }}
-          securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
-{{- end }}
           image: {{ $engineImage | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/s2st.sh"]
           env:
+            - {name: HOME, value: /tmp}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - {name: ENGINE_KIND, value: audio}
             - {name: MODEL_NAME, value: {{ $modelName | quote }}}
             - {name: MODEL_SOURCE, value: {{ $modelSource | quote }}}
@@ -124,8 +120,6 @@ spec:
             - {name: run-state, mountPath: /run/llm-init, readOnly: true}
             - {name: wrappers, mountPath: /wrappers, readOnly: true}
 {{- if $isIntel }}
-            - {name: dri, mountPath: /dev/dri}
-            - {name: drm, mountPath: /sys/class/drm, readOnly: true}
             - {name: dshm, mountPath: /dev/shm}
 {{- end }}
           resources:
@@ -143,8 +137,17 @@ spec:
 {{- end }}
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.29
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           env:
+            - {name: HOME, value: /tmp}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - name: ENGINE_KIND
               value: "audio"
             - name: MODEL_NAME
@@ -197,6 +200,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:

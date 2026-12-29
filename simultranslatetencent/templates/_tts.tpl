@@ -32,44 +32,27 @@ spec:
       labels: {io.kompose.service: tts-engine}
     spec:
       enableServiceLinks: false
-{{- if not $isIntel }}
-      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
-{{- end }}
       hostAliases:
         - ip: "127.0.0.1"
           hostnames: [audio-engine]
-      initContainers:
-        - name: init-chown
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown 1000:1000 /cache/hf/hub /cache/hf/hub/.locks && chown -R 1000:1000 /run/llm-init"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
-        - name: prepare-data
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command: [sh, -ec, 'mkdir -p /data && chown 1000:1000 /data']
-          securityContext: {runAsUser: 0}
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          volumeMounts:
-            - {name: data, mountPath: /data}
       containers:
         - name: audio-kokoro
           image: '{{ $image }}'
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: [/bin/sh, /wrappers/kokoro.sh]
           env:
+{{- if $isIntel }}
+            - {name: ZE_AFFINITY_MASK, value: ""}
+{{- end }}
+            - {name: HOME, value: /tmp}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - {name: ENGINE_KIND, value: audio}
             - {name: MODEL_NAME, value: '{{ $oe.MODEL_NAME | default "hexgrad/Kokoro-82M-v1.1-zh" }}'}
             - {name: MODEL_SOURCE, value: '{{ $oe.MODEL_SOURCE | default "hf://hexgrad/Kokoro-82M-v1.1-zh --revision 01e7505bd6a7a2ac4975463114c3a7650a9f7218" }}'}
@@ -97,8 +80,6 @@ spec:
             - {name: run-state, mountPath: /run/llm-init, readOnly: true}
             - {name: wrappers, mountPath: /wrappers, readOnly: true}
 {{- if $isIntel }}
-            - {name: dri, mountPath: /dev/dri}
-            - {name: drm, mountPath: /sys/class/drm, readOnly: true}
             - {name: dshm, mountPath: /dev/shm}
 {{- end }}
           resources:
@@ -116,6 +97,13 @@ spec:
 {{- end }}
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.29
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           env:
             - name: ENGINE_KIND
@@ -170,6 +158,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
@@ -189,10 +180,6 @@ spec:
         - name: wrappers
           configMap: {name: tts-wrappers, defaultMode: 0555}
 {{- if $isIntel }}
-        - name: dri
-          hostPath: {path: /dev/dri, type: Directory}
-        - name: drm
-          hostPath: {path: /sys/class/drm, type: Directory}
         - name: dshm
           emptyDir: {medium: Memory, sizeLimit: 2Gi}
 {{- end }}
