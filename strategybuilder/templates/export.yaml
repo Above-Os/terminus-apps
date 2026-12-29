@@ -1,0 +1,123 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: strategybuilder-export
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        linkerd.io/inject: disabled
+      labels:
+        gateway.olares.io/shared-caller-outbound: "false"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: export-strategies
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          command: ["python", "-I", "-c"]
+          args:
+            - |
+              # Stage the old app's own API export. Never execute strategy code.
+              import hashlib
+              import json
+              import os
+              import stat
+              import tempfile
+              from pathlib import Path
+              from urllib.parse import quote, urlencode
+              from urllib.request import build_opener, ProxyHandler
+
+              root = Path('/legacy')
+              out = Path('/transfer')
+              os.umask(0o077)
+              client = build_opener(ProxyHandler({}))
+
+              def signature(path):
+                  s = path.lstat()
+                  return [s.st_ino, s.st_size, s.st_mtime_ns]
+
+              def export(path, folder, name, metadata):
+                  before = signature(path)
+                  suffix = '/metadata' if metadata else ''
+                  query = urlencode({'output_dir': '/app/data/' + folder.relative_to(root).as_posix()})
+                  url = 'http://strategybuilder:8010/api/strategies/' + quote(name, safe='') + suffix + '?' + query
+                  with client.open(url, timeout=15) as response:
+                      item = json.load(response)
+                  if item['filename'] != name:
+                      raise ValueError('Strategy name mismatch')
+                  content = json.dumps(item['metadata'], ensure_ascii=False, indent=2) if metadata else item['source']
+                  data = content.encode('utf-8')
+                  if len(data) != before[1] or before != signature(path):
+                      raise ValueError('Export changed or does not match the original size')
+                  key = hashlib.sha256(data).hexdigest()
+                  with tempfile.NamedTemporaryFile(dir=out, delete=False) as f:
+                      f.write(data)
+                      f.flush()
+                      os.fsync(f.fileno())
+                  os.replace(f.name, out / key)
+                  return [before, key]
+
+              def fail(error):
+                  raise error
+
+              files = {}
+              for directory, dirs, names in os.walk(root, onerror=fail):
+                  p = Path(directory)
+                  if p == root:
+                      dirs[:] = [d for d in dirs if d != '.uid-transfer']
+                  for filename in names:
+                      if not filename.endswith(('.py', '.meta.json')):
+                          continue
+                      path = p / filename
+                      info = path.lstat()
+                      if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                          raise ValueError('Unexpected strategy file type')
+                      if info.st_uid != 0 or os.access(path, os.R_OK):
+                          continue
+                      meta = filename.endswith('.meta.json')
+                      if meta and (p.name != '.strategy_builder' or not filename.endswith('.py.meta.json')):
+                          raise ValueError('Unknown metadata layout')
+                      files[path.relative_to(root).as_posix()] = export(
+                          path, p.parent if meta else p, filename.removesuffix('.meta.json'), meta)
+              if files:
+                  with tempfile.NamedTemporaryFile(dir=out, delete=False) as f:
+                      f.write(json.dumps(files).encode())
+                      f.flush()
+                      os.fsync(f.fileno())
+                  os.replace(f.name, out / 'index.json')
+              print('Staged', len(files), 'private files')
+
+          volumeMounts:
+            - name: legacy
+              mountPath: /legacy
+              readOnly: true
+            - name: transfer
+              mountPath: /transfer
+      volumes:
+        - name: legacy
+          hostPath:
+            path: '{{ .Values.userspace.appData }}'
+            type: DirectoryOrCreate
+        - name: transfer
+          hostPath:
+            path: '{{ .Values.userspace.appData }}/.uid-transfer'
+            type: DirectoryOrCreate
