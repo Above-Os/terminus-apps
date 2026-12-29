@@ -99,6 +99,10 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -117,14 +121,10 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
+        - name: openvino-cache
           hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
+            path: "{{ .Values.userspace.appCache }}/openvino_cache"
+            type: DirectoryOrCreate
         - name: dshm
           emptyDir:
             medium: Memory
@@ -133,9 +133,22 @@ spec:
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/qwen.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: RUN_STATE_GENERATION
               value: {{ include "audio.runStateGeneration" . | quote }}
             - name: ENGINE_KIND
@@ -211,10 +224,8 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
+            - name: openvino-cache
+              mountPath: /cache/hf/openvino_cache
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
