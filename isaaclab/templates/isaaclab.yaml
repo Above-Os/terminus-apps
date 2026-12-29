@@ -21,59 +21,123 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: isaaclab
         bytetrade.io/terminal: isaaclab
+        applications.app.bytetrade.io/macvlan-init: "true"
     spec:
-      shareProcessNamespace: true
-      containers:
-        - name: preload-cover
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/os
+                operator: In
+                values: [linux]
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+      initContainers:
+        - name: prepare-isaaclab
           image: docker.io/beclab/nvidia-isaac-lab:3.0.0-rc1-uv1
-          command: [ "/bin/bash" ]
+          command: [ "/bin/bash", "-c" ]
           args:
-            - "-c"
             - |
-              echo "preload-cover started" >&2
-              needle="isaaclab-""hold"
-              covered=""
-              while true; do
-                target=""
-                for p in /proc/[0-9]*; do
-                  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)
-                  case "$cmd" in
-                    *"$needle"*) target=${p#/proc/}; break ;;
-                  esac
+              set -eu
+              owner="$(id -u isaaclab):$(id -g isaaclab)"
+              cd /run/isaaclab
+              # Retried init containers share emptyDir. Never rewrite a handed-off home.
+              if [ ! -d ready ]; then
+                # Only this init container can see the unpublished staging directory.
+                stage=/run/isaaclab/.stage
+                discard_stage() {
+                  if [ -d "$stage" ] && [ ! -L "$stage" ]; then
+                    # Reclaim directories handed off just before an interrupted rename.
+                    find -P "$stage" -xdev -type d ! -uid 0 -exec chown -h 0:0 -- {} +
+                    find -P "$stage" -xdev -depth -delete
+                  fi
+                }
+                discard_stage
+                mkdir -m 700 "$stage"
+                trap discard_stage EXIT
+                cd "$stage"
+                # Replace the cross-container bind mount with an empty preload list.
+                : > ld.so.preload
+                mkdir -p home/.cache/nvidia home/.nv home/.nvidia-omniverse home/.local/share/ov
+                for file in .bashrc .profile; do
+                  if [ -r "/root/$file" ]; then cp "/root/$file" "home/$file"; fi
                 done
-                if [ -z "$target" ]; then
-                  sleep 0.5
-                  continue
-                fi
-                src=$(nsenter -t "$target" -m -- findmnt -n -o SOURCE /etc/ld.so.preload 2>/dev/null || true)
-                case "$src" in
-                  *null*)
-                    if [ "$covered" != "$target" ]; then
-                      echo "already covered pid=$target src=$src" >&2
-                      covered=$target
-                    fi
-                    sleep 2
-                    continue
-                    ;;
-                esac
-                uid=$(awk '/^Uid:/ {print $2}' /proc/"$target"/status)
-                gid=$(awk '/^Gid:/ {print $2}' /proc/"$target"/status)
-                echo "covering pid=$target uid=$uid src=${src}" >&2
-                nsenter -t "$target" -m -- chown "$uid:$gid" /root /workspace/isaaclab /workspace/isaaclab/isaaclab.sh /isaac-sim/runheadless.sh || echo "chown failed pid=$target" >&2
-                nsenter -t "$target" -m -- chmod 755 /root || true
-                nsenter -t "$target" -m -- bash -c 'src=/isaac-sim/kit/python/lib/python3.12/site-packages/isaacteleop/cloudxr/native; for bin in /isaac-sim/extscache/omni.kit.livestream.webrtc-*/bin; do ln -sfn "$src/libNvStreamBase.so" "$bin/libNvStreamBase.so" && ln -sfn "$src/libcudart.so.12" "$bin/libcudart.so.12" || exit 1; done' || echo "webrtc link failed pid=$target" >&2
-                if nsenter -t "$target" -m -- mount --bind /dev/null /etc/ld.so.preload; then
-                  echo "mount ok pid=$target" >&2
-                  covered=$target
-                  nsenter -t "$target" -m -- chown -R "$uid:$gid" /isaac-sim/kit/cache /root/.cache /root/.nv /root/.nvidia-omniverse /root/.local /root/Documents || echo "cache chown failed pid=$target" >&2
-                else
-                  echo "mount failed pid=$target" >&2
-                fi
-                sleep 1
-              done
+                chmod 755 home
+                # Generate the launcher once, before exposing it to the app.
+                awk '
+                  /^EXTRA_FLAGS=""[[:space:]]*$/ {
+                    count++
+                    print ". /run/isaaclab/stream-env.sh || exit 1"
+                    print "pkill -f ^/usr/local/bin/hub >/dev/null 2>&1 || true"
+                    print "sleep 0.5"
+                  }
+                  { print }
+                  END {
+                    if (count != 1) {
+                      print "Isaac Lab: expected one EXTRA_FLAGS in runheadless.sh" > "/dev/stderr"
+                      exit 1
+                    }
+                  }
+                ' /isaac-sim/runheadless.sh > runheadless.sh
+                chmod 755 runheadless.sh
+                /bin/sh -n runheadless.sh
+                # The 3.0.0-rc1 Warp extension links to this de-duplicated teleop file.
+                rel=isaacteleop/retargeters/joint_space/__init__.py
+                mod=/isaac-sim/exts/isaacsim.replicator.teleop/pip_prebundle/$rel
+                if [ ! -f "$mod" ]; then mod=/isaac-sim/kit/python/lib/python3.12/site-packages/$rel; fi
+                cp "$mod" warp-init.py
+                # Keep both links in the same WebRTC bin directory as the original.
+                cp -a --no-preserve=ownership /isaac-sim/extscache/omni.kit.livestream.webrtc-10.7.0+110.1.2.lx64.r.cp312/bin/. webrtc-bin/
+                src=/isaac-sim/kit/python/lib/python3.12/site-packages/isaacteleop/cloudxr/native
+                for lib in libNvStreamBase.so libcudart.so.12; do
+                  test -f "$src/$lib"
+                  ln -sfn "$src/$lib" "webrtc-bin/$lib"
+                done
+                cat > stream-env.sh <<'ENV'
+              # Preserve the node address when Olares has not attached net1.
+              if [ -e /sys/class/net/net1 ]; then
+                overlay_ip=$(/isaac-sim/kit/python/bin/python3 -I -S - <<'PY'
+              import fcntl, socket, struct
+              with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                  addr = fcntl.ioctl(sock, 0x8915, struct.pack('256s', b'net1'))
+                  print(socket.inet_ntoa(addr[20:24]))
+              PY
+                ) || return 1
+                export PUBLIC_IP="$overlay_ip" ISAACSIM_HOST="$overlay_ip"
+                unset overlay_ip
+              fi
+              ENV
+                printf '\n. /run/isaaclab/stream-env.sh\n' >> home/.bashrc
+                chown -R "$owner" home runheadless.sh
+                chmod 755 .
+                cd /run/isaaclab
+                mv -T "$stage" ready
+                trap - EXIT
+              fi
+              # Traverse only accessible directories. Repair children before parents.
+              # A private cache owned by the app is checked by that user below.
+              (
+                set -eo pipefail
+                find -P /cache/* -xdev \
+                  \( \( -type d \( ! -readable -o ! -executable \) -prune \) -o -true \) \
+                  \( -type d -o \( -type f -links 1 \) \) ! -uid "${owner%:*}" -print0 |
+                  LC_ALL=C sort -zr | xargs -0 -r chown -h -- "$owner"
+              )
           securityContext:
             runAsUser: 0
-            privileged: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+          volumeMounts:
+            - name: isaaclab-runtime
+              mountPath: /run/isaaclab
+            {{- range $dir := list "kit-cache" "ov-cache" "pip-cache" "glcache" "computecache" "logs" "data" "documents" }}
+            - name: isaaclab-data
+              mountPath: /cache/{{ $dir }}
+              subPath: {{ $dir }}
+            {{- end }}
           resources:
             limits:
               cpu: 200m
@@ -81,37 +145,46 @@ spec:
             requests:
               cpu: 10m
               memory: 32Mi
+      containers:
         - name: isaaclab
           image: docker.io/beclab/nvidia-isaac-lab:3.0.0-rc1-uv1
           command: [ "/bin/bash" ]
           args:
             - "-c"
             - |
-              : isaaclab-hold
-              while true; do
-                src=$(findmnt -n -o SOURCE /etc/ld.so.preload 2>/dev/null || true)
-                case "$src" in
-                  *null*) break ;;
-                esac
-                sleep 0.5
+              . /run/isaaclab/stream-env.sh || exit 1
+              # Isaac Sim 6.1 creates this directory under umask 0777 on first use.
+              shots=/root/Documents/Kit/shared/screenshots
+              if [ "$(realpath -m -- "$shots")" != "$shots" ]; then
+                printf 'Isaac Lab: unexpected screenshot path: %q\n' "$shots" >&2
+              else
+                if mkdir -p -m 0700 -- "$shots" && [ -O "$shots" ] && [ "$(stat -c %a -- "$shots")" = 0 ]; then
+                  chmod 0700 -- "$shots"
+                fi
+                if ! [ -d "$shots" ] || ! [ -w "$shots" ] || ! [ -x "$shots" ]; then
+                  printf 'Isaac Lab: screenshot directory not writable: %q\n' "$shots" >&2
+                fi
+              fi
+              # Only the app user can check its private subtrees. Keep unrelated
+              # user files intact and report any unresolved exceptions by path.
+              caches=(/isaac-sim/kit/cache /root/.cache/ov /root/.cache/pip \
+                /root/.cache/nvidia/GLCache /root/.nv/ComputeCache \
+                /root/.nvidia-omniverse/logs /root/.local/share/ov/data /root/Documents)
+              for cache in "${caches[@]}"; do
+                if ! [ -d "$cache" ] || ! [ -r "$cache" ] || ! [ -w "$cache" ] || ! [ -x "$cache" ]; then
+                  printf 'Isaac Lab: cache mount inaccessible: %q\n' "$cache" >&2
+                  exit 1
+                fi
               done
-              insert_hub_cleanup() {
-                file="$1"
-                needle="$2"
-                grep -q "pkill -x hub" "$file" && return 0
-                tmp=$(mktemp)
-                awk -v needle="$needle" '
-                  !done && $0 == needle {
-                    print "# stale omniverse hub keeps 49100/47998 after the previous Kit exits"
-                    print "pkill -f ^/usr/local/bin/hub >/dev/null 2>&1 || true"
-                    print "sleep 0.5"
-                    done = 1
-                  }
-                  { print }
-                ' "$file" > "$tmp" && cat "$tmp" > "$file" && rm -f "$tmp"
-              }
-              insert_hub_cleanup /isaac-sim/runheadless.sh 'EXTRA_FLAGS=""'
-              insert_hub_cleanup /workspace/isaaclab/isaaclab.sh 'set -e'
+              find -P "${caches[@]}" -xdev \
+                \( \( -type d \( ! -readable -o ! -executable \) \) -o \
+                   \( -type f ! -readable \) -o \
+                   \( \( -type d -o -type f \) ! -uid "$(id -u)" ! -writable \) \) \
+                -printf 'Isaac Lab: check cache permissions: %p\n' >&2 \
+                || echo 'Isaac Lab: cache inspection incomplete' >&2
+              unset cache caches
+              # Fail before starting the idle process if a launcher cannot be prepared.
+              set -e
               # uv's .venv exists so `uv run isaaclab` has an entrypoint. It is
               # not Isaac Sim's Python, and the CLI refuses that combination.
               # Both entrypoints below run this launcher, which keeps every
@@ -135,6 +208,13 @@ spec:
                       *sys.argv[2:],
                   ]
                   os.execv(cmd[0], cmd)
+
+              # Same Isaac Sim 6.1 assets, using S3's regional endpoint for training.
+              if sys.argv[1:2] == ["train"] and not os.getenv("ISAACSIM_ASSET_REGION_PROFILE"):
+                  os.environ.setdefault(
+                      "ISAACSIM_ASSET_ROOT",
+                      "https://omniverse-content-production.s3.us-west-2.amazonaws.com/Assets/Isaac/6.1",
+                  )
 
               import isaaclab.cli.utils as utils
 
@@ -165,27 +245,31 @@ spec:
                   if old not in text:
                       raise SystemExit("kit visualizer patch point missing")
                   path.write_text(text.replace(old, new, 1))
+
+              path = Path("/workspace/isaaclab/isaaclab.sh")
+              text = path.read_text()
+              hook = ". /run/isaaclab/stream-env.sh || exit 1"
+              launch = 'exec /isaac-sim/python.sh /workspace/isaaclab/.kit-cli.py "$@"'
+              old_launch = 'exec "$python_exe" -c "from isaaclab.cli import cli; cli()" "$@"'
+              lines = text.splitlines()
+              if hook not in lines:
+                  try:
+                      pos = next(i for i, line in enumerate(lines) if line.rstrip() == "set -e")
+                  except StopIteration:
+                      raise SystemExit(f"{path}: missing set -e") from None
+                  lines[pos:pos+1] = [hook, "pkill -f ^/usr/local/bin/hub >/dev/null 2>&1 || true",
+                                      "sleep 0.5", "set -e", "unset VIRTUAL_ENV", "unset CONDA_PREFIX"]
+              lines = [launch if line.rstrip() == old_launch else line for line in lines]
+              if lines.count(hook) != 1 or lines.count(launch) != 1:
+                  raise SystemExit(f"{path}: missing or duplicate launcher")
+              patched = "\n".join(lines) + "\n"
+              if patched != text:
+                  path.write_text(patched)
               PY
-              if ! grep -q ISAACLAB_KIT_CLI /workspace/isaaclab/isaaclab.sh; then
-                tmp=$(mktemp)
-                awk '
-                  !done && $0 == "set -e" {
-                    print
-                    print "# ISAACLAB_KIT_CLI: this uv venv is only the uv run entrypoint"
-                    print "unset VIRTUAL_ENV"
-                    print "unset CONDA_PREFIX"
-                    done = 1
-                    next
-                  }
-                  { print }
-                ' /workspace/isaaclab/isaaclab.sh > "$tmp" && cat "$tmp" > /workspace/isaaclab/isaaclab.sh && rm -f "$tmp"
-              fi
-              if grep -q 'from isaaclab.cli import cli; cli()' /workspace/isaaclab/isaaclab.sh; then
-                tmp=$(mktemp)
-                sed 's|^exec "\$python_exe" -c "from isaaclab.cli import cli; cli()" "\$@"|exec /isaac-sim/python.sh /workspace/isaaclab/.kit-cli.py "$@"|' /workspace/isaaclab/isaaclab.sh > "$tmp" && cat "$tmp" > /workspace/isaaclab/isaaclab.sh && rm -f "$tmp"
-              fi
+              /bin/bash -n /workspace/isaaclab/isaaclab.sh
               cat > /workspace/isaaclab/.venv/bin/isaaclab << 'EOF'
               #!/bin/bash
+              . /run/isaaclab/stream-env.sh || exit 1
               pkill -f ^/usr/local/bin/hub >/dev/null 2>&1 || true
               sleep 0.5
               unset VIRTUAL_ENV
@@ -198,8 +282,12 @@ spec:
               export PYTHONPATH="/workspace/isaaclab/source/isaaclab:${PYTHONPATH}"
               exec /isaac-sim/python.sh /workspace/isaaclab/.kit-cli.py "$@"
               EOF
+              /bin/bash -n /workspace/isaaclab/.venv/bin/isaaclab
               chmod +x /workspace/isaaclab/.venv/bin/isaaclab
-              sleep infinity
+              # Without a shared PID namespace, PID 1 must handle termination.
+              trap 'exit 0' TERM INT
+              sleep infinity &
+              wait "$!"
           env:
             - name: PATH
               value: /usr/local/bin:/root/.local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -238,6 +326,27 @@ spec:
             - containerPort: 47998
               protocol: UDP
           volumeMounts:
+            - name: isaaclab-runtime
+              mountPath: /isaac-sim/exts/isaacsim.replicator.teleop/pip_prebundle/isaacteleop/retargeters/joint_space/__init__.py
+              subPath: ready/warp-init.py
+              readOnly: true
+            - name: isaaclab-runtime
+              mountPath: /etc/ld.so.preload
+              subPath: ready/ld.so.preload
+              readOnly: true
+            - name: isaaclab-runtime
+              mountPath: /run/isaaclab/stream-env.sh
+              subPath: ready/stream-env.sh
+              readOnly: true
+            - name: isaaclab-runtime
+              mountPath: /root
+              subPath: ready/home
+            - name: isaaclab-runtime
+              mountPath: /isaac-sim/runheadless.sh
+              subPath: ready/runheadless.sh
+            - name: isaaclab-runtime
+              mountPath: /isaac-sim/extscache/omni.kit.livestream.webrtc-10.7.0+110.1.2.lx64.r.cp312/bin
+              subPath: ready/webrtc-bin
             - mountPath: /isaac-sim/kit/cache
               name: isaaclab-data
               subPath: kit-cache
@@ -264,6 +373,8 @@ spec:
               subPath: documents
       restartPolicy: Always
       volumes:
+        - name: isaaclab-runtime
+          emptyDir: {}
         - name: isaaclab-data
           hostPath:
             type: DirectoryOrCreate
