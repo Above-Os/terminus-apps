@@ -36,6 +36,10 @@ spec:
     metadata:
       labels: {io.kompose.network/chrome-default: "true", io.kompose.service: audio-engine}
     spec:
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -47,25 +51,20 @@ spec:
         - name: wrappers
           configMap: {name: audio-wrappers, defaultMode: 0555}
 {{- if $isIntel }}
-        - name: dri
-          hostPath: {path: /dev/dri, type: Directory}
-        - name: drm
-          hostPath: {path: /sys/class/drm, type: Directory}
         - name: dshm
           emptyDir: {medium: Memory, sizeLimit: 2Gi}
 {{- end }}
       initContainers:
         - name: init-data
           image: docker.io/beclab/aboveos-busybox:1.37.0
-{{- if $isIntel }}
-          command: ["sh", "-ec"]
-          args:
-            - |
-              mkdir -p /data/s2st && chown 1000:1000 /data /data/s2st
-{{- else }}
-          command: ["sh", "-ec", "mkdir -p /data/s2st && chown 1000:1000 /data /data/s2st"]
-{{- end }}
-          securityContext: {runAsUser: 0}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["sh", "-ec", "mkdir -p /data/s2st"]
           volumeMounts: [{name: data, mountPath: /data}]
           resources:
             requests: {cpu: 10m, memory: 16Mi}
@@ -73,9 +72,17 @@ spec:
 {{- if $isIntel }}
         - name: prepare-recognition
           image: docker.io/beclab/audio-qwen-ov:deps-d0340c886079
-          securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: [/bin/sh, /wrappers/prepare-recognition.sh]
           env:
+            - {name: HOME, value: /tmp}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - {name: WRAPPER_COMMON, value: /run/llm-init/wrappers/common.sh}
             - {name: RUN_DIR, value: /run/llm-init}
             - {name: HF_HUB_OFFLINE, value: "1"}
@@ -91,13 +98,19 @@ spec:
 {{- end }}
       containers:
         - name: {{ $cname }}
-{{- if not $isIntel }}
-          securityContext: {runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true}
-{{- end }}
           image: {{ $engineImage | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/s2st.sh"]
           env:
+            - {name: HOME, value: /tmp}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - {name: ENGINE_KIND, value: audio}
             - {name: MODEL_NAME, value: {{ $modelName | quote }}}
             - {name: MODEL_SOURCE, value: {{ $modelSource | quote }}}
@@ -122,8 +135,6 @@ spec:
             - {name: run-state, mountPath: /run/llm-init, readOnly: true}
             - {name: wrappers, mountPath: /wrappers, readOnly: true}
 {{- if $isIntel }}
-            - {name: dri, mountPath: /dev/dri}
-            - {name: drm, mountPath: /sys/class/drm, readOnly: true}
             - {name: dshm, mountPath: /dev/shm}
 {{- end }}
           resources:
