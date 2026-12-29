@@ -72,11 +72,22 @@ spec:
             - name: TZ
               value: {{ get $env "TZ" | default "Etc/UTC" | quote }}
           command:
-            - nginx
-            - -g
-            - "daemon off;"
+            - /bin/sh
+            - -ec
+            - |
+              sed -e '/^user /d' -e 's|/etc/nginx/conf.d/\*.conf|/run/default.conf|' \
+                  -e 's|/var/log/nginx/error.log|/dev/stderr|' -e 's|/var/log/nginx/access.log|/dev/stdout|' \
+                  /etc/nginx/nginx.conf > /run/nginx.conf
+              sed 's/listen 80 default_server/listen 8080 default_server/' \
+                  /etc/nginx/conf.d/default.conf > /run/default.conf
+              exec nginx -c /run/nginx.conf -g 'daemon off;'
           securityContext:
-            privileged: false
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             limits:
               cpu: 50m
@@ -86,7 +97,7 @@ spec:
               memory: 50Mi
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
               protocol: TCP
         - name: terminal
           image: beclab/terminal:v0.0.14
@@ -109,7 +120,12 @@ spec:
             - --container=valheim
             - --v=3
           securityContext:
-            privileged: false
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           resources:
             limits:
               cpu: 100m
@@ -136,4 +152,4 @@ spec:
     - name: terminal
       protocol: TCP
       port: 80
-      targetPort: 80
+      targetPort: http
