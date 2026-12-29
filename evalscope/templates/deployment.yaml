@@ -21,31 +21,6 @@ spec:
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
-      initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              for d in /data /data/outputs /data/config /data/bootstrap /cache /cache/runtime /cache/huggingface /cache/modelscope /cache/pip /cache/home; do
-                mkdir -p "$d"
-                chown 1000:1000 "$d"
-              done
-          securityContext:
-            runAsUser: 0
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: data
-              mountPath: /data
-            - name: cache
-              mountPath: /cache
       containers:
         - name: evalscope
           image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
@@ -53,6 +28,7 @@ spec:
           command: ["/bin/bash", "/startup/bootstrap.sh"]
           workingDir: /data
           securityContext:
+            runAsNonRoot: true
             runAsUser: 1000
             runAsGroup: 1000
             allowPrivilegeEscalation: false
@@ -110,6 +86,18 @@ spec:
               mountPath: /data
             - name: cache
               mountPath: /cache
+            - name: cache
+              mountPath: /cache/home
+              subPath: home
+            - name: cache
+              mountPath: /cache/huggingface
+              subPath: huggingface
+            - name: cache
+              mountPath: /cache/modelscope
+              subPath: modelscope
+            - name: cache
+              mountPath: /cache/pip
+              subPath: pip
       volumes:
         - name: startup
           configMap:
