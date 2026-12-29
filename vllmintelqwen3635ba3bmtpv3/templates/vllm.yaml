@@ -22,8 +22,8 @@
 # the shared run-state dir, then serves --model "$MODEL_NAME" on :8000. llm-init
 # reverse-proxies http://vllm:8000 via the "vllm" Service below.
 # Shared hostPath volumes (read-only here, llm-init owns writes): hf-cache
-# (/cache/hf/hub), run-state (sentinel handshake). vllm-cache lives as a subdir
-# of the same appCommon/huggingface store (sibling to models--*).
+# (/cache/hf/hub), run-state (sentinel handshake). The writable compilation cache lives
+# in appCache, separate from the shared read-only weights.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,7 +54,13 @@ spec:
         gpu.bytetrade.io/limited-gpu-memory: "{{ $gpuMiB }}Mi"
     spec:
       restartPolicy: Always
+      securityContext:
+        supplementalGroups: [993]
       volumes:
+        - name: compiled-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/vllm"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -80,17 +86,15 @@ spec:
       containers:
         - name: vllm
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "/llm-init/wrappers/vllm.sh"]
-          # CAP_PERFMON lets the xe driver report used VRAM to this process. On
-          # pre-7.x kernels (seen on 6.14) it reports used=0 to unprivileged
-          # callers, so torch.xpu.mem_get_info() returns free == total, vLLM
-          # sizes the KV cache as if the weights took no memory (28.1 GiB
-          # instead of 7.43 GiB) and the allocation fails with XPU OOM.
-          securityContext:
-            capabilities:
-              add:
-                - PERFMON
           env:
             - name: ENGINE_KIND
               value: vllm
@@ -114,6 +118,14 @@ spec:
             # skip the Hub entirely instead of HEADing it for every missing file.
             - name: HF_HUB_OFFLINE
               value: "1"
+            - name: HOME
+              value: /tmp
+            - name: LOGNAME
+              value: vllm
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /cache/vllm/torchinductor
+            - name: TRITON_HOME
+              value: /cache/vllm
             - name: VLLM_CACHE_ROOT
               value: /cache/vllm
             - name: PYTHONUNBUFFERED
@@ -142,9 +154,8 @@ spec:
             - name: hf-cache
               mountPath: /cache/hf/hub
               readOnly: true
-            - name: hf-cache
+            - name: compiled-cache
               mountPath: /cache/vllm
-              subPath: vllm-cache
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
