@@ -56,6 +56,10 @@ spec:
 {{- end }}
     spec:
       restartPolicy: Always
+{{- if $isIntelGpu }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -70,14 +74,6 @@ spec:
             name: llm-init-wrappers
             defaultMode: 0555
 {{- if $isIntelGpu }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
@@ -86,6 +82,13 @@ spec:
       containers:
         - name: llamacpp
           image: {{ $engineImage | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
@@ -140,10 +143,6 @@ spec:
               mountPath: /llm-init/wrappers
               readOnly: true
 {{- if $isIntelGpu }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
