@@ -1,3 +1,7 @@
+{{- /* A previous ComfyUI installation may have created root-owned
+       model directories. Let Olares prepare only the directories this
+       app writes to. The model files themselves are left untouched. */ -}}
+{{- $modelDirs := list "diffusion_models" "vae" ".llm-init-verified" }}
 # One Pod, three containers talking over localhost:
 #   web      nginx: the only entrance; shell page, Easy UI, /console/ and /comfy/ proxies
 #   console  llm-init comfyui mode: downloads models, probes ComfyUI, /api/status
@@ -56,7 +60,7 @@ spec:
           capabilities:
             drop: ["ALL"]
         command:
-        - python
+        - {{ ternary "python" "python3" $xpu }}
         - -c
         - |
           import os
@@ -153,15 +157,18 @@ spec:
         - sh
         - -ec
         - |
-          for d in diffusion_models vae .llm-init-verified; do
-            mkdir -p "/models/$d"
+          # Only check the directories allocated to this model.
+          for d in {{ join " " $modelDirs }}; do
+            test -w "/models/$d" || { echo "Not writable: /models/$d" >&2; exit 1; }
           done
           for d in output db studio console; do
             mkdir -p "/data/appData/$d"
           done
         volumeMounts:
-        - name: models
-          mountPath: /models
+        {{- range $i, $dir := $modelDirs }}
+        - name: model-dir-{{ $i }}
+          mountPath: /models/{{ $dir }}
+        {{- end }}
         - name: app-data
           mountPath: /data/appData
       containers:
@@ -417,6 +424,12 @@ spec:
           mountPath: {{ $root }}/custom_nodes/comfyapp/flows/upscale.api.json
           subPath: flow-upscale.api.json
       volumes:
+      {{- range $i, $dir := $modelDirs }}
+      - name: model-dir-{{ $i }}
+        hostPath:
+          path: {{ $.Values.userspace.appCommon }}/comfyui/model/{{ $dir }}
+          type: DirectoryOrCreate
+      {{- end }}
       - name: files
         configMap:
           name: utilityseedvr23bint8upsca467c2-files
