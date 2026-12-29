@@ -76,46 +76,10 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
-      initContainers:
-        - name: repair-shared-voice-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          securityContext:
-            runAsUser: 0
-            allowPrivilegeEscalation: false
-          command:
-            - sh
-            - -ec
-            - |
-              cd /data/shared-voices
-              # Use the same lock as the engine while repairing published voice cards.
-              if [ -L .voices.lock ] || { [ -e .voices.lock ] && [ ! -f .voices.lock ]; }; then
-                echo 'Invalid shared voice lock file' >&2
-                exit 1
-              fi
-              (
-                flock -x 9
-                chown -h 1000:1000 . .voices.lock
-                chmod g+rwxs .
-                chmod 0660 .voices.lock
-                for card in ./*; do
-                  [ "$card" != ./pending ] && [ -d "$card" ] && [ ! -L "$card" ] || continue
-                  [ -f "$card/meta.json" ] && [ ! -L "$card/meta.json" ] || continue
-                  chown -h 1000:1000 "$card"
-                  chmod g+rwxs "$card"
-                  for file in "$card/meta.json" "$card/prompt.wav" "$card/prompt.txt"; do
-                    [ -f "$file" ] && [ ! -L "$file" ] || continue
-                    [ "$(stat -c %h "$file")" -eq 1 ] || continue
-                    chown -h 1000:1000 "$file"
-                    chmod g+rw "$file"
-                  done
-                done
-              ) 9>>.voices.lock
-          volumeMounts:
-            - name: shared-voices
-              mountPath: /data/shared-voices
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -142,14 +106,6 @@ spec:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
@@ -158,9 +114,22 @@ spec:
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/breeze.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -227,10 +196,6 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
             - name: dshm
               mountPath: /dev/shm
 {{- end }}

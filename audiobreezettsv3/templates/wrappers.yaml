@@ -7,6 +7,18 @@ metadata:
   labels:
     io.kompose.service: audio-engine
 data:
+  breeze-ov.py: |
+    import runpy
+    import torch
+
+    # OpenVINO still calls the public tracing API missing in torch 2.16.
+    if not hasattr(torch.jit, "trace"):
+        from torch.jit import _trace
+        torch.jit.trace = _trace.trace
+        torch.jit.trace_module = _trace.trace_module
+
+    runpy.run_module("wrapper.app", run_name="__main__", alter_sys=True)
+
   breeze.sh: |
     #!/bin/sh
     set -eu
@@ -38,7 +50,10 @@ data:
 
     run_audio() {
         log "starting engine offline (audio-python -m wrapper.app)"
-        exec audio-python -m wrapper.app "$@"
+        case "$OLARES_GPU_MODE" in
+            intel|intel-gpu) exec audio-python /wrappers/breeze-ov.py "$@" ;;
+            *) exec audio-python -m wrapper.app "$@" ;;
+        esac
     }
 
     supervise_engine run_audio "$@"
