@@ -42,33 +42,40 @@ spec:
       enableServiceLinks: false
       terminationGracePeriodSeconds: 15
       initContainers:
-      # The platform creates these roots as root:root; the console and ComfyUI
-      # run as uid 1000. Never chown -R: subdirectories another app already
-      # owns would fail with EPERM and wedge the Pod in Init.
-      - name: fix-perms
+      # Olares prepares the mount roots. Only create missing subdirectories.
+      - name: prepare-dirs
         image: {{ .Values.images.busybox }}
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
         - sh
-        - -c
+        - -ec
         - |
-          root=/data/appCommon/comfyui/model
-          mkdir -p "$root" && chown 1000:1000 "$root"
           for d in clip diffusion_models vae .llm-init-verified; do
-            mkdir -p "$root/$d" && chown 1000:1000 "$root/$d"
+            mkdir -p "/models/$d"
           done
           for d in output db studio console; do
-            mkdir -p /data/appData/$d && chown 1000:1000 /data/appData/$d
+            mkdir -p "/data/appData/$d"
           done
-          mkdir -p /data/appCommon/Studio/imageqwenimage21studio && chown 1000:1000 /data/appCommon/Studio/imageqwenimage21studio
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        - name: models
+          mountPath: /models
         - name: app-data
           mountPath: /data/appData
       containers:
       - name: web
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: {{ .Values.images.web }}
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         ports:
@@ -93,6 +100,13 @@ spec:
             port: 8080
           periodSeconds: 10
       - name: console
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: {{ .Values.images.console }}
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         env:
@@ -134,8 +148,8 @@ spec:
             cpu: "2"
             memory: 512Mi
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        - name: models
+          mountPath: /data/appCommon/comfyui/model
         - name: app-data
           mountPath: /data/appData
         - name: files
@@ -147,13 +161,17 @@ spec:
             port: 8090
           periodSeconds: 20
       - name: comfyui
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         {{- if $xpu }}
         image: {{ .Values.images.comfyuiXpu }}
-        # Runs as the image's own user (root): /dev/dri/renderD* belongs to
-        # the host's render group, whose gid varies per machine. No explicit
-        # runAsUser: OPA denies an explicit UID 0 for images outside
-        # docker.io/beclab. torch.xpu.device_count() reads 0 before XPU init
+        # torch.xpu.device_count() reads 0 before XPU init
         # in a HAMi Pod (Level Zero Sysman cannot start), which would send
         # ComfyUI down its CUDA path, so XPU is initialized before main.py.
         workingDir: /llm/ComfyUI
@@ -170,8 +188,6 @@ spec:
           --enable-assets --database-url sqlite:////data/appData/db/comfyui.db
         {{- else }}
         image: {{ .Values.images.comfyui }}
-        securityContext:
-          runAsUser: 1000
         workingDir: /opt/ComfyUI
         # Same flags as FlowStudio's NVIDIA engine; /opt/ComfyUI is root-owned,
         # so writable dirs live on emptyDir and outputs on appData. The assets
@@ -249,8 +265,8 @@ spec:
             cpu: "12"
             memory: 46Gi
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        - name: models
+          mountPath: /data/appCommon/comfyui/model
         - name: app-data
           mountPath: /data/appData
         - name: comfy-run
@@ -354,9 +370,9 @@ spec:
       - name: files
         configMap:
           name: imageqwenimage21studio-files
-      - name: app-common
+      - name: models
         hostPath:
-          path: {{ .Values.userspace.appCommon }}
+          path: {{ .Values.userspace.appCommon }}/comfyui/model
           type: DirectoryOrCreate
       - name: app-data
         hostPath:
@@ -367,8 +383,6 @@ spec:
       - name: studio
         configMap:
           name: imageqwenimage21studio-studio
-      # kubelet creates this as root; fix-perms gives it to uid 1000 (app-service
-      # only does that for spec.runAsUser apps).
       - name: studio-files
         hostPath:
           path: {{ .Values.userspace.appCommon }}/Studio/imageqwenimage21studio
