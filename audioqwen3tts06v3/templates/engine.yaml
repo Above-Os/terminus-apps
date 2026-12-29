@@ -75,6 +75,10 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -92,16 +96,31 @@ spec:
           configMap:
             name: audio-wrappers
             defaultMode: 0555
+{{- if $isIntel }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+{{- end }}
       containers:
         - name: {{ $cname }}
-{{- if eq $gpuType "intel-gpu" }}
-          securityContext:
-            runAsUser: 0
-{{- end }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/qwen3tts.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -126,10 +145,6 @@ spec:
             - name: REQUIRED_GPU_MEMORY
               value: "{{ $gpuRaw }}"
 {{- end }}
-            - name: LOGNAME
-              value: audio
-            - name: HOME
-              value: /tmp
             - name: HF_HOME
               value: /cache/hf
             - name: HF_HUB_CACHE
@@ -169,6 +184,10 @@ spec:
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
+{{- if $isIntel }}
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
