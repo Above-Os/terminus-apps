@@ -15,9 +15,9 @@
 {{- $isCpuMode := or (eq $gpuType "cpu") (eq $gpuType "intel") -}}
 {{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
 {{- $isAmdGpu := eq $gpuType "amd-gpu" -}}
-{{- $needDri := or $isAmdGpu $isIntelGpu -}}
+{{- $isAmdOrIntelGpu := or $isAmdGpu $isIntelGpu -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
-{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $needDri) -}}
+{{- $needNvidiaGpumem := and (not $isCpuMode) (not $unifiedMem) (not $isAmdOrIntelGpu) -}}
 {{- $gpuMiB := include "paddleocrhybrid.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "6Gi") -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
@@ -49,7 +49,7 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
-{{- if $needDri }}
+{{- if $isAmdOrIntelGpu }}
       # AMD/Intel device plugins expose a card, not a VRAM resource. app-service
       # reads these annotations to preserve the selected memory quota.
       annotations:
@@ -77,15 +77,13 @@ spec:
             path: /dev/kfd
             type: CharDevice
 {{- end }}
-{{- if $needDri }}
+{{- if $isAmdGpu }}
         - name: dri
           hostPath:
             path: /dev/dri
             type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
+{{- end }}
+{{- if $isAmdOrIntelGpu }}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -96,10 +94,20 @@ spec:
         supplementalGroups:
           - 44
           - 992
+{{- else if $isIntelGpu }}
+      securityContext:
+        supplementalGroups: [993]
 {{- end }}
       containers:
         - name: llamacpp
           image: {{ $engineImage | quote }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
@@ -168,11 +176,11 @@ spec:
             - name: kfd
               mountPath: /dev/kfd
 {{- end }}
-{{- if $needDri }}
+{{- if $isAmdGpu }}
             - name: dri
               mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
+{{- end }}
+{{- if $isAmdOrIntelGpu }}
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
