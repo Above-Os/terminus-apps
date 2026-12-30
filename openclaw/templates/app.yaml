@@ -429,9 +429,23 @@ spec:
                       and "$include" not in agents and not custom_policy(cfg)
                       and not any(map(custom_policy, entries.values()))
                       and not any(map(custom_policy, agents.get("list", [])))):
-                  cfg.setdefault("tools", {})["sandbox"] = {
-                      "tools": {"alsoAllow": ["web_search", "web_fetch", "memory_search", "memory_get"]}
-                  }
+                  grants = ["web_search", "web_fetch"]
+                  # A channel groups["*"] default can admit unlisted groups.
+                  # Apply the tool restriction independently of channel admission.
+                  guard = "olares-private-memory"
+                  directory = "/opt/olares/private-memory"
+                  plugins = cfg.get("plugins", {})
+                  load = plugins.get("load", {})
+                  installed = plugins.get("entries", {})
+                  if (plugins.get("enabled", True) and not plugins.get("allow")
+                          and guard not in plugins.get("deny", []) and guard not in installed
+                          and not any("$include" in part for part in (plugins, load, installed))
+                          and directory not in load.get("paths", [])):
+                      plugins = cfg.setdefault("plugins", {})
+                      plugins.setdefault("load", {}).setdefault("paths", []).append(directory)
+                      plugins.setdefault("entries", {})[guard] = {"enabled": True}
+                      grants.extend(["memory_search", "memory_get"])
+                  cfg.setdefault("tools", {})["sandbox"] = {"tools": {"alsoAllow": grants}}
                   changed = True
           skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
           if "/remote/skills" not in skill_dirs:
@@ -533,6 +547,8 @@ spec:
         - {name: transient, mountPath: /tmp, subPath: private}
         - {name: migration, mountPath: /native, readOnly: true}
         - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/private-memory/openclaw.plugin.json, subPath: openclaw.plugin.json, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/private-memory/index.mjs, subPath: private-memory.mjs, readOnly: true}
         - {name: remote, mountPath: /remote, readOnly: true}
         - {name: remote, mountPath: /usr/local/bin/olares-cli, subPath: olares-cli, readOnly: true}
         - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
@@ -647,6 +663,14 @@ data:
     Use the same verified script in a signed-in interactive terminal. Run python3 migrate.py openclaw migrate or python3 migrate.py openclaw rollback. Review the pair and type the exact action and target ID shown. Enter cancels. Never pipe confirmation or use --confirm.
   migrate.py: |
 {{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
+  openclaw.plugin.json: |
+    {
+      "id": "olares-private-memory",
+      "activation": {"onStartup": true},
+      "configSchema": {"type": "object", "additionalProperties": false, "properties": {}}
+    }
+  private-memory.mjs: |
+{{ .Files.Get "private-memory.mjs" | indent 4 }}
   attachments.mjs: |
 {{ .Files.Get "migration/attachments.mjs" | indent 4 }}
   workspace.py: |
