@@ -5,8 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 
 function regular(path) {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  return stat?.isFile() && stat.nlink === 1 && realpathSync(path) === resolve(path);
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    return stat?.isFile() && stat.nlink === 1 && realpathSync(path) === resolve(path);
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP'].includes(err.code)) return false;
+    throw err;
+  }
 }
 
 // Use the persistent attachment copy instead of a temporary staging name.
@@ -17,17 +22,37 @@ const alternate = 'imported-attachments-' + id.slice(0, 20);
 const folder = lstatSync('workspace/' + alternate, { throwIfNoEntry: false })?.isDirectory()
   ? alternate : 'imported-attachments';
 
-// Change only generated attachment lines before the user's message. Keep
-// user content, inline file text and the UI's media:// references intact.
+// Only change the model projection. Keep visible messages and media:// URLs intact.
+const manual = /(?<![^\s"'‘“(\x60\[：])\/home\/node\/\.openclaw\/media\/inbound\/([\p{L}\p{M}\p{N}_-][\p{L}\p{M}\p{N}_.-]{0,254})(?=$|[\s"'’”\x60,;!?，。；！、？）)\]}])/gu;
+
+function remap(text) {
+  return text.replace(manual, (full, name) => {
+    // Require a direct child in both stores. Never resolve by basename alone.
+    const suffix = name.endsWith('.') ? '.' : '';
+    const file = suffix ? name.slice(0, -1) : name;
+    if (suffix && regular('media/inbound/' + name)) return full;
+    const copy = folder + '/' + file;
+    return regular('media/inbound/' + file) && regular('workspace/' + copy) ? copy + suffix : full;
+  });
+}
+
 const legacy = /^(\[media attached: )\/home\/node\/\.openclaw\/workspace\/(media\/inbound\/openclaw-staged-[\da-f-]{36}\/input-([\w.-]+))(?= \([^)\n]+\) \| media:\/\/inbound\/\3(?: |]))/gm;
 function corrected(message) {
   const meta = message?.__openclaw;
   const hint = meta?.modelPromptProjection;
-  if (message?.role !== 'user' || hint?.version !== 1 || typeof hint.text !== 'string'
-      || !Array.isArray(meta.media) || typeof message.content !== 'string') return;
-  const boundary = hint.text.indexOf('\n' + message.content);
+  if (message?.role !== 'user' || typeof message.content !== 'string') return;
+  if (meta !== undefined && (!meta || typeof meta !== 'object' || Array.isArray(meta))) return;
+  if (hint !== undefined && (hint?.version !== 1 || typeof hint.text !== 'string')) return;
+  const text = hint?.text ?? message.content;
+  if (text === message.content) {
+    const mapped = remap(text);
+    if (mapped !== text) return mapped;
+    return;
+  }
+  if (!Array.isArray(meta.media)) return;
+  const boundary = text.indexOf('\n' + message.content);
   if (boundary < 0) return;
-  const header = hint.text.slice(0, boundary);
+  const header = text.slice(0, boundary);
   const fixed = header.replace(legacy, (full, label, relative, name) => {
     if (!meta.media.some(m => m?.url === 'media://inbound/' + name)) return full;
     if (name === '.' || name === '..') return full;
@@ -37,7 +62,8 @@ function corrected(message) {
     }
     return full;
   });
-  if (fixed !== header) return fixed + hint.text.slice(boundary);
+  const mapped = fixed + '\n' + remap(message.content) + text.slice(boundary + 1 + message.content.length);
+  if (mapped !== text) return mapped;
 }
 
 const store = 'agents/main/agent/openclaw-agent.sqlite';
@@ -47,8 +73,9 @@ try {
   db.exec('PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE');
   const rows = db.prepare(
     "SELECT session_id, seq, event_json, event_zstd FROM transcript_events WHERE message_role='user' " +
-    "AND (instr(event_json, '/home/node/.openclaw/workspace/media/inbound/') OR event_zstd IS NOT NULL)");
-  const patch = db.prepare("SELECT json_replace(?, '$.message.__openclaw.modelPromptProjection.text', ?) AS body");
+    "AND (instr(event_json, '/home/node/.openclaw/workspace/media/inbound/') OR " +
+    "instr(event_json, '/home/node/.openclaw/media/inbound/') OR event_zstd IS NOT NULL)");
+  const patch = db.prepare("SELECT json_set(?, '$.message.__openclaw.modelPromptProjection.version', 1, '$.message.__openclaw.modelPromptProjection.text', ?) AS body");
   const save = db.prepare('UPDATE transcript_events SET event_json=?, event_zstd=?, event_utf8_bytes=? WHERE session_id=? AND seq=?');
   let count = 0;
   for (const row of rows.iterate()) {
