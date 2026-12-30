@@ -1,15 +1,6 @@
-# One Pod, three containers talking over localhost:
-#   web       nginx: the only entrance. / is ACE Music's own page and API
-#             (acemusic on 127.0.0.1:23765), with the Olares overlay
-#             (overlay.css/js) injected into the page; while the service is
-#             not up yet it shows loading.html, which embeds the Model Console.
-#   console   llm-init comfyui mode: downloads the models in app-config.json
-#             (resumable, sha256-verified) into the shared models folder.
-#   acemusic  the only container with a GPU: an unmodified upstream build;
-#             files/entrypoint.sh waits for the console, then runs
-#             `acemusic serve` (BF16 vLLM language model, PyTorch DiT and decoder).
-# Models live in appCommon so every user's install shares one copy; the song
-# library, settings and caches go to appData.
+# The web entrance serves ACE assets and proxies per-user requests to
+# the loopback web listener. Router uses the separate console service.
+# Only the engine gets the GPU. It starts when model downloads finish.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -85,16 +76,37 @@ spec:
           capabilities:
             drop: ["ALL"]
         imagePullPolicy: {{ .Values.imagePullPolicy }}
-        args: ["comfyui"]
         env:
+        - name: ENGINE_KIND
+          value: comfyui
+        - name: MODEL_NAME
+          value: "ace-music-v1-flash"
+        - name: MODEL_MODE
+          value: music_generation
+        - name: RUN_DIR
+          value: /data/appData/console
+        {{- with (default dict .Values.bfl).username }}
+        - name: ACEMUSIC_LEGACY_OWNER
+          value: {{ . | quote }}
+        - name: ACEMUSIC_LEGACY_DIR
+          value: /data/appData/outputs/versions
+        {{- end }}
         - name: COMFY_APP_CONFIG
           value: /etc/comfy-app/app-config.json
         - name: COMFY_MODELS_DIR
           value: /data/appCommon/acemusic/models
-        # The console's "backend" probe asks GET <url>/system_stats; nginx
-        # answers that path with ACE Music's GET /api/info.
-        - name: COMFYUI_URL
-          value: http://127.0.0.1:8080/_acemusic/probe
+        - name: ACEMUSIC_URL
+          value: http://127.0.0.1:23765
+        - name: ACEMUSIC_WEB_PROXY_ADDR
+          value: "127.0.0.1:8091"
+        - name: ACEMUSIC_IDEMPOTENCY_TTL
+          value: "168h"
+        - name: ACEMUSIC_MAX_API_QUEUED
+          value: "8"
+        - name: ACEMUSIC_MAX_PER_USER_PENDING
+          value: "3"
+        - name: ACEMUSIC_MAX_WEB_GPU_OPS
+          value: "1"
         - name: PORT
           value: "8090"
         {{- $hfToken := (.Values.olaresEnv | default dict).HF_TOKEN | default "" }}
