@@ -428,6 +428,20 @@ data:
                 mark.write_text(f'sha256 {target.name}\n', encoding='utf-8')
 
 
+    def check_hy41_weights(root, weights, model, vision):
+        """Use the image's GGUF catalog for shard names, including GSQ's separate Engram."""
+        sys.path.insert(0, str(root))
+        from strata_control import hy4_gguf
+        required = hy4_gguf.shard_names(model)
+        if hy4_gguf.is_gsq_rco_build(model) and (weights / hy4_gguf.GSQ_RCO_ENGRAM_ALIAS).is_file():
+            required.remove(hy4_gguf.GSQ_RCO_ENGRAM_FILE)
+        if vision == 'yes' and not hy4_gguf.find_local_companion(weights, hy4_gguf.VISION_FILE):
+            required.append(hy4_gguf.VISION_FILE)
+        missing = [name for name in required if not (weights / name).is_file()]
+        if missing:
+            raise ValueError('Add missing Hy4.1-Flash files to MODEL_SOURCE: ' + ', '.join(missing))
+
+
     def prepare_ling_weights(root, weights):
         # Hugging Face hosts SQ-96 in two parts. setup.py accepts one whole file
         # in --gguf-dir; its joiner writes atomically and preserves the cache.
@@ -578,8 +592,12 @@ data:
         root = resolve_strata_root()
         app_base = Path(os.environ.get('STRATA_APP', '/opt/strata'))
         engine = family_engine(family)
+        hy41 = family == 'hy4-flash' and not model.startswith('SQ-')
         setup_opts = setup_options(root / 'setup.py')
         setup_flags, engine_flags, draft = split_engine_args(os.environ.get('ENGINE_ARGS', ''), setup_opts)
+        # setup.py accepts dfly2 as the selector for the Hy4.1 DFly2.1 weights.
+        if hy41 and draft == 'dfly2.1':
+            draft = 'dfly2'
         if family in ('ling-3.2-air', 'qwen4-35b-a3b') and draft in ('mtp', 'off'):
             if flag_value(setup_flags, '--mtp') is None:
                 setup_flags += ['--mtp', 'on' if draft == 'mtp' else 'off']
@@ -633,6 +651,9 @@ data:
         if vision not in ('yes', 'no'):
             raise ValueError('STRATA_VISION must be yes or no, got %r' % vision)
 
+        if hy41:
+            check_hy41_weights(root, data / 'weights', model, vision)
+
         setup_env = dict(os.environ)
         setup_env['STRATA_COMPONENTS_DIR'] = str(components_dir)
         config_dirs = [install_dir]
@@ -661,7 +682,7 @@ data:
         engine = config_engine(cfg)
         cfg['args'] = drop_pool_workers(cfg.get('args') or [])
         publish_model_name(cfg)
-        if engine == 'strata-hy4' and draft and draft != 'auto':
+        if engine == 'strata-hy4' and not hy41 and draft and draft != 'auto':
             cfg['drafting'] = draft                    # setup writes Hy4's default drafter whatever --drafter says
         elif engine in ('strata-engine', 'strata-q4-lite') and drafter == 'dflash2':
             fetch_dflash2(cfg, data, root)
