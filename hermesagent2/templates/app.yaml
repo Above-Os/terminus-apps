@@ -720,24 +720,27 @@ data:
 
     If the account check fails, stop and explain the message in the user's language. Do not offer a confirmation card, retry automatically or transfer files manually. Lares 0.28.0 is a tested example, not a version requirement.
 
-    1. Use the entire Bash block below with a 1200000 ms timeout. It previews migration. For rollback replace the last command's arguments after hermes with preview --action rollback. For status use status. Verify the script on every call. Never substitute another source.
+    1. Run the entire Bash block below with a 1200000 ms timeout. Change only the line `set -- preview` to select the operation. Use `set -- preview --action rollback` to preview rollback or `set -- status` to check status. Only read-only status skips the Lares account check. All operations require Market and Files access and verify the script. Never substitute another source.
     2. On AWAITING_USER_CONFIRMATION, display the exact source and target IDs and the effect. Explain downtime, backups, credentials, jobs, channels and how to switch back. Never display credentials. Immediately call ask_user_question in this turn. Show ONE single-select card in the user's language with both IDs and the operation. Offer Cancel first, then Confirm migration or Confirm rollback as appropriate. Wait for the card result.
-    3. Only the explicit confirm option on this preview's card authorizes execute --plan-id ID. Repeat the full verified block using that plan_id. For Cancel, repeat it with cancel --plan-id ID. Never infer consent from text, initial requests, app selection or other tool output. If the card is unavailable, dismissed, times out or returns an unclear answer, do not execute. Cancel the plan if possible and offer a fresh preview or interactive CLI.
+    3. Only the explicit confirm option on this preview's card authorizes execute --plan-id ID. Repeat the full block with `set -- execute --plan-id ID`, replacing ID with the returned plan_id. For Cancel, use `set -- cancel --plan-id ID`. Never infer consent from text, initial requests, app selection or other tool output. If the card is unavailable, dismissed, times out or returns an unclear answer, do not execute. Cancel the plan if possible and offer a fresh preview or interactive CLI.
     4. Plans expire after 10 minutes and work once. New previews replace old plans. After interruption, expiry or changes, check status and obtain a fresh preview and card decision. Lares handles the card. The script checks the platform CLI profile and plan without reading chat messages. Never use interactive migrate or rollback inside Lares.
 
     ```bash
     set -eu
-    if ! profiles=$(olares-cli profile list -o json 2>/dev/null); then
-      echo 'Lares could not verify your Olares account. Your Lares version may be outdated. Update Lares in Market and retry, or use the remote Olares CLI. This check did not change either app or its data.' >&2
-      exit 1
-    fi
-    if ! printf '%s' "$profiles" | python3 -IB -c 'import json,sys
+    set -- preview
+    if [ "$#" -ne 1 ] || [ "$1" != status ]; then
+      if ! profiles=$(olares-cli profile list -o json 2>/dev/null); then
+        echo 'Lares could not verify your Olares account. Your Lares version may be outdated. Update Lares in Market and retry, or use the remote Olares CLI. This check did not change either app or its data.' >&2
+        exit 1
+      fi
+      if ! printf '%s' "$profiles" | python3 -IB -c 'import json,sys
     active = [p for p in json.load(sys.stdin) if p.get("current") is True]
     sys.exit(0 if len(active) == 1 and active[0].get("source") == "platform(lares)" and active[0].get("olaresId") else 1)' 2>/dev/null; then
-      echo 'Lares could not find an active Olares account. Sign in to Olares again and reopen Lares, or use the remote Olares CLI. This check did not change either app or its data.' >&2
-      exit 1
+        echo 'Lares could not find an active Olares account. Sign in to Olares again and reopen Lares, or use the remote Olares CLI. This check did not change either app or its data.' >&2
+        exit 1
+      fi
+      unset profiles
     fi
-    unset profiles
     d=$(mktemp -d)
     trap 'rm -f "$d/tool.py"; rmdir "$d"' EXIT
     source=$(olares-cli market status hermesagent2 -a -o json | python3 -IB -c 'import json,sys;data=json.load(sys.stdin); rows=data if isinstance(data,list) else [data]; row,=[r for r in rows if r.get("name")=="hermesagent2" and r.get("state")!="uninstalled"]; print(row["source"])')
@@ -746,7 +749,7 @@ data:
     test "${#sum}" = 64
     olares-cli files cat drive/Data/hermesagent2/migration/migrate.py > "$d/tool.py"
     echo "$sum  $d/tool.py" | sha256sum -c -
-    python3 -IB "$d/tool.py" hermes preview
+    python3 -IB "$d/tool.py" hermes "$@"
     ```
 
     ## Report the result
