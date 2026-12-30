@@ -409,6 +409,8 @@ spec:
           sys.path.insert(0, "/check")
           from workspace import activate
           changed = activate(path.parent, cfg) or changed
+          from transfer import recover_exchange
+          recover_exchange(path.parent)
           skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
           if "/remote/skills" not in skill_dirs:
               skill_dirs.append("/remote/skills")
@@ -430,6 +432,7 @@ spec:
           limits: {cpu: '4', memory: 4Gi}
         volumeMounts:
         - {name: legacy-home, mountPath: /legacy-home, readOnly: true}
+        - {name: transfer, mountPath: /check/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: transfer, mountPath: /check/workspace.py, subPath: workspace.py, readOnly: true}
         - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
         - {name: transfer, mountPath: /check/attachments.mjs, subPath: attachments.mjs, readOnly: true}
@@ -758,11 +761,12 @@ data:
     def valid(name):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:txt|csv|json|md|pdf|png|jpg|whl|tgz)',name):
             raise ValueError("Unsupported file name")
-    def directory(base):
+    def directory(base,create=True):
         root=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try:
-            try:os.mkdir('exchange',0o700,dir_fd=root)
-            except FileExistsError:pass
+            if create:
+                try:os.mkdir('exchange',0o700,dir_fd=root)
+                except FileExistsError:pass
             return os.open('exchange',os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY,dir_fd=root)
         finally:os.close(root)
     def receive(fd,name,blob):
@@ -784,20 +788,51 @@ data:
             data=f.read(LIMIT+1)
             if len(data)>LIMIT:raise ValueError('Too large')
             return data
-    def worker(action,name):
-        fd=directory('/home/sandbox/workspace')
+    def worker(action,name,base):
+        fd=directory(base)
         if action=='put':
             data=sys.stdin.buffer.read(LIMIT+1)
             receive(fd,name,data)
             print(hashlib.sha256(data).hexdigest())
         else:sys.stdout.buffer.write(send(fd,name))
     # local client
+    def recover_exchange(profile,legacy=Path('/legacy-home/workspace')):
+        # Run once per installation, including profiles already using /workspaces.
+        # Never repopulate deleted files or re-import them into a later profile.
+        done=profile.parent/'.exchange-recovered'
+        if os.path.lexists(done):return
+        workspace=profile/'workspace'
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            try:
+                src=directory(legacy,create=False)
+            except (FileNotFoundError,NotADirectoryError):
+                src=None
+            if src is not None:
+                stack.callback(os.close,src)
+                workspace.mkdir(mode=0o700,exist_ok=True)
+                dst=directory(workspace)
+                stack.callback(os.close,dst)
+                for name in os.listdir(src):
+                    try:
+                        info=os.stat(name,dir_fd=src,follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):continue
+                        data=send(src,name)
+                    except (ValueError,PermissionError,FileNotFoundError):
+                        continue
+                    try:
+                        receive(dst,name,data)
+                    except FileExistsError:
+                        pass  # Keep both originals. The workspace copy takes precedence.
+                os.fsync(dst)
+        done.touch(mode=0o600,exist_ok=False)
+
     def transfer(action,name):
         valid(name)
         if action not in ('put','get'):raise ValueError(action)
         fd=directory(Path(os.environ.get('OPENCLAW_STATE_DIR') or os.environ['HERMES_HOME'])/'workspace')
         try:
-            src=Path(__file__).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+            src=Path(__file__).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:],"/home/sandbox/workspace")'
             cmd=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=8','-i','/remote/id','-p','2222','sandbox@sandbox',shlex.join(['python3','-I','-c',src,action,name])]
             blob=send(fd,name) if action=='put' else b''
             import tempfile
@@ -826,7 +861,7 @@ data:
     spec=spec_from_file_location('transfer','/opt/bridge/transfer.py')
     t=module_from_spec(spec)
     spec.loader.exec_module(t)
-    worker=Path(spec.origin).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+    worker=Path(spec.origin).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:],"{{ include "openclaw.mainScope" . }}/workspace")'
     ssh=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=6','-i','/remote/id','-p','2222','sandbox@sandbox']
     def bound():
         resource.setrlimit(resource.RLIMIT_FSIZE,(t.LIMIT+1,t.LIMIT+1))
@@ -1099,7 +1134,7 @@ data:
      el('p',t[7],box);
      const name=el('input','',box);name.placeholder=t[8];name.setAttribute('aria-label',t[9]);
      const get=el('button',t[10],box);
-     const dir='/home/sandbox/workspace/exchange/';
+     const dir='exchange/';
      el('small',t[11]+dir,box);
      const valid=/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(txt|csv|json|md|pdf|png|jpg|whl|tgz)$/;
      async function run(file){
