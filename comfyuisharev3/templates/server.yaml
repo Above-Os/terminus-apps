@@ -71,7 +71,7 @@ spec:
     spec:
 {{- if $isIntel }}
       securityContext:
-        supplementalGroups: [993]
+        supplementalGroups: [993, 994]
 {{- end }}
       affinity:
         nodeAffinity:
@@ -92,33 +92,16 @@ spec:
               LEGACY="$1"
               NEW="$2"
               LABEL="$3"
+              if [ -d "$NEW/.olares-comfy-io-migrated-v1" ]; then return 0; fi
               if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
                 echo "migrate-io: $LABEL legacy empty, skip"
                 return 0
               fi
               mkdir -p "$NEW"
               echo "migrate-io: rsync $LABEL sharedlib -> appCommon"
-              rsync -a --ignore-existing "$LEGACY/" "$NEW/"
-              echo "migrate-io: verifying $LABEL"
-              find "$LEGACY" -type f -exec sh -c '
-                src="$1"
-                NEW="$2"
-                LEGACY="$3"
-                rel="${src#$LEGACY/}"
-                dst="$NEW/$rel"
-                if [ ! -f "$dst" ]; then
-                  echo "migrate-io: verify failed, missing in new store: $rel (expected $dst)"
-                  exit 1
-                fi
-                src_size=$(wc -c < "$src" | tr -d " ")
-                dst_size=$(wc -c < "$dst" | tr -d " ")
-                if [ "$src_size" != "$dst_size" ]; then
-                  echo "migrate-io: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                  exit 1
-                fi
-              ' _ {} "$NEW" "$LEGACY" \;
-              echo "migrate-io: verification passed for $LABEL, removing legacy files"
-              find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
+              rsync -rl --safe-links --ignore-existing --chmod=Du+rwx,Fu+rw "$LEGACY/" "$NEW/"
+              # Leave legacy data intact. Existing destination files may have been edited.
+              mkdir "$NEW/.olares-comfy-io-migrated-v1"
               echo "migrate-io: $LABEL done"
             }
             migrate_dir /legacy-output /new-output output
@@ -152,38 +135,21 @@ spec:
             set -e
             LEGACY=/legacy-appdata
             NEW=/new-appdata
+            if [ -d "$NEW/.olares-comfy-appdata-migrated-v1" ]; then exit 0; fi
             if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
               echo "migrate-appdata: legacy store empty, skip"
               exit 0
             fi
             mkdir -p "$NEW"
             echo "migrate-appdata: rsync sharedlib/ai/comfyui -> appData/comfyui (excluding input/output)"
-            rsync -a --ignore-existing \
+            rsync -rl --safe-links --ignore-existing --chmod=Du+rwx,Fu+rw \
               --exclude='ComfyUI/output/' \
               --exclude='ComfyUI/output' \
               --exclude='ComfyUI/input/' \
               --exclude='ComfyUI/input' \
               "$LEGACY/" "$NEW/"
-            echo "migrate-appdata: verifying every legacy file exists in new store with same size"
-            find "$LEGACY" -type f ! -path "$LEGACY/ComfyUI/output/*" ! -path "$LEGACY/ComfyUI/input/*" -exec sh -c '
-              src="$1"
-              NEW="$2"
-              LEGACY="$3"
-              rel="${src#$LEGACY/}"
-              dst="$NEW/$rel"
-              if [ ! -f "$dst" ]; then
-                echo "migrate-appdata: verify failed, missing in new store: $rel (expected $dst)"
-                exit 1
-              fi
-              src_size=$(wc -c < "$src" | tr -d " ")
-              dst_size=$(wc -c < "$dst" | tr -d " ")
-              if [ "$src_size" != "$dst_size" ]; then
-                echo "migrate-appdata: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                exit 1
-              fi
-            ' _ {} "$NEW" "$LEGACY" \;
-            echo "migrate-appdata: verification passed, removing legacy appdata files"
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
+            # Leave legacy data intact. Existing destination files may have been edited.
+            mkdir "$NEW/.olares-comfy-appdata-migrated-v1"
             echo "migrate-appdata: done"
         resources: {}
         volumeMounts:
@@ -208,32 +174,77 @@ spec:
           - '-c'
           - |
             set -e
-            # Keep the original profile. A root-owned workflow can be read but not saved
-            # by the launcher. Leave model weights, plugins and media in place.
             python3 - <<'PY'
-            import os, shutil, tempfile
             from pathlib import Path
-            parent = Path('/root/ComfyUI')
-            src = parent / 'user'
-            backup = parent / '.user-before-uid1000'
-            if src.is_symlink() or backup.is_symlink():
-                raise RuntimeError('Cannot migrate linked ComfyUI profile directories')
-            # Resume after interruption between the two renames.
-            if not src.exists() and backup.is_dir():
-                backup.rename(src)
-            if src.is_dir() and not backup.exists():
-                def needs_copy(path):
-                    return not path.is_symlink() and path.stat().st_uid == 0 and not os.access(path, os.W_OK)
-                if needs_copy(src) or any(needs_copy(p) for p in src.rglob('*')):
-                    with tempfile.TemporaryDirectory(prefix='.profile-', dir=parent) as tmp:
-                        stage = Path(tmp) / 'user'
-                        shutil.copytree(src, stage, symlinks=True)
-                        src.rename(backup)
-                        try:
-                            stage.rename(src)
-                        except BaseException:
-                            backup.rename(src)
-                            raise
+            import os, shutil, stat, hashlib
+
+            def restore_access(parent, selected=None):
+                if parent.is_symlink():
+                    raise RuntimeError(f'Unexpected symlink {parent}')
+                vault = parent / '.uid1000-migration'
+                if vault.is_symlink() or (vault.exists() and vault.stat().st_uid != os.getuid()):
+                    raise RuntimeError(f'Unexpected migration directory {vault}')
+                vault.mkdir(mode=0o700, exist_ok=True)
+                # A root-owned directory can only be renamed within its current parent.
+                def backup(name):
+                    return parent / ('.pre-uid1000-' + hashlib.sha256(os.fsencode(name)).hexdigest())
+                for job in vault.iterdir():
+                    if job.is_symlink() or not job.is_dir():
+                        raise RuntimeError(f'Invalid migration entry {job}')
+                    old, tmp, live = backup(job.name), job/'copy', parent/job.name
+                    if old.is_symlink() or tmp.is_symlink() or live.is_symlink():
+                        raise RuntimeError(f'Unexpected link at {job}')
+                    if old.exists() and not live.exists():
+                        old.rename(live)
+                    if tmp.is_dir():
+                        shutil.rmtree(tmp)
+                    elif tmp.exists():
+                        tmp.unlink()
+
+                def blocked(p):
+                    return not p.is_symlink() and p.stat().st_uid == 0 and not os.access(p, os.W_OK)
+
+                def duplicate(a,b):
+                    if a.is_symlink():
+                        b.symlink_to(os.readlink(a))
+                    elif a.is_dir():
+                        b.mkdir(mode=0o700)
+                        for child in a.iterdir():
+                            duplicate(child,b/child.name)
+                    elif a.is_file():
+                        shutil.copyfile(a,b)
+                    else:
+                        raise RuntimeError(f'Unexpected special file {a}')
+                    if not a.is_symlink():
+                        st=a.stat()
+                        b.chmod(stat.S_IMODE(st.st_mode) & 0o777 | (0o700 if a.is_dir() else 0o600))
+                        os.utime(b,ns=(st.st_atime_ns,st.st_mtime_ns))
+
+                for live in list(parent.iterdir()):
+                    if live==vault or live.name.startswith('.pre-uid1000-') or live.is_symlink() or (selected and live.name not in selected):
+                        continue
+                    if not blocked(live) and not (live.is_dir() and any(blocked(p) for p in live.rglob('*'))):
+                        continue
+                    job=vault/live.name
+                    job.mkdir(mode=0o700,exist_ok=True)
+                    old,tmp=backup(live.name),job/'copy'
+                    duplicate(live,tmp)
+                    if old.exists():
+                        i=1
+                        while old.with_suffix('.'+str(i)).exists():
+                            i+=1
+                        old.rename(old.with_suffix('.'+str(i)))
+                    live.rename(old)
+                    try:
+                        tmp.rename(live)
+                    except BaseException:
+                        old.rename(live)
+                        raise
+
+            root = Path('/root/ComfyUI')
+            restore_access(root, {'user', 'custom_nodes'})
+            for name in ('input', 'output'):
+                restore_access(root/name)
             PY
             if [ -d /app/server/dist/locales ]; then
               cp -R /app/server/dist/locales/. /launcher-locales/
@@ -468,108 +479,19 @@ spec:
             set -e
             LEGACY=/legacy-model
             NEW=/app-common-model
+            if [ -d "$NEW/.olares-comfy-models-migrated-v1" ]; then exit 0; fi
             if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
               echo "migrate-models: legacy store empty, skip"
               exit 0
             fi
             mkdir -p "$NEW"
-            # Move file-by-file (mv or rsync+delete) to avoid needing 2x disk during migration.
-            # Legacy "main/" maps to "checkpoints/" for ComfyUI.
-            # Match existing dst by size + mtime (within a few seconds); re-sync otherwise.
-            MTIME_TOLERANCE=5
-            map_dst_rel() {
-              rel="$1"
-              case "$rel" in
-                main/*) printf 'checkpoints/%s\n' "${rel#main/}" ;;
-                main) printf 'checkpoints\n' ;;
-                *) printf '%s\n' "$rel" ;;
-              esac
-            }
-            file_size() {
-              wc -c < "$1" | tr -d ' '
-            }
-            file_mtime() {
-              stat -c %Y "$1"
-            }
-            mtime_close() {
-              src_m="$1"
-              dst_m="$2"
-              diff=$(( src_m > dst_m ? src_m - dst_m : dst_m - src_m ))
-              [ "$diff" -le "$MTIME_TOLERANCE" ]
-            }
-            same_file_meta() {
-              src="$1"
-              dst="$2"
-              src_size=$(file_size "$src")
-              dst_size=$(file_size "$dst")
-              [ "$src_size" = "$dst_size" ] || return 1
-              src_mtime=$(file_mtime "$src")
-              dst_mtime=$(file_mtime "$dst")
-              mtime_close "$src_mtime" "$dst_mtime"
-            }
-            # rsync src -> dst, verify size; retry once if size still differs
-            sync_and_remove() {
-              src="$1"
-              dst="$2"
-              rel="$3"
-              mkdir -p "$(dirname "$dst")"
-              rsync -a "$src" "$dst"
-              src_size=$(file_size "$src")
-              dst_size=$(file_size "$dst")
-              if [ "$src_size" = "$dst_size" ]; then
-                rm -f "$src"
-                return 0
-              fi
-              echo "migrate-models: size mismatch after rsync, re-sync $rel -> $(map_dst_rel "$rel")"
-              rsync -a "$src" "$dst"
-              dst_size=$(file_size "$dst")
-              if [ "$src_size" != "$dst_size" ]; then
-                echo "migrate-models: size still mismatch after re-sync: $rel ($src_size vs $dst_size)"
-                exit 1
-              fi
-              rm -f "$src"
-            }
-            move_legacy_file() {
-              src="$1"
-              rel="${src#"$LEGACY"/}"
-              dst_rel=$(map_dst_rel "$rel")
-              dst="$NEW/$dst_rel"
-              if [ -e "$dst" ]; then
-                if [ ! -f "$dst" ]; then
-                  echo "migrate-models: destination exists and is not a file: $dst_rel"
-                  exit 1
-                fi
-                if same_file_meta "$src" "$dst"; then
-                  echo "migrate-models: already present (size+mtime ok), removing legacy: $rel"
-                  rm -f "$src"
-                  return 0
-                fi
-                src_size=$(file_size "$src")
-                dst_size=$(file_size "$dst")
-                if [ "$src_size" = "$dst_size" ]; then
-                  echo "migrate-models: size match but mtime differs, re-sync $rel -> $dst_rel"
-                else
-                  echo "migrate-models: size differs, syncing $rel -> $dst_rel"
-                fi
-                sync_and_remove "$src" "$dst" "$rel"
-                return 0
-              fi
-              echo "migrate-models: move $rel -> $dst_rel"
-              if mv "$src" "$dst" 2>/dev/null; then
-                return 0
-              fi
-              sync_and_remove "$src" "$dst" "$rel"
-            }
-            echo "migrate-models: moving files one-by-one sharedlib/ai/model -> appCommon/comfyui/model"
-            FILE_LIST=/tmp/migrate-models-files.$$
-            find "$LEGACY" -type f > "$FILE_LIST"
-            while IFS= read -r src; do
-              [ -n "$src" ] || continue
-              move_legacy_file "$src"
-            done < "$FILE_LIST"
-            rm -f "$FILE_LIST"
-            find "$LEGACY" -depth -type d ! -path "$LEGACY" -exec rmdir {} + 2>/dev/null || true
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} + 2>/dev/null || true
+            # Never delete the source or overwrite models installed after migration.
+            rsync -rl --safe-links --chmod=Du+rwx,Fu+rw --ignore-existing --exclude='/main/' "$LEGACY/" "$NEW/"
+            if [ -d "$LEGACY/main" ] && [ ! -L "$LEGACY/main" ]; then
+              mkdir -p "$NEW/checkpoints"
+              rsync -rl --safe-links --chmod=Du+rwx,Fu+rw --ignore-existing "$LEGACY/main/" "$NEW/checkpoints/"
+            fi
+            mkdir "$NEW/.olares-comfy-models-migrated-v1"
             echo "migrate-models: done"
         resources: {}
         volumeMounts:
