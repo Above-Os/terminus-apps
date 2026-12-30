@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bs313-setup
+  namespace: {{ .Release.Namespace }}
+data:
+  configure.py: |
+    from pathlib import Path
+    import json,time,re,os
+    settings=Path('/run/settings')
+    dest=Path('/run/generated')
+    doc=json.loads((settings/'deployment.json').read_text())
+    if (settings/'mode').read_text().strip()=='legacy':
+     control=Path('/state/active')
+     if os.environ.get('MIGRATION')=='yes':
+      control=Path('/tmp/attempt')
+     for i in range(720):
+      if control.is_file():break
+      if i%12==0: print("Waiting for verified migration",flush=True)
+      time.sleep(5)
+     name=control.read_text().strip()
+     if not re.fullmatch('bs[0-9a-f]{20}',name):raise ValueError('invalid generation')
+     doc['database']['name']=doc['settings']['openfga']['store_name']=name
+     print('Using migrated generation',name[:10])
+    (dest/'deployment.json').write_text(json.dumps(doc))
+    (dest/'keys.json').write_bytes((settings/'keys.json').read_bytes())

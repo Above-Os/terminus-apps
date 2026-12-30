@@ -1,4 +1,4 @@
-﻿---
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -17,71 +17,79 @@ spec:
     metadata:
       labels:
         app: bisheng-onlyoffice
+        bisheng-generation: v313
     spec:
       initContainers:
-        - name: sync-bisheng-files
-          image: "docker.io/beclab/bisheng-init:v1.0.3"
-          command:
-            - sh
-            - -c
-            - |
-              rsync -a --ignore-existing /docker/office/ /mnt/docker/office/
-          volumeMounts:
-            - name: bisheng-docker
-              mountPath: /mnt/docker
-      containers:
-        - name: onlyoffice
-          image: "docker.io/beclab/onlyoffice-documentserver:7.2.0"
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-            - name: JWT_ENABLED
-              value: "false"
-          ports:
-            - containerPort: 80
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "1000m"
-              memory: 2Gi
-          command:
-            - /bin/bash
-            - /app/ds/run-document-server.sh
-            - bash
-            - -c
-            - supervisorctl restart all
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - mountPath: /var/www/onlyoffice/documentserver/sdkjs-plugins/bisheng
-              name: bisheng-office
-      volumes:
+      - name: sync-bisheng-files
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/bisheng-init:v1.0.3
+        command:
+        - sh
+        - -c
+        - |
+          rsync -r --ignore-existing /docker/office/ /mnt/docker/office/
+        volumeMounts:
         - name: bisheng-docker
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-office
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/office"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/office"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/office"
-            {{- end }}
-            type: DirectoryOrCreate
+          mountPath: /mnt/docker
+      containers:
+      - name: onlyoffice
+        securityContext:
+          runAsUser: 109
+          runAsGroup: 111
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /healthcheck
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 5
+        image: docker.io/beclab/onlyoffice-documentserver:7.2.0
+        env:
+        - name: TZ
+          value: Asia/Shanghai
+        - name: JWT_ENABLED
+          value: 'false'
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        command:
+        - python3
+        - -u
+        - /scripts/office.py
+        volumeMounts:
+        - mountPath: /var/www/onlyoffice/documentserver/sdkjs-plugins/bisheng
+          name: bisheng-office
+        - name: scripts
+          mountPath: /scripts
+      volumes:
+      - name: bisheng-docker
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/docker'
+          type: DirectoryOrCreate
+      - name: bisheng-office
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/docker/office'
+          type: DirectoryOrCreate
+      - name: scripts
+        configMap:
+          name: office-scripts
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -101,41 +109,74 @@ spec:
     metadata:
       labels:
         app: bisheng-es
+        bisheng-generation: v313
     spec:
+      initContainers:
+      - name: setup-runtime
+        securityContext:
+          runAsUser: 1001
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/aboveos-bitnami-elasticsearch:8.12.0
+        command:
+        - sh
+        - -ec
+        args:
+        - |
+          ls -ldn /opt/bitnami/elasticsearch/config /opt/bitnami/elasticsearch/config/* /bitnami/elasticsearch
+          cp -R /opt/bitnami/elasticsearch/config/. /writable/
+          chmod u+w,g+rw /writable/*
+        volumeMounts:
+        - name: config
+          mountPath: /writable
       containers:
-        - name: elasticsearch
-          image: "docker.io/beclab/aboveos-bitnami-elasticsearch:8.12.0"
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-          ports:
-            - containerPort: 9200
-            - containerPort: 9300
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "1000m"
-              memory: 2000Mi
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - mountPath: /bitnami/elasticsearch/data
-              name: es-data
+      - name: elasticsearch
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/aboveos-bitnami-elasticsearch:8.12.0
+        env:
+        - name: TZ
+          value: Asia/Shanghai
+        ports:
+        - containerPort: 9200
+        - containerPort: 9300
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 1000m
+            memory: 2000Mi
+        volumeMounts:
+        - name: tmp
+          mountPath: /opt/bitnami/elasticsearch/tmp
+        - name: logs
+          mountPath: /opt/bitnami/elasticsearch/logs
+        - name: config
+          mountPath: /opt/bitnami/elasticsearch/config
+        - mountPath: /bitnami/elasticsearch/data
+          name: es-data
       volumes:
-        - name: es-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/es"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/es"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/es"
-            {{- end }}
-            type: DirectoryOrCreate
+      - name: tmp
+        emptyDir: {}
+      - name: logs
+        emptyDir: {}
+      - name: config
+        emptyDir: {}
+      - name: es-data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/docker/data/es'
+          type: DirectoryOrCreate
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -155,41 +196,43 @@ spec:
     metadata:
       labels:
         app: bisheng-etcd
+        bisheng-generation: v313
     spec:
+      initContainers: []
       containers:
-        - name: etcd
-          image: "docker.io/beclab/aboveos-coreos-etcd:v3.5.5"
-          command:
-            - etcd
-            - --advertise-client-urls=http://127.0.0.1:2379
-            - --listen-client-urls=http://0.0.0.0:2379
-            - --data-dir=/etcd
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "500m"
-              memory: 500Mi
-          volumeMounts:
-            - mountPath: /etcd
-              name: etcd-data
+      - name: etcd
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/aboveos-coreos-etcd:v3.5.5
+        command:
+        - etcd
+        - --advertise-client-urls=http://127.0.0.1:2379
+        - --listen-client-urls=http://0.0.0.0:2379
+        - --data-dir=/etcd
+        env:
+        - name: TZ
+          value: Asia/Shanghai
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 500Mi
+        volumeMounts:
+        - name: data
+          mountPath: /etcd
       volumes:
-        - name: etcd-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/milvus-etcd"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/milvus-etcd"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/milvus-etcd"
-            {{- end }}
-            type: DirectoryOrCreate
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/etcd'
+          type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
@@ -199,10 +242,11 @@ metadata:
 spec:
   selector:
     app: bisheng-es
+    bisheng-generation: v313
   ports:
-    - port: 9200
-      targetPort: 9200
-      name: http
+  - port: 9200
+    targetPort: 9200
+    name: http
 ---
 apiVersion: v1
 kind: Service
@@ -212,12 +256,11 @@ metadata:
 spec:
   selector:
     app: bisheng-onlyoffice
+    bisheng-generation: v313
   ports:
-    - port: 8071
-      targetPort: 80
-      name: http
-
-
+  - port: 8071
+    targetPort: 8080
+    name: http
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -237,53 +280,58 @@ spec:
     metadata:
       labels:
         app: bisheng-minio
+        bisheng-generation: v313
     spec:
+      initContainers: []
       containers:
-        - name: minio
-          image: "docker.io/beclab/minio-minio:RELEASE.2023-03-20T20-16-18Z"
-          command: ["minio", "server", "/minio_data", "--address", ":9000", "--console-address", ":9001"]
-          env:
-            - name: MINIO_ROOT_USER
-              value: minioadmin
-            - name: MINIO_ROOT_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
-                  key: MINIO_ROOT_PASSWORD
-          ports:
-            - containerPort: 9000
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "500m"
-              memory: 500Mi
-          volumeMounts:
-            - mountPath: /minio_data
-              name: minio-data
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-          securityContext:
-            runAsUser: 0
+      - name: minio
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
+        command:
+        - minio
+        - server
+        - /minio_data
+        - --address
+        - :9000
+        - --console-address
+        - :9001
+        env:
+        - name: HOME
+          value: /tmp
+        - name: MINIO_ROOT_USER
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: access
+        - name: MINIO_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: minio
+        ports:
+        - containerPort: 9000
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 500Mi
+        volumeMounts:
+        - name: data
+          mountPath: /minio_data
       volumes:
-        - name: minio-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/minio"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/minio"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/minio"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: localtime
-          hostPath:
-            path: /etc/localtime
-            type: File
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/minio'
+          type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
@@ -293,13 +341,14 @@ metadata:
 spec:
   selector:
     app: bisheng-minio
+    bisheng-generation: v313
   ports:
-    - port: 9000
-      targetPort: 9000
-      name: http
-    - name: console
-      port: 9001
-      targetPort: 9001
+  - port: 9000
+    targetPort: 9000
+    name: http
+  - name: console
+    port: 9001
+    targetPort: 9001
 ---
 apiVersion: v1
 kind: Service
@@ -309,12 +358,12 @@ metadata:
 spec:
   selector:
     app: bisheng-etcd
+    bisheng-generation: v313
   ports:
-    - port: 2379
-      targetPort: 2379
-      name: http
+  - port: 2379
+    targetPort: 2379
+    name: http
 ---
-# Deployment: bisheng-backend
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -333,135 +382,168 @@ spec:
     metadata:
       labels:
         app: bisheng-backend
+        bisheng-generation: v313
     spec:
       initContainers:
-        - name: sync-bisheng-files
-          image: "docker.io/beclab/bisheng-init:v1.0.3"
-          command:
-            - sh
-            - -c
-            - |
-              rsync -a --ignore-existing /docker/bisheng/ /mnt/docker/bisheng/
-          volumeMounts:
-            - name: bisheng-docker
-              mountPath: /mnt/docker
-        - name: check-ready
-          image: "docker.io/beclab/wait-for:0.1.0"
-          args:
-            - '-it'
-            - >-
-              redis:6379,mysql:3306,office:8071
-          resources: {}
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
+      - name: render-settings
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        command:
+        - sh
+        - -ec
+        - umask 077; python /setup/configure.py; exec python -m bisheng.core.config.deployment_renderer --spec /run/generated/deployment.json --output /run/generated/config.yaml
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        volumeMounts:
+        - name: settings
+          mountPath: /run/settings
+        - name: runtime
+          mountPath: /run/generated
+        - name: switch
+          mountPath: /state
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/wait-for:0.1.0
+        args:
+        - -it
+        - mysql:3306,redis:6379,openfga:8080,milvus:19530,minio:9000,elasticsearch:9200
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
       containers:
-        - name: backend
-          image: "docker.io/dataelement/bisheng-backend:v2.4.0"
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-            - name: BS_MILVUS_CONNECTION_ARGS
-              value: '{"host":"milvus","port":"19530","user":"","password":"","secure":false}'
-            - name: BS_MILVUS_IS_PARTITION
-              value: 'true'
-            - name: BS_MILVUS_PARTITION_SUFFIX
-              value: '1'
-            - name: BS_ELASTICSEARCH_URL
-              value: 'http://elasticsearch:9200'
-            - name: BS_ELASTICSEARCH_SSL_VERIFY
-              value: '{}'
-            - name: BS_MINIO_SCHEMA
-              value: 'false'
-            - name: BS_MINIO_CERT_CHECK
-              value: 'false'
-            - name: BS_MINIO_ENDPOINT
-              value: 'minio:9000'
-            - name: BS_MINIO_SHAREPOINT
-              value: 'minio:9000'
-            - name: BS_MINIO_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
-                  key: BS_MINIO_ACCESS_KEY
-            - name: BS_MINIO_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
-                  key: BS_MINIO_SECRET_KEY
-          command:
-            - sh
-            - entrypoint.sh
-            - api
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "1000m"
-              memory: 5Gi
-          ports:
-            - containerPort: 7860
-          volumeMounts:
-            - mountPath: /app/bisheng/config.yaml
-              name: bisheng-config
-              subPath: config.yaml
-            - mountPath: /app/entrypoint.sh
-              name: bisheng-entry
-              subPath: entrypoint.sh
-            - mountPath: /app/data
-              name: bisheng-data
+      - name: backend
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        - name: config
+          value: /run/generated/config.yaml
+        - name: BISHENG_API_WORKERS
+          value: '1'
+        command:
+        - sh
+        - -ec
+        - |-
+          if [ "$(cat /run/settings/mode)" = fresh ]; then
+            python scripts/initialize_installation.py --apply
+            python scripts/standard_helm_bootstrap.py --allow-openfga-bootstrap --timeout 240
+          else
+            python scripts/publish_authorization_model_change.py --verify
+          fi
+          exec sh entrypoint.sh api-managed
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: '2'
+            memory: 5Gi
+        ports:
+        - containerPort: 7860
+        volumeMounts:
+        - name: settings
+          mountPath: /run/settings
+        - name: runtime
+          mountPath: /run/generated
+        - name: data
+          mountPath: /app/data
+        readinessProbe:
+          httpGet:
+            port: 7860
+            path: /health
+          periodSeconds: 5
+          timeoutSeconds: 4
+          failureThreshold: 3
       volumes:
-        - name: bisheng-docker
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-config
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/bisheng/config"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng/config"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng/config"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-entry
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/bisheng"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/bisheng"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/bisheng"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/bisheng"
-            {{- end }}
-            type: DirectoryOrCreate
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/backend'
+          type: DirectoryOrCreate
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: keys.json
+            path: keys.json
+          - key: deployment.json
+            path: deployment.json
+          - key: db
+            path: db
+          - key: redis
+            path: redis
+          - key: jwt
+            path: jwt
+          - key: hmac
+            path: hmac
+          - key: access
+            path: access
+          - key: minio
+            path: minio
+          - key: milvus
+            path: milvus
+          - key: mode
+            path: mode
+      - name: runtime
+        emptyDir: {}
+      - name: switch
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313-state'
+          type: DirectoryOrCreate
+      - name: setup
+        configMap:
+          name: bs313-setup
 ---
-# Service: bisheng-backend-worker
 apiVersion: v1
 kind: Service
 metadata:
@@ -470,12 +552,12 @@ metadata:
 spec:
   selector:
     app: bisheng-backend
+    bisheng-generation: v313
   ports:
-    - port: 7860
-      targetPort: 7860
-      name: http
+  - port: 7860
+    targetPort: 7860
+    name: http
 ---
-# Deployment: bisheng-backend-worker
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -494,130 +576,150 @@ spec:
     metadata:
       labels:
         app: bisheng-backend-worker
+        bisheng-generation: v313
     spec:
       initContainers:
-        - name: sync-bisheng-files
-          image: "docker.io/beclab/bisheng-init:v1.0.3"
-          command:
-            - sh
-            - -c
-            - |
-              rsync -a --ignore-existing /docker/bisheng/ /mnt/docker/bisheng/
-          volumeMounts:
-            - name: bisheng-docker
-              mountPath: /mnt/docker
-        - name: check-ready
-          image: "docker.io/beclab/wait-for:0.1.0"
-          args:
-            - '-it'
-            - >-
-              redis:6379,mysql:3306,office:8071
-          resources: {}
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
+      - name: render-settings
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        command:
+        - sh
+        - -ec
+        - umask 077; python /setup/configure.py; exec python -m bisheng.core.config.deployment_renderer --spec /run/generated/deployment.json --output /run/generated/config.yaml
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 2Gi
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        volumeMounts:
+        - name: settings
+          mountPath: /run/settings
+        - name: runtime
+          mountPath: /run/generated
+        - name: switch
+          mountPath: /state
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/wait-for:0.1.0
+        args:
+        - -it
+        - backend:7860
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
       containers:
-        - name: backend-worker
-          image: "docker.io/dataelement/bisheng-backend:v2.4.0"
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-            - name: BS_MILVUS_CONNECTION_ARGS
-              value: '{"host":"milvus","port":"19530","user":"","password":"","secure":false}'
-            - name: BS_MILVUS_IS_PARTITION
-              value: 'true'
-            - name: BS_MILVUS_PARTITION_SUFFIX
-              value: '1'
-            - name: BS_ELASTICSEARCH_URL
-              value: 'http://elasticsearch:9200'
-            - name: BS_ELASTICSEARCH_SSL_VERIFY
-              value: '{}'
-            - name: BS_MINIO_SCHEMA
-              value: 'false'
-            - name: BS_MINIO_CERT_CHECK
-              value: 'false'
-            - name: BS_MINIO_ENDPOINT
-              value: 'minio:9000'
-            - name: BS_MINIO_SHAREPOINT
-              value: 'minio:9000'
-            - name: BS_MINIO_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
-                  key: BS_MINIO_ACCESS_KEY
-            - name: BS_MINIO_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Release.Name }}-secrets
-                  key: BS_MINIO_SECRET_KEY
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "1000m"
-              memory: 2Gi
-          command: ["sh", "entrypoint.sh", "worker"]
-          volumeMounts:
-            - mountPath: /app/bisheng/config.yaml
-              name: bisheng-config
-              subPath: config.yaml
-            - mountPath: /app/entrypoint.sh
-              name: bisheng-entry
-              subPath: entrypoint.sh
-            - mountPath: /app/data
-              name: bisheng-data
+      - name: backend-worker
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        - name: config
+          value: /run/generated/config.yaml
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 1000m
+            memory: 4Gi
+        command:
+        - sh
+        - -ec
+        - sed 's|beat -l info|beat -s /tmp/celerybeat -l info|' entrypoint.sh > /tmp/start.sh; exec sh /tmp/start.sh worker
+        volumeMounts:
+        - name: settings
+          mountPath: /run/settings
+        - name: runtime
+          mountPath: /run/generated
+        - name: data
+          mountPath: /app/data
       volumes:
-        - name: bisheng-docker
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-config
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/bisheng/config"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng/config"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng/config"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-entry
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/bisheng"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/bisheng"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: bisheng-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/bisheng"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/bisheng"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/bisheng"
-            {{- end }}
-            type: DirectoryOrCreate
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/backend'
+          type: DirectoryOrCreate
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: keys.json
+            path: keys.json
+          - key: deployment.json
+            path: deployment.json
+          - key: db
+            path: db
+          - key: redis
+            path: redis
+          - key: jwt
+            path: jwt
+          - key: hmac
+            path: hmac
+          - key: access
+            path: access
+          - key: minio
+            path: minio
+          - key: milvus
+            path: milvus
+          - key: mode
+            path: mode
+      - name: runtime
+        emptyDir: {}
+      - name: switch
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313-state'
+          type: DirectoryOrCreate
+      - name: setup
+        configMap:
+          name: bs313-setup
 ---
-# Deployment: bisheng-frontend
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -636,88 +738,70 @@ spec:
     metadata:
       labels:
         app: bisheng-frontend
+        bisheng-generation: v313
     spec:
       initContainers:
-        - name: sync-bisheng-files
-          image: "docker.io/beclab/bisheng-init:v1.0.3"
-          command:
-            - sh
-            - -c
-            - |
-              rsync -a --ignore-existing /docker/nginx/ /mnt/docker/nginx/
-          volumeMounts:
-            - name: bisheng-docker
-              mountPath: /mnt/docker
-        - name: check-ready
-          image: "docker.io/beclab/wait-for:0.1.0"
-          args:
-            - '-it'
-            - >-
-              backend:7860
-          resources: {}
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/wait-for:0.1.0
+        args:
+        - -it
+        - backend:7860
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
       containers:
-        - name: frontend
-          image: "docker.io/dataelement/bisheng-frontend:v2.4.0"
-          env:
-            - name: TZ
-              value: Asia/Shanghai
-          ports:
-            - containerPort: 3001
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "500m"
-              memory: 500Mi
-          volumeMounts:
-            - mountPath: /etc/nginx/nginx.conf
-              name: nginx-conf
-              subPath: nginx.conf
-            - mountPath: /etc/nginx/conf.d
-              name: nginx-conf-d
+      - name: frontend
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -ec
+        args:
+        - |
+          mkdir -p /tmp/conf.d
+          dns=$(awk '/^nameserver/ {print $2;exit}' /etc/resolv.conf)
+          sed -e "s/127.0.0.11/$dns/g" -e 's|http://backend:7860|http://backend.{{ .Release.Namespace }}.svc.cluster.local:7860|g' /cfg/default.conf > /tmp/conf.d/default.conf
+          exec nginx -c /cfg/nginx.conf -g 'daemon off;'
+        image: docker.io/dataelement/bisheng-frontend:v3.1.3
+        env:
+        - name: TZ
+          value: Asia/Shanghai
+        ports:
+        - containerPort: 3001
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 500Mi
+        volumeMounts:
+        - name: cache
+          mountPath: /var/cache/nginx
+        - name: nginx
+          mountPath: /cfg
       volumes:
-        - name: bisheng-docker
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: nginx-conf
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/nginx"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/nginx"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/nginx"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: nginx-conf-d
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/nginx/conf.d"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/nginx/conf.d"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/nginx/conf.d"
-            {{- end }}
-            type: DirectoryOrCreate
+      - name: cache
+        emptyDir: {}
+      - name: nginx
+        configMap:
+          name: nginx
 ---
-# Service: bisheng-frontend
 apiVersion: v1
 kind: Service
 metadata:
@@ -726,12 +810,12 @@ metadata:
 spec:
   selector:
     app: bisheng-frontend
+    bisheng-generation: v313
   ports:
-    - port: 3001
-      targetPort: 3001
-      name: http
+  - port: 3001
+    targetPort: 3001
+    name: http
 ---
-# Deployment: milvus
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -740,7 +824,7 @@ metadata:
   labels:
     app: milvus
 spec:
-  replicas: {{ .Values.workloads.milvus.replicaCount }}
+  replicas: {{ (index .Values.workloads "milvus").replicaCount }}
   selector:
     matchLabels:
       app: milvus
@@ -750,65 +834,117 @@ spec:
     metadata:
       labels:
         app: milvus
+        bisheng-generation: v313
     spec:
       initContainers:
-        - name: check-ready
-          image: "docker.io/beclab/wait-for:0.1.0"
-          args:
-            - '-it'
-            - >-
-              etcd:2379,minio:9000
-          resources: {}
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
+      - name: prepare-volume
+        image: docker.io/beclab/python:3.12.12-alpine3.22
+        command:
+        - sh
+        - -ec
+        - chmod 0770 /data
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/wait-for:0.1.0
+        args:
+        - -it
+        - etcd:2379,minio:9000
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
       containers:
-        - name: milvus
-          image: "docker.io/beclab/milvusdb-milvus:v2.5.10"
-          command: ["milvus", "run", "standalone"]
-          env:
-            - name: ETCD_ENDPOINTS
-              value: etcd:2379
-            - name: MINIO_ADDRESS
-              value: minio:9000
-            - name: TZ
-              value: Asia/Shanghai
-          ports:
-            - containerPort: 19530
-          resources:
-            requests:
-              cpu: "100m"
-              memory: 100Mi
-            limits:
-              cpu: "500m"
-              memory: 500Mi
-          volumeMounts:
-            - mountPath: /var/lib/milvus
-              name: milvus-data
-            - mountPath: /etc/localtime
-              name: localtime
-              readOnly: true
-          securityContext:
-            runAsUser: 0
+      - name: milvus
+        securityContext:
+          runAsUser: 999
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/milvusdb/milvus:v3.0.8
+        command:
+        - milvus
+        - run
+        - standalone
+        env:
+        - name: ETCD_ENDPOINTS
+          value: etcd:2379
+        - name: MINIO_ADDRESS
+          value: minio:9000
+        - name: TZ
+          value: Asia/Shanghai
+        - name: MINIO_REGION
+          value: us-east-1
+        - name: AWS_REQUEST_CHECKSUM_CALCULATION
+          value: WHEN_REQUIRED
+        - name: MINIO_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: access
+        - name: MINIO_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: minio
+        ports:
+        - containerPort: 19530
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        volumeMounts:
+        - name: runtime
+          mountPath: /run/milvus
+        - name: data
+          mountPath: /var/lib/milvus
+        - name: settings
+          mountPath: /milvus/configs/user.yaml
+          subPath: user.yaml
       volumes:
-        - name: milvus-data
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/docker/data/milvus"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/milvus"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/docker/data/milvus"
-            {{- end }}
-            type: DirectoryOrCreate
-        - name: localtime
-          hostPath:
-            path: /etc/localtime
-            type: File
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/milvus'
+          type: DirectoryOrCreate
+      - name: runtime
+        emptyDir: {}
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: user.yaml
+            path: user.yaml
 ---
-# Service: milvus
 apiVersion: v1
 kind: Service
 metadata:
@@ -817,7 +953,287 @@ metadata:
 spec:
   selector:
     app: milvus
+    bisheng-generation: v313
   ports:
-    - port: 19530
-      targetPort: 19530
-      name: grpc
+  - port: 19530
+    targetPort: 19530
+    name: grpc
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bisheng-mysql
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: bisheng-mysql
+spec:
+  replicas: {{ (index .Values.workloads "bisheng-mysql").replicaCount }}
+  selector:
+    matchLabels:
+      app: bisheng-mysql
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: bisheng-mysql
+        bisheng-generation: v313
+    spec:
+      initContainers: []
+      containers:
+      - name: mysql
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --character-set-server=utf8mb4
+        - --collation-server=utf8mb4_unicode_ci
+        - --max-connections=500
+        image: docker.io/beclab/mysql:8.0
+        ports:
+        - containerPort: 3306
+        env:
+        - name: MYSQL_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: mysqlroot
+        - name: MYSQL_DATABASE
+          value: bisheng
+        - name: MYSQL_USER
+          value: bisheng
+        - name: MYSQL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: db
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 1Gi
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/mysql
+        - name: settings
+          mountPath: /docker-entrypoint-initdb.d
+      volumes:
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/mysql'
+          type: DirectoryOrCreate
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: init.sql
+            path: init.sql
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: bisheng-mysql
+    bisheng-generation: v313
+  ports:
+  - port: 3306
+    targetPort: 3306
+    name: mysql
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bisheng-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: bisheng-redis
+spec:
+  replicas: {{ (index .Values.workloads "bisheng-redis").replicaCount }}
+  selector:
+    matchLabels:
+      app: bisheng-redis
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: bisheng-redis
+        bisheng-generation: v313
+    spec:
+      initContainers: []
+      containers:
+      - name: redis
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/redis:7.0.4
+        ports:
+        - containerPort: 6379
+        env: []
+        command:
+        - redis-server
+        - /cfg/redis.conf
+        resources:
+          requests:
+            cpu: 100m
+            memory: 100Mi
+          limits:
+            cpu: 500m
+            memory: 1Gi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: settings
+          mountPath: /cfg
+      volumes:
+      - name: data
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313/redis'
+          type: DirectoryOrCreate
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: redis.conf
+            path: redis.conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: bisheng-redis
+    bisheng-generation: v313
+  ports:
+  - port: 6379
+    targetPort: 6379
+    name: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openfga
+  namespace: {{ .Release.Namespace }}
+spec:
+  strategy:
+    type: Recreate
+  replicas: {{ (index .Values.workloads "openfga").replicaCount }}
+  selector:
+    matchLabels:
+      app: openfga
+  template:
+    metadata:
+      labels:
+        app: openfga
+        bisheng-generation: v313
+    spec:
+      initContainers:
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/beclab/wait-for:0.1.0
+        args:
+        - -it
+        - mysql:3306
+        resources: {}
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
+      - name: migrate
+        image: docker.io/openfga/openfga:v1.23.1
+        command:
+        - /openfga
+        - migrate
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        env:
+        - name: OPENFGA_DATASTORE_ENGINE
+          value: mysql
+        - name: OPENFGA_DATASTORE_URI
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: fguri
+        - name: OPENFGA_PLAYGROUND_ENABLED
+          value: 'false'
+      containers:
+      - name: openfga
+        image: docker.io/openfga/openfga:v1.23.1
+        command:
+        - /openfga
+        - run
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        env:
+        - name: OPENFGA_DATASTORE_ENGINE
+          value: mysql
+        - name: OPENFGA_DATASTORE_URI
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: fguri
+        - name: OPENFGA_PLAYGROUND_ENABLED
+          value: 'false'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openfga
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: openfga
+    bisheng-generation: v313
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080

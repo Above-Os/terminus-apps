@@ -1,0 +1,224 @@
+{{- if and .Release.IsUpgrade (not (lookup "v1" "Secret" .Release.Namespace "bs313-keys")) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bisheng-snapshot
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 252
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        linkerd.io/inject: disabled
+      labels:
+        gateway.olares.io/shared-caller-outbound: 'false'
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      volumes:
+      - name: archive
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs-migrate-313'
+          type: DirectoryOrCreate
+      initContainers:
+      - name: backup-db
+        image: docker.io/beclab/mysql:8.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        env:
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: '{{ .Release.Name }}-secrets'
+              key: MYSQL_ROOT_PASSWORD
+        command:
+        - sh
+        - -ec
+        - |-
+          umask 077
+          cd /archive
+          id; ls -ld .
+          mysqldump --single-transaction --skip-lock-tables --set-gtid-purged=OFF --no-tablespaces --hex-blob --skip-dump-date -h mysql -u root bisheng > source.sql.tmp
+          test -s source.sql.tmp
+          mv source.sql.tmp source.sql
+          wc -c source.sql
+        volumeMounts:
+        - name: archive
+          mountPath: /archive
+      - name: backup-data
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        env:
+        - name: BS_MINIO_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: '{{ .Release.Name }}-secrets'
+              key: BS_MINIO_ACCESS_KEY
+        - name: BS_MINIO_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: '{{ .Release.Name }}-secrets'
+              key: BS_MINIO_SECRET_KEY
+        command:
+        - sh
+        - -ec
+        - |-
+          umask 077; cd /archive; python -u - <<'PY'
+          import hashlib,json,os,time,uuid,requests
+          from pathlib import Path
+          from minio import Minio
+          from pymilvus import connections,utility,Collection
+          from elasticsearch import Elasticsearch,helpers
+          import redis
+          assert os.getuid()==1000
+          p=Path(uuid.uuid4().hex)
+          p.mkdir(mode=0o700)
+          meta={'format':1,'batch':p.name,'buckets':{},'objects':[],'es':[],'mv':[]}
+          def digest(f):
+           with f.open('rb') as h:return hashlib.file_digest(h,'sha256').hexdigest()
+          def convert(v):
+           if hasattr(v,'tolist'):return v.tolist()
+           return dict(v)
+          def line(v):return json.dumps(v,default=convert,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n'
+          def obj(i):return p/str(i)
+          os.replace('source.sql',p/'source.sql')
+          for db in (0,1,2):
+           c=redis.Redis(host='redis',db=db)
+           for k in c.scan_iter():
+            if c.type(k)==b'list' and c.llen(k): raise RuntimeError('Redis lists not empty, finish tasks before upgrade')
+          m=Minio("minio:9000",access_key=os.environ["BS_MINIO_ACCESS_KEY"],secret_key=os.environ["BS_MINIO_SECRET_KEY"],secure=False)
+          for b in m.list_buckets():
+           if b.name=='a-bucket':continue
+           if m.get_bucket_versioning(b.name).status:raise RuntimeError("unsupported versioned bucket")
+           meta['buckets'][b.name]=0
+           for t in m.list_objects(b.name,recursive=True):
+            s=m.stat_object(b.name,t.object_name)
+            dest=obj(len(meta['objects']))
+            m.fget_object(b.name,t.object_name,str(dest))
+            assert dest.stat().st_size==s.size and s.etag==m.stat_object(b.name,t.object_name).etag
+            meta['objects'].append([b.name,t.object_name,s.content_type,s.etag])
+            meta['buckets'][b.name]+=1
+          print('objects',len(meta['objects']))
+          connections.connect(host='milvus',port='19530')
+          from pymilvus import db
+          assert db.list_database()==['default']
+          for n in utility.list_collections():
+           col=Collection(n);col.load(timeout=40)
+           assert [p.name for p in col.partitions]==['_default'] and not utility.list_aliases(n)
+           indexes=[(x.field_name,x.params) for x in col.indexes]
+           assert indexes and col.schema.primary_field.name=='pk'
+           fields=[x.name for x in col.schema.fields]
+           count=col.query(expr='',output_fields=['count(*)'],consistency_level='Strong')[0]['count(*)']
+           entry=dict(name=n,schema=col.schema.to_dict(),fields=fields,indexes=indexes,count=count)
+           it=col.query_iterator(batch_size=128,expr='pk >= 0',output_fields=fields,consistency_level='Strong')
+           with (p/('mv'+str(len(meta['mv'])))).open('w') as out:
+            total=0
+            try:
+             while rows:=it.next():
+              for r in rows:
+               assert set(r)==set(fields)
+               out.write(line(dict(r)));total+=1
+            finally:it.close()
+           assert count==total
+           meta['mv'].append(entry)
+           print('vectors',count)
+          e=Elasticsearch('http://elasticsearch:9200')
+          for n,s in e.indices.get(index='*',expand_wildcards='open').items():
+           if n.startswith('.'):continue
+           settings=s['settings']['index']
+           entry=dict(name=n,mappings=s['mappings'],aliases=s.get('aliases',{}),settings={k:v for k,v in settings.items() if k in ('analysis','similarity','number_of_shards','number_of_replicas','mapping')})
+           e.indices.refresh(index=n)
+           entry['count']=e.count(index=n)['count']
+           with (p/('es'+str(len(meta['es'])))).open('w') as out:
+            count=0
+            for hit in helpers.scan(e,index=n,size=100):
+             assert '_source' in hit
+             out.write(line([hit['_id'],hit['_source'],hit.get('_routing')]))
+             count+=1
+           assert count==entry['count']
+           meta['es'].append(entry)
+           print('fulltext',count)
+          meta['hashes']={x.name:digest(x) for x in p.iterdir()}
+          (p/'manifest').write_text(line(meta))
+          Path('candidate').write_text(p.name)
+          print('snapshot sealed',p.name[:10],len(meta['hashes']))
+
+          PY
+          test -s candidate
+        volumeMounts:
+        - name: archive
+          mountPath: /archive
+      containers:
+      - name: confirm-archive
+        image: docker.io/beclab/mysql:8.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        env:
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: '{{ .Release.Name }}-secrets'
+              key: MYSQL_ROOT_PASSWORD
+        command:
+        - sh
+        - -ec
+        - |-
+          umask 077
+          cd /archive
+          id; ls -ld .
+          mysqldump --single-transaction --skip-lock-tables --set-gtid-purged=OFF --no-tablespaces --hex-blob --skip-dump-date -h mysql -u root bisheng > source.sql.tmp
+          test -s source.sql.tmp
+          batch=$(cat candidate)
+          test -s "$batch/manifest"
+          test "$(sha256sum source.sql.tmp | cut -d' ' -f1)" = "$(sha256sum "$batch/source.sql" |cut -d' ' -f1)" || { echo 'Database changed while snapshotting';exit 1; }
+          mv candidate snapshot
+          echo ARCHIVE_READY
+        volumeMounts:
+        - name: archive
+          mountPath: /archive
+{{- end }}
