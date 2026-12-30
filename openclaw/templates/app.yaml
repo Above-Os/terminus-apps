@@ -375,7 +375,7 @@ spec:
         - |
           umask 077
           python3 -I -B /check/validate.py
-          # Sync only Olares-managed endpoints. Never recreate a user profile.
+          # Update Olares defaults in place. Never recreate a user profile.
           exec python3 -I -B - <<'PY'
           import json, os, re, tempfile
           from pathlib import Path
@@ -411,6 +411,28 @@ spec:
           changed = activate(path.parent, cfg) or changed
           from transfer import recover_exchange
           recover_exchange(path.parent)
+          # Set defaults once per profile. OpenClaw resolves each policy field
+          # independently, so global alsoAllow could widen a per-agent allowlist.
+          web_marker = path.parent / ".olares-web-tools-v1"
+          first_web_setup = not os.path.lexists(web_marker)
+          if first_web_setup:
+              agents = cfg.get("agents", {})
+              sandbox = agents.get("defaults", {}).get("sandbox", {})
+              def custom_policy(owner):
+                  if not isinstance(owner, dict) or "$include" in owner:
+                      return True
+                  tools = owner.get("tools", {})
+                  return not isinstance(tools, dict) or "$include" in tools or "sandbox" in tools
+
+              entries = agents.get("entries", {})
+              if (sandbox.get("backend") == "ssh" and sandbox.get("mode") == "all"
+                      and "$include" not in agents and not custom_policy(cfg)
+                      and not any(map(custom_policy, entries.values()))
+                      and not any(map(custom_policy, agents.get("list", [])))):
+                  cfg.setdefault("tools", {})["sandbox"] = {
+                      "tools": {"alsoAllow": ["web_search", "web_fetch"]}
+                  }
+                  changed = True
           skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
           if "/remote/skills" not in skill_dirs:
               skill_dirs.append("/remote/skills")
@@ -425,7 +447,9 @@ spec:
                       os.unlink(f.name)
                       raise
               os.replace(f.name, path)
-              print("Updated Olares profile endpoints")
+              print("Updated Olares profile settings")
+          if first_web_setup:
+              web_marker.touch(mode=0o600, exist_ok=False)
           PY
         resources:
           requests: {cpu: 500m, memory: 1408Mi}
