@@ -9,7 +9,7 @@
 {{- $logLevel := $oe.LOG_LEVEL | default "info" -}}
 {{- $layoutURL := $oe.OCR_LAYOUT_URL | default "http://layout:8090" -}}
 {{- $redisURL := include "paddleocrhybrid.redisURL" . -}}
-{{- $spoolHostPath := printf "%s/ocr-spool/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $spoolHostPath := printf "%s/ocr-spool-uid1000/%s" .Values.userspace.appCache .Release.Name -}}
 ---
 # OCRAdapter: Service name MUST be "ocradapter" (llm-init → http://ocradapter:8080).
 # paddle-hybrid probes LLAMACPP_URL and OCR_LAYOUT_URL before listen.
@@ -39,6 +39,60 @@ spec:
           hostPath:
             path: "{{ $spoolHostPath }}"
             type: DirectoryOrCreate
+        - name: legacy-spool
+          hostPath:
+            path: "{{ printf "%s/ocr-spool/%s" .Values.userspace.appCache .Release.Name }}"
+            type: DirectoryOrCreate
+      initContainers:
+        - name: migrate-ocr-spool
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - sh
+            - -ec
+            - |
+              # Redis stores absolute paths. Keep the same paths inside the adapter.
+              cd /new
+              for dir in active staging; do
+                test ! -L "$dir"
+              done
+              if [ -f .complete ]; then
+                test -d active
+                exit 0
+              fi
+              # An interrupted copy is retried from the read-only original.
+              if [ -d staging ]; then
+                test -f .copying
+                rm -rf staging
+              fi
+              if [ -d active ]; then
+                if [ -f active/.published ]; then
+                  mv .copying .complete
+                  exit 0
+                fi
+                rmdir active
+              fi
+              touch .copying
+              mkdir staging
+              cp -R /legacy/. staging/
+              touch staging/.published
+              mv staging active
+              mv .copying .complete
+          volumeMounts:
+            - name: legacy-spool
+              mountPath: /legacy
+              readOnly: true
+            - name: ocr-spool
+              mountPath: /new
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 250m, memory: 64Mi}
       containers:
         - name: ocradapter
           image: {{ include "paddleocrhybrid.ocrAdapterImage" . }}
@@ -93,6 +147,7 @@ spec:
           volumeMounts:
             - name: ocr-spool
               mountPath: /var/ocr-spool
+              subPath: active
           resources:
             requests:
               cpu: 100m
