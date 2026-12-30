@@ -31,7 +31,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: knowledge
-    applications.app.bytetrade.io/author: bytetrade.io
   annotations:
     # Default third-level domain routing for the `knowledge` entrance
     # (appid wisev3 -> entrance knowledge -> https://knowledge.<user>.olares...).
@@ -50,9 +49,9 @@ spec:
     spec:
       # The knowledge container mints tokens for per-user `user-backend`
       # ServiceAccounts in `user-system-<username>` namespaces; that needs
-      # a SA bound to the knowledge-cluster-view ClusterRole. See rbac.yaml.
+      # a SA bound to the knowledge-backend ClusterRole. See rbac.yaml.
       # Name matches what the knowledge code expects.
-      serviceAccountName: knowledge-cluster-view
+      serviceAccountName: knowledge-backend
       securityContext:
         runAsUser: 0
         runAsNonRoot: false
@@ -84,7 +83,7 @@ spec:
               value: {{ .Values.postgres.databases.knowledge }}
       containers:
         - name: knowledge
-          image: "beclab/knowledge-base-api:v1.0.50"
+          image: "beclab/knowledge-base-api:v1.0.51"
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 0
@@ -95,6 +94,14 @@ spec:
             - containerPort: 3100
               name: ws
           env:
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: K8S_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
             - name: BACKEND_URL
               value: http://127.0.0.1:8080
             # System services live in platform namespaces; no app-level RBAC
@@ -196,7 +203,7 @@ spec:
               memory: 6Gi
 
         - name: vectorcrawl
-          image: "beclab/vectorcrawl:v1.0.30"
+          image: "beclab/vectorcrawl:v1.0.31"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -209,7 +216,13 @@ spec:
             - name: SHARED_API_ALLOW_NO_AUTH
               value: "true"
             - name: K8S_NAMESPACE
-              value: wisev3-shared
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: K8S_SERVICE_ACCOUNT
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.serviceAccountName
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -412,7 +425,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: wise
-    applications.app.bytetrade.io/author: bytetrade.io
 spec:
   replicas: {{ .Values.workloads.wisev3.replicaCount }}
   strategy:
