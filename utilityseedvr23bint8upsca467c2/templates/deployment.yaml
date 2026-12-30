@@ -46,7 +46,7 @@ spec:
       enableServiceLinks: false
 {{- if $xpu }}
       securityContext:
-        supplementalGroups: [993]
+        supplementalGroups: [993, 994]
 {{- end }}
       terminationGracePeriodSeconds: 15
       initContainers:
@@ -76,15 +76,20 @@ spec:
                   raise RuntimeError(f'Unsafe migration path at {src}')
               if backup.exists() and not src.exists():
                   # The previous run stopped between publishing the backup and the new tree.
+                  generation = 1
+                  while True:
+                      candidate = backup.with_name(f'.pre-uid1000-{src.name}-{generation}')
+                      if candidate.is_symlink():
+                          raise RuntimeError(f'Unsafe backup at {candidate}')
+                      if not candidate.exists():
+                          break
+                      backup = candidate
+                      generation += 1
                   backup.rename(src)
               if not src.exists():
                   return
               if not src.is_dir():
                   raise RuntimeError(f'Expected a directory at {src}')
-              if backup.exists():
-                  if src.stat().st_uid != os.getuid():
-                      raise RuntimeError(f'Check previous backup before migrating {src}')
-                  return
               # Ignore a partial copy only when it is our staging directory.
               marker = stage / '.copy-in-progress'
               if stage.exists():
@@ -126,6 +131,12 @@ spec:
                       target.mkdir(mode=0o700)
                   else:
                       copy_file(p, target)
+              # A rollback may create new root-owned files. Keep each previous snapshot.
+              original = backup
+              generation = 0
+              while backup.exists() or backup.is_symlink():
+                  generation += 1
+                  backup = original.with_name(f'{original.name}-{generation}')
               src.rename(backup)
               try:
                   dest.rename(src)
