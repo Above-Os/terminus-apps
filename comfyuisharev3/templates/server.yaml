@@ -176,75 +176,134 @@ spec:
             set -e
             python3 - <<'PY'
             from pathlib import Path
-            import os, shutil, stat, hashlib
+            import hashlib, os, shutil, stat
 
-            def restore_access(parent, selected=None):
-                if parent.is_symlink():
-                    raise RuntimeError(f'Unexpected symlink {parent}')
+            def backup(path):
+                key = hashlib.sha256(os.fsencode(path.name)).hexdigest()
+                return path.with_name('.pre-uid1000-' + key)
+
+            def discard(job):
+                tmp = job / 'copy'
+                if tmp.is_symlink():
+                    raise RuntimeError(f'Unexpected staged link {tmp}')
+                if tmp.is_dir():
+                    shutil.rmtree(tmp)
+                else:
+                    tmp.unlink(missing_ok=True)
+                job.rmdir()
+
+            def recover(parent):
                 vault = parent / '.uid1000-migration'
-                if vault.is_symlink() or (vault.exists() and vault.stat().st_uid != os.getuid()):
-                    raise RuntimeError(f'Unexpected migration directory {vault}')
+                if parent.is_symlink() or vault.is_symlink():
+                    raise RuntimeError(f'Unsafe migration path {vault}')
                 vault.mkdir(mode=0o700, exist_ok=True)
-                # A root-owned directory can only be renamed within its current parent.
-                def backup(name):
-                    return parent / ('.pre-uid1000-' + hashlib.sha256(os.fsencode(name)).hexdigest())
+                if vault.stat().st_uid != os.getuid():
+                    raise RuntimeError(f'Unexpected owner at {vault}')
                 for job in vault.iterdir():
-                    if job.is_symlink() or not job.is_dir():
-                        raise RuntimeError(f'Invalid migration entry {job}')
-                    old, tmp, live = backup(job.name), job/'copy', parent/job.name
-                    if old.is_symlink() or tmp.is_symlink() or live.is_symlink():
-                        raise RuntimeError(f'Unexpected link at {job}')
-                    if old.exists() and not live.exists():
+                    if job.is_symlink() or not job.is_dir() or job.stat().st_uid != os.getuid():
+                        raise RuntimeError(f'Unexpected migration entry {job}')
+                    live = parent / job.name
+                    old, tmp = backup(live), job / 'copy'
+                    if tmp.is_symlink() or old.is_symlink():
+                        raise RuntimeError(f'Unsafe backup at {job}')
+                    # Atomic publication consumes copy. An empty job is already finished:
+                    # a later user deletion or rename must never resurrect the backup.
+                    if tmp.exists() and old.exists() and not live.exists() and not live.is_symlink():
                         old.rename(live)
-                    if tmp.is_dir():
-                        shutil.rmtree(tmp)
-                    elif tmp.exists():
-                        tmp.unlink()
+                    discard(job)
+                return vault
 
-                def blocked(p):
-                    return not p.is_symlink() and p.stat().st_uid == 0 and not os.access(p, os.W_OK)
+            def readable(path):
+                if path.is_symlink():
+                    return True
+                if os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0)):
+                    return True
+                print(f'WARNING: skipping unreadable path {path}; original retained', flush=True)
+                return False
 
-                def duplicate(a,b):
-                    if a.is_symlink():
-                        b.symlink_to(os.readlink(a))
-                    elif a.is_dir():
-                        b.mkdir(mode=0o700)
-                        for child in a.iterdir():
-                            duplicate(child,b/child.name)
-                    elif a.is_file():
-                        shutil.copyfile(a,b)
-                    else:
-                        raise RuntimeError(f'Unexpected special file {a}')
-                    if not a.is_symlink():
-                        st=a.stat()
-                        b.chmod(stat.S_IMODE(st.st_mode) & 0o777 | (0o700 if a.is_dir() else 0o600))
-                        os.utime(b,ns=(st.st_atime_ns,st.st_mtime_ns))
+            def inspect(path):
+                st = path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    return False, 4096
+                if not readable(path):
+                    return False, 0
+                blocked = st.st_uid == 0 and not os.access(path, os.W_OK)
+                if stat.S_ISREG(st.st_mode):
+                    return blocked, ((st.st_size + 4095) // 4096 + 1) * 4096
+                if not stat.S_ISDIR(st.st_mode):
+                    raise RuntimeError(f'Unexpected special file {path}')
+                size = 4096
+                for child in path.iterdir():
+                    needs_copy, length = inspect(child)
+                    blocked |= needs_copy
+                    size += length
+                return blocked, size
 
-                for live in list(parent.iterdir()):
-                    if live==vault or live.name.startswith('.pre-uid1000-') or live.is_symlink() or (selected and live.name not in selected):
-                        continue
-                    if not blocked(live) and not (live.is_dir() and any(blocked(p) for p in live.rglob('*'))):
-                        continue
-                    job=vault/live.name
-                    job.mkdir(mode=0o700,exist_ok=True)
-                    old,tmp=backup(live.name),job/'copy'
-                    duplicate(live,tmp)
+            def duplicate(src, dst):
+                if src.is_symlink():
+                    dst.symlink_to(os.readlink(src))
+                    return
+                if not readable(src):
+                    return
+                st = src.stat()
+                if src.is_dir():
+                    dst.mkdir(mode=0o700)
+                    for child in src.iterdir():
+                        duplicate(child, dst / child.name)
+                else:
+                    shutil.copyfile(src, dst)
+                    if dst.stat().st_size != st.st_size:
+                        raise RuntimeError(f'Incomplete copy of {src}')
+                dst.chmod((st.st_mode & 0o777) | (0o700 if src.is_dir() else 0o600))
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+            def publish(live, job):
+                old, tmp = backup(live), job / 'copy'
+                if old.is_symlink():
+                    raise RuntimeError(f'Unexpected link {old}')
+                job.mkdir(mode=0o700)
+                try:
+                    duplicate(live, tmp)
+                    if not tmp.exists():
+                        return
                     if old.exists():
-                        i=1
-                        while old.with_suffix('.'+str(i)).exists():
-                            i+=1
-                        old.rename(old.with_suffix('.'+str(i)))
+                        i = 1
+                        while os.path.lexists(old.with_suffix('.' + str(i))):
+                            i += 1
+                        old.rename(old.with_suffix('.' + str(i)))
+                    print(f'Keeping original {live} at {old}', flush=True)
                     live.rename(old)
                     try:
                         tmp.rename(live)
                     except BaseException:
                         old.rename(live)
                         raise
+                finally:
+                    # If rollback itself failed, keep the unfinished copy for recovery.
+                    if live.exists() or not old.exists():
+                        discard(job)
 
-            root = Path('/root/ComfyUI')
-            restore_access(root, {'user', 'custom_nodes'})
-            for name in ('input', 'output'):
-                restore_access(root/name)
+            def migrate(root):
+                work, space = [], {}
+                for parent, selected in [(root, {'user', 'custom_nodes'}), (root/'input', None), (root/'output', None)]:
+                    vault = recover(parent)
+                    for live in parent.iterdir():
+                        if live == vault or live.name.startswith('.pre-uid1000-') or live.is_symlink():
+                            continue
+                        if selected and live.name not in selected:
+                            continue
+                        blocked, size = inspect(live)
+                        if blocked:
+                            work.append((live, vault / live.name))
+                            dev = parent.stat().st_dev
+                            space[dev] = (parent, space.get(dev, (None, 0))[1] + size)
+                for parent, size in space.values():
+                    if shutil.disk_usage(parent).free < size + 64 * 1024**2:
+                        raise RuntimeError(f'Need {size} bytes plus 64 MiB free to migrate {parent}')
+                for live, job in work:
+                    publish(live, job)
+
+            migrate(Path('/root/ComfyUI'))
             PY
             if [ -d /app/server/dist/locales ]; then
               cp -R /app/server/dist/locales/. /launcher-locales/
