@@ -46,7 +46,7 @@ spec:
     spec:
 {{- if $isIntel }}
       securityContext:
-        supplementalGroups: [993]
+        supplementalGroups: [993, 994]
 {{- end }}
       enableServiceLinks: false
       restartPolicy: Always
@@ -54,7 +54,7 @@ spec:
         - name: hf-cache
           hostPath: {path: "{{ .Values.userspace.appCommon }}/huggingface", type: DirectoryOrCreate}
         - name: data
-          hostPath: {path: "{{ .Values.userspace.appData }}/translator", type: DirectoryOrCreate}
+          hostPath: {path: "{{ .Values.userspace.appData }}/translator-uid1000", type: DirectoryOrCreate}
         - name: run-state
           hostPath: {path: "{{ printf "%s/llm-init-run/%s/translator" .Values.userspace.appCommon .Release.Name }}", type: DirectoryOrCreate}
         - name: wrappers

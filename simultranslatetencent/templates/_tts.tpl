@@ -172,7 +172,7 @@ spec:
               memory: 4Gi
       volumes:
         - name: data
-          hostPath: {path: '{{ .Values.userspace.appData }}/tts', type: DirectoryOrCreate}
+          hostPath: {path: '{{ .Values.userspace.appData }}/tts-uid1000', type: DirectoryOrCreate}
         - name: hf-cache
           hostPath: {path: '{{ .Values.userspace.appCommon }}/huggingface', type: DirectoryOrCreate}
         - name: run-state
