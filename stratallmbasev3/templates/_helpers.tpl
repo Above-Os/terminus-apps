@@ -66,7 +66,10 @@
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $s := .Values.strata | default dict -}}
 {{- $gsq := `^(?:([A-Z0-9_]+)/\*?|(?:.*/)?%sQwen3\.8-Flash-Next-GSQ-RCO-([A-Z0-9_]+)-[0-9]{5}-of-[0-9]{5}\.gguf)$` -}}
+{{- /* Glimmer publishes the same filename convention across repositories. The
+       image resolves the suffix (including CHiPS aliases) against its catalog. */ -}}
 {{- $rules := list
+      (list "*" `^(?:.*/)?Muse-Glimmer-1\.5-30B-([A-Za-z0-9_-]+)\.gguf$` "glimmer")
       (list "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF" (printf $gsq "") "qwen")
       (list "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF" (printf $gsq "") "coder")
       (list "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF" (printf $gsq "Swift-") "swift")
@@ -78,14 +81,13 @@
       (list "unsloth/Qwen3.6-35B-A3B-MTP-GGUF" `^(?:.*/)?Qwen3\.6-35B-A3B-((?:UD-)?Q[0-9]_[A-Z0-9_]+)\.gguf$` "qwen36")
       (list "ornith-ai/Ornith-1.5-35B-A3B-GGUF" `^(?:.*/)?Ornith-1\.5-35B-(Q[0-9]_[A-Z0-9_]+)\.gguf$` "ornith")
       (list "strata-engine/Qwen4-35B-A3B-Strata" `^Qwen4-35B-A3B-(?:(Compact|Balanced)(?:-v3)?|(Ultra))\.strata$` "qwen4-35b-a3b")
-      (list "unsloth/Qwen4-35B-A3B-GGUF" `^(?:(UD-[A-Z0-9_]+)/\*|(?:.*/)?Qwen4-35B-A3B-(UD-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf)$` "qwen4-35b-a3b")
-      (list "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF" `^Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
-      (list "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF" `^Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+-abliterated)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
+      (list "unsloth/Qwen4-35B-A3B-GGUF" `^(UD-[A-Z0-9_]+)/\*$` "qwen4-35b-a3b")
+      (list "*" `^(?:.*/)?Qwen4-35B-A3B-([A-Za-z0-9_-]+)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
       (list "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF" `^Swift-Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
       (list "strata-engine/Ling-3.2-Air-Strata" `^Ling-3\.2-Air-(SQ-96)\.strata(?:\.part-(?:aa|ab|\*)|\*)?$` "ling-3.2-air")
-      (list "AngelSlim/Hy4.1-flash-GGUF" `^(?:.*/)?Hy4\.1-flash-(IQ2_CH|IQ2_AH|Q4_K_M)-(?:0000[12]|\*)-of-00002\.gguf$` "hy4-flash")
-      (list "Xylolabs/Hy4.1-flash-GGUF" `^(?:.*/)?Hy4\.1-flash-(IQ2_M|IQ3_XXS|IQ3_S|IQ4_XS)-(?:0000[12]|\*)-of-00002\.gguf$` "hy4-flash")
-      (list "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF" `^(?:.*/)?Hy4\.1-flash-(GSQ-RCO-(?:IQ2_XXS|IQ2_S|Q2_K_XL|Q3_K_S))\.gguf$` "hy4-flash")
+      (list "AngelSlim/Hy4.1-flash-GGUF" `^(?:.*/)?Hy4\.1-flash-([A-Z0-9_]+)-(?:0000[12]|\*)-of-00002\.gguf$` "hy4-flash")
+      (list "Xylolabs/Hy4.1-flash-GGUF" `^(?:.*/)?Hy4\.1-flash-([A-Z0-9_]+)-(?:0000[12]|\*)-of-00002\.gguf$` "hy4-flash")
+      (list "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF" `^(?:.*/)?Hy4\.1-flash-(GSQ-RCO-[A-Z0-9_]+)\.gguf$` "hy4-flash")
       (list "strata-engine/Hy4-Flash-Strata" `^(?:.*/)?Hy4-Flash-(SQ-[0-9]+)\.strata$` "hy4-flash")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-(SQ-[0-9]+)\.strata$` "inkling-2-mini")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-SQv2-20\.strata$` "inkling-2-mini" "SQ-20")
@@ -106,7 +108,7 @@
 {{- end -}}
 {{- if not $files -}}{{- $files = list "" -}}{{- end -}}
 {{- range $rule := $rules -}}
-{{- if eq (index $rule 0) $repo -}}
+{{- if or (eq (index $rule 0) "*") (eq (index $rule 0) $repo) -}}
 {{- range $file := $files -}}
 {{- if regexMatch (index $rule 1) $file -}}
 {{- $build := "" -}}
@@ -162,27 +164,22 @@
 {{- end -}}
 
 {{- /* strata.validate: cross-field rules the manifest regexes cannot express.
-       Keep the build table in step with strata.build and setup.py. */ -}}
+       An empty list delegates build validation to the image catalog. */ -}}
 {{- define "strata.validate" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $builds := dict
+      "glimmer" (list)
       "qwen" (list "Q2_0" "IQ2_XS" "IQ3_XXS" "IQ3_S")
       "swift" (list "IQ2_XS" "IQ3_XXS" "IQ3_S")
       "coder" (list "IQ1_M")
       "unsloth" (list "UD-IQ4_XS" "UD-Q4_K_XL" "UD-Q5_K_XL" "UD-Q6_K_XL" "Q8_0" "UD-IQ1_M" "UD-Q2_0" "UD-IQ2_XS" "UD-Q2_K_XL" "UD-IQ3_XXS" "UD-Q3_K_XL" "UD-IQ4_XS-v31")
       "gyro" (list "Gyro-S" "Gyro-M")
       "nvfp4" (list "NVFP4" "NVFP4-NVIDIA" "NVFP4-QAD")
-      "qwen4-35b-a3b" (list "Compact" "Balanced" "Ultra"
-          "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-IQ3_XXS" "UD-Q5_K_XL" "UD-Q6_K_XL" "UD-Q8_K_XL" "GSQ-RCO-IQ2_S" "GSQ-RCO-IQ3_XXS" "GSQ-RCO-IQ3_S"
-          "GSQ-RCO-Q3_K_XXS" "GSQ-RCO-Q3_K" "GSQ-RCO-Q3_K_XL" "GSQ-RCO-Q4_K_S"
-          "GSQ-RCO-IQ2_S-abliterated" "GSQ-RCO-IQ3_XXS-abliterated"
-          "UkisAI-GSQ-RCO-IQ2_S" "UkisAI-GSQ-RCO-IQ3_XXS" "UkisAI-GSQ-RCO-IQ3_S")
+      "qwen4-35b-a3b" (list)
       "ling-3.2-air" (list "SQ-96")
       "qwen36" (list "UD-Q4_K_XL" "UD-Q6_K_XL" "Q8_0")
       "ornith" (list "Q4_K_M" "Q5_K_M" "Q6_K" "Q8_0")
-      "hy4-flash" (list "SQ-64" "SQ-96" "SQ-128"
-          "IQ2_CH" "IQ2_AH" "Q4_K_M" "IQ2_M" "IQ3_XXS" "IQ3_S" "IQ4_XS"
-          "GSQ-RCO-IQ2_XXS" "GSQ-RCO-IQ2_S" "GSQ-RCO-Q2_K_XL" "GSQ-RCO-Q3_K_S")
+      "hy4-flash" (list)
       "inkling-2-mini" (list "SQ-20" "SQ-15" "SQ-10" "GSQ-RCO-IQ3_S" "UD-Q8_K_XL" "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-Q3_K_XL" "UD-IQ3_XXS" "UD-Q2_K_XL" "UD-IQ2_XXS" "UD-IQ1_M" "UD-IQ1_S") -}}
 {{- $build := include "strata.build" . | fromJson -}}
 {{- $family := $build.family -}}
@@ -191,8 +188,12 @@
 {{- if not (hasKey $builds $family) -}}
 {{- fail (printf "Strata family %q is not one of: %s" $family (keys $builds | sortAlpha | join ", ")) -}}
 {{- end -}}
-{{- if not (has $model (index $builds $family)) -}}
-{{- fail (printf "Strata build %q is not a %s build (one of: %s)" $model $family (index $builds $family | join ", ")) -}}
+{{- $allowed := index $builds $family -}}
+{{- if and (eq $family "hy4-flash") (hasPrefix "SQ-" $model) -}}
+{{- $allowed = list "SQ-64" "SQ-96" "SQ-128" -}}
+{{- end -}}
+{{- if and $allowed (not (has $model $allowed)) -}}
+{{- fail (printf "Strata build %q is not a %s build (one of: %s)" $model $family ($allowed | join ", ")) -}}
 {{- end -}}
 {{- end -}}
 {{- $supports := splitList "," ($oe.MODEL_SUPPORTS | default "") | compact -}}

@@ -2,9 +2,7 @@
 # Accepts both layouts:
 #   a) Older flattened image: /opt/strata/.venv/bin/python and /opt/strata/setup.py
 #   b) Official image: /opt/strata/terminal/python/bin/python3 and /opt/strata/terminal/setup.py
-# setup.py picks the engine program: strata-engine (Qwen3.8-Flash-Next families,
-# qwen36, ornith), strata-hy4 (hy4-flash) or strata-inkling (inkling-2-mini). The official
-# image ships all three under /opt/strata/components.
+# setup.py selects the engine component from the model family and build.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -161,6 +159,8 @@ data:
 
     def family_engine(family):
         family = family.lower()
+        if family == 'glimmer':
+            return 'strata-glimmer'
         if family == 'qwen4-35b-a3b':
             return 'strata-q4-lite'
         if family == 'ling-3.2-air':
@@ -175,6 +175,8 @@ data:
     def config_engine(cfg):
         exe = str(cfg.get('exe') or '').lower()
         arch = str(cfg.get('arch') or '').lower()
+        if arch == 'muse-glimmer' or 'strata-glimmer' in exe:
+            return 'strata-glimmer'
         if arch.startswith('qwen4exp') or 'strata-q4-lite' in exe:
             return 'strata-q4-lite'
         if arch == 'ling32' or 'strata-ling32' in exe:
@@ -428,9 +430,49 @@ data:
                 mark.write_text(f'sha256 {target.name}\n', encoding='utf-8')
 
 
-    def check_hy41_weights(root, weights, model, vision):
+    def catalog_build(family, model, source):
+        """Resolve the filename suffix before choosing a cache key or running setup.py."""
+        if family == 'glimmer':
+            from strata_control import glimmer_family
+            build = glimmer_family.resolve_build(model)
+        elif family == 'hy4-flash' and not model.startswith('SQ-'):
+            from strata_control import hy4_gguf as hy
+            build = hy.canonical(model)
+            if build:
+                expected = hy.repo_of_build(build)[0]
+                for repo, _, patterns in parse_model_source(source):
+                    if repo in (hy.REPO, hy.XYLOLABS_REPO, hy.GSQ_RCO_REPO) and repo != expected:
+                        if any(fnmatch.fnmatch(name, pat) for name in hy.shard_names(build)
+                               for pat in patterns if name != hy.GSQ_RCO_ENGRAM_FILE):
+                            raise ValueError(f'Hy4.1-Flash {build} requires weights from {expected}')
+        elif family == 'qwen4-35b-a3b':
+            from strata_control import qwen4_family as qwen
+            # Some GGUF filenames use a different word order from setup.py's build ID.
+            build = qwen.build_of_gguf_file(f'{qwen.FILE_PREFIX}{model}-00001-of-00002.gguf')
+            build = build or model
+            if build not in qwen.ALL_BUILDS:
+                build = None
+        else:
+            return model
+        if not build:
+            raise ValueError(f'Unknown {family} build {model!r} for this Strata image')
+        return build
+
+
+    def check_glimmer_weights(weights, model, vision, mtp):
+        from strata_control import glimmer_family as glimmer
+        # setup.py can fall back to another cached quant if the requested one is absent.
+        path = glimmer.local_model_in(weights, model)
+        if not path or glimmer.build_of_file(path) != model:
+            raise ValueError(f'Add {glimmer.build_file(model)} to MODEL_SOURCE')
+        if vision == 'yes' and not glimmer.mmproj_sidecar(path):
+            raise ValueError(f'Vision requires {glimmer.MMPROJ_FILE} in MODEL_SOURCE')
+        if mtp == 'on' and not glimmer.dflash_sidecar(path):
+            raise ValueError(f'DFlash2 requires {glimmer.DFLASH_FILE} in MODEL_SOURCE')
+
+
+    def check_hy41_weights(weights, model, vision):
         """Use the image's GGUF catalog for shard names, including GSQ's separate Engram."""
-        sys.path.insert(0, str(root))
         from strata_control import hy4_gguf
         required = hy4_gguf.shard_names(model)
         if hy4_gguf.is_gsq_rco_build(model) and (weights / hy4_gguf.GSQ_RCO_ENGRAM_ALIAS).is_file():
@@ -591,6 +633,9 @@ data:
             raise ValueError('STRATA_FAMILY and STRATA_MODEL are empty: MODEL_SOURCE names no official Strata build; set strata.family and strata.model in values.yaml')
         root = resolve_strata_root()
         app_base = Path(os.environ.get('STRATA_APP', '/opt/strata'))
+        sys.path.insert(0, str(root))
+        source = os.environ.get('MODEL_SOURCE', '')
+        model = catalog_build(family, model, source)
         engine = family_engine(family)
         hy41 = family == 'hy4-flash' and not model.startswith('SQ-')
         setup_opts = setup_options(root / 'setup.py')
@@ -598,7 +643,15 @@ data:
         # setup.py accepts dfly2 as the selector for the Hy4.1 DFly2.1 weights.
         if hy41 and draft == 'dfly2.1':
             draft = 'dfly2'
-        if family in ('ling-3.2-air', 'qwen4-35b-a3b') and draft in ('mtp', 'off'):
+        if family == 'glimmer':
+            # install_glimmer reads --mtp, while --drafter controls other engines.
+            choice = draft or flag_value(setup_flags, '--drafter')
+            if choice and choice != 'auto':
+                if choice not in ('off', 'dflash2', 'mtp', 'on'):
+                    raise ValueError('Muse-Glimmer supports --draft auto, dflash2 or off')
+                if flag_value(setup_flags, '--mtp') is None:
+                    setup_flags += ['--mtp', 'off' if choice == 'off' else 'on']
+        elif family in ('ling-3.2-air', 'qwen4-35b-a3b') and draft in ('mtp', 'off'):
             if flag_value(setup_flags, '--mtp') is None:
                 setup_flags += ['--mtp', 'on' if draft == 'mtp' else 'off']
         elif draft and draft != 'auto' and '--drafter' in setup_opts:
@@ -610,16 +663,20 @@ data:
         drafter = flag_value(setup_flags, '--drafter')
 
         repo_layout = family.lower() in REPO_LAYOUT_FAMILIES
-        files = downloaded_files(os.environ['MODEL_PATH'], os.environ.get('MODEL_SOURCE', ''))
+        files = downloaded_files(os.environ['MODEL_PATH'], source)
         plan = plan_links(files, repo_layout)
         if family == 'qwen4-35b-a3b':
             # A release may publish an updated MTP sidecar under a versioned HF
             # name. setup.py looks for its stable local name in --gguf-dir.
-            sys.path.insert(0, str(root))
             from strata_control import qwen4_family
             for local, remote in qwen4_family.REMOTE_NAMES.items():
                 if f'weights/{remote}' in plan:
                     plan[f'weights/{local}'] = plan.pop(f'weights/{remote}')
+
+            primary = (qwen4_family.gguf_files_of(vision=False, build=model)[0]
+                       if model in qwen4_family.GGUF_BUILDS else qwen4_family.build_file(model))
+            if f'weights/{primary}' not in plan:
+                raise ValueError(f'Add {qwen4_family.REMOTE_NAMES.get(primary, primary)} to MODEL_SOURCE')
 
         data_base = Path(os.environ.get('STRATA_DATA', '/data'))
         data_base.mkdir(parents=True, exist_ok=True)
@@ -651,8 +708,10 @@ data:
         if vision not in ('yes', 'no'):
             raise ValueError('STRATA_VISION must be yes or no, got %r' % vision)
 
-        if hy41:
-            check_hy41_weights(root, data / 'weights', model, vision)
+        if family == 'glimmer':
+            check_glimmer_weights(data / 'weights', model, vision, flag_value(setup_flags, '--mtp'))
+        elif hy41:
+            check_hy41_weights(data / 'weights', model, vision)
 
         setup_env = dict(os.environ)
         setup_env['STRATA_COMPONENTS_DIR'] = str(components_dir)
