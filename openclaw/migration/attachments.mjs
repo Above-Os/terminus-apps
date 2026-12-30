@@ -1,5 +1,5 @@
 // Run offline in the imported profile, before the Gateway opens its store.
-import { lstatSync, realpathSync, readFileSync } from 'node:fs';
+import { lstatSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -23,16 +23,33 @@ const folder = lstatSync('workspace/' + alternate, { throwIfNoEntry: false })?.i
   ? alternate : 'imported-attachments';
 
 // Only change the model projection. Keep visible messages and media:// URLs intact.
-const manual = /(?<![^\s"'‘“(\x60\[：])\/home\/node\/\.openclaw\/media\/inbound\/([\p{L}\p{M}\p{N}_-][\p{L}\p{M}\p{N}_.-]{0,254})(?=$|[\s"'’”\x60,;!?，。；！、？）)\]}])/gu;
+// Consume URLs intact, including query values like ?path=/home/...
+const manual = /:\/\/[^\s<>"']+|(?<![A-Za-z0-9._~:/\\%+-])(?:file:)?\/home\/node\/\.openclaw\/media\/inbound\//g;
+const root = 'workspace/' + folder;
+const names = new Set();
+if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory() && realpathSync(root) === resolve(root)) {
+  for (const name of readdirSync(root)) {
+    if (!/[\\\x00-\x1f\x7f]/.test(name)) names.add(name);
+  }
+}
 
 function remap(text) {
-  return text.replace(manual, (full, name) => {
-    // Require a direct child in both stores. Never resolve by basename alone.
-    const suffix = name.endsWith('.') ? '.' : '';
-    const file = suffix ? name.slice(0, -1) : name;
-    if (suffix && regular('media/inbound/' + name)) return full;
-    const copy = folder + '/' + file;
-    return regular('media/inbound/' + file) && regular('workspace/' + copy) ? copy + suffix : full;
+  if (!names.size) return text;
+  return text.replace(manual, (prefix, offset) => {
+    if (prefix.includes('://')) return prefix;
+    const start = offset + prefix.length;
+    // Longest direct filename first. Bound work per path by Linux NAME_MAX,
+    // independent of the number of imported files.
+    const tail = text.slice(start, start + 255).split(/[/\\\r\n]/, 1)[0];
+    for (let n = tail.length; n > 0; n--) {
+      const name = tail.slice(0, n);
+      if (!names.has(name)) continue;
+      const after = text.slice(start + n, start + n + 2);
+      if (/^[A-Za-z0-9_~:/\\%+-]|^\.[A-Za-z0-9._/\\_-]/.test(after)) return prefix;
+      if (!regular('media/inbound/' + name) || !regular(root + '/' + name)) return prefix;
+      return folder + '/';
+    }
+    return prefix;
   });
 }
 
@@ -66,6 +83,7 @@ function corrected(message) {
   if (mapped !== text) return mapped;
 }
 
+const maxEventBytes = 4 * 1024 * 1024;
 const store = 'agents/main/agent/openclaw-agent.sqlite';
 if (!regular(store)) throw new Error('Missing or unsafe imported store');
 const db = new DatabaseSync(store);
@@ -77,17 +95,23 @@ try {
     "instr(event_json, '/home/node/.openclaw/media/inbound/') OR event_zstd IS NOT NULL)");
   const patch = db.prepare("SELECT json_set(?, '$.message.__openclaw.modelPromptProjection.version', 1, '$.message.__openclaw.modelPromptProjection.text', ?) AS body");
   const save = db.prepare('UPDATE transcript_events SET event_json=?, event_zstd=?, event_utf8_bytes=? WHERE session_id=? AND seq=?');
-  let count = 0;
+  let count = 0, oversized = 0;
   for (const row of rows.iterate()) {
-    const raw = row.event_json ?? zstdDecompressSync(row.event_zstd, { maxOutputLength: 4194304 }).toString();
+    const raw = row.event_json ?? zstdDecompressSync(row.event_zstd, { maxOutputLength: maxEventBytes }).toString();
     const text = corrected(JSON.parse(raw).message);
     if (text === undefined) continue;
     const { body } = patch.get(raw, text);
+    const bytes = Buffer.byteLength(body);
+    if (bytes > maxEventBytes) {
+      oversized++;
+      continue;
+    }
     save.run(row.event_zstd ? null : body, row.event_zstd ? zstdCompressSync(body) : null,
-             Buffer.byteLength(body), row.session_id, row.seq);
+             bytes, row.session_id, row.seq);
     count++;
   }
   db.exec('COMMIT');
+  if (oversized) console.warn('Skipped oversized attachment hints:', oversized);
   console.log('Updated migrated attachment hints:', count);
 } finally {
   db.close();
