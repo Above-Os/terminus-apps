@@ -9,6 +9,38 @@ metadata:
   labels:
     io.kompose.service: audio-engine
 data:
+  private-cache.py: |
+    from pathlib import Path
+    import os, shutil, tempfile
+    hub = Path(os.environ['HF_HUB_CACHE'])
+    repo = 'models--Systran--faster-whisper-large-v3'
+    source = hub / repo
+    revision = (source / 'refs/main').read_text().strip()
+    if not revision.isalnum():
+        raise ValueError('Invalid model revision')
+    snapshot = source / 'snapshots' / revision
+    # Rebuild generated files privately. Legacy conversion weights can be
+    # root-only (0600), even if the OpenVINO completion stamp is readable.
+    if (snapshot / 'model.bin').is_file():
+        hub = Path('/tmp/whisper-uid1000') / revision
+        hub.mkdir(parents=True, exist_ok=True)
+        if not (hub / repo).exists():
+            with tempfile.TemporaryDirectory(dir=hub) as folder:
+                stage = Path(folder) / repo
+                (stage / 'refs').mkdir(parents=True)
+                (stage / 'refs/main').write_text(revision)
+                dest = stage / 'snapshots' / revision
+                dest.mkdir(parents=True)
+                for item in snapshot.iterdir():
+                    if item.name in ('hf-from-ct2', 'openvino') or not item.is_file():
+                        continue
+                    target = dest / item.name
+                    if item.name == 'model.bin':
+                        target.symlink_to(item)
+                    else:
+                        shutil.copyfile(item, target)
+                stage.rename(hub / repo)
+    print(hub)
   fasterwhisper.sh: |
     #!/bin/sh
     set -eu
@@ -39,6 +71,14 @@ data:
 
     export HF_HUB_OFFLINE=1
     export PYTHONUNBUFFERED=1
+
+    # Convert CT2 weights in a private directory without modifying shared files.
+    case "$OLARES_GPU_MODE" in
+      intel|intel-gpu)
+        HF_HUB_CACHE=$(audio-python /wrappers/private-cache.py)
+        export HF_HUB_CACHE HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE"
+        ;;
+    esac
 
     run_audio() {
         log "starting engine offline (audio-python -m wrapper.app)"
