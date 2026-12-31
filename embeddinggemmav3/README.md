@@ -43,7 +43,7 @@ Unified repo: https://huggingface.co/beclab/embeddinggemma-300m
 
 ## Device mounts
 
-- **intel:** `/dev/dri`, `/sys/class/drm` (+ privileged)
+- **intel / intel-gpu:** Olares assigns the GPU through `gpu-inject`. The non-root engine uses supplemental group 993 for the render device. Verify the render group on other hosts.
 - **nvidia / nvidia-gb10:** Olares `gpu-inject` annotation
 
 ## Verify runtime device
