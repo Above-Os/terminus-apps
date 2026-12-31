@@ -1,3 +1,4 @@
+{{- $startup := eq (toString .Values.olaresEnv.ENABLE_STARTUP_SCRIPT) "true" -}}
 {{- $claudecodeDomainENV := split  ","  .Values.domain.terminal -}}
 {{- $claudecodeDomain := index $claudecodeDomainENV "_0" -}}
 
@@ -18,23 +19,28 @@ spec:
     type: Recreate
   template:
     metadata:
+      {{- if $startup }}
+      annotations:
+        checksum/startup: {{ include (print $.Template.BasePath "/startup.yaml") . | sha256sum | quote }}
+      {{- end }}
       labels:
         io.kompose.service: claudecode
         bytetrade.io/terminal: claudecode
     spec:
       securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
 
       initContainers:
-        # Fix ownership of the PVC so the non-root runtime user can
-        # write to it. Root is required here because hostPath volumes
-        # land on disk with root ownership on first create.
-        - name: init-chmod-data
+        - name: init-data
           image: "beclab/ubuntu:24.04"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           command:
             - sh
             - -c
@@ -50,7 +56,7 @@ spec:
               if [ ! -e /opt/data/.local/bin/olares-cli ] && [ ! -L /opt/data/.local/bin/olares-cli ]; then
                 ln -s /usr/local/bin/olares-cli /opt/data/.local/bin/olares-cli
               fi
-              echo "[init-chmod-data] ~/.local/bin/olares-cli -> /usr/local/bin/olares-cli"
+              echo "[init-data] ~/.local/bin/olares-cli -> /usr/local/bin/olares-cli"
               # certbot (clawdbot-style): non-root defaults under $HOME=/opt/data; Olares TLS needs RSA.
               mkdir -p /opt/data/.config/letsencrypt \
                        /opt/data/letsencrypt/config \
@@ -64,19 +70,15 @@ spec:
                   'logs-dir = /opt/data/letsencrypt/logs' \
                   'key-type = rsa' \
                   > /opt/data/.config/letsencrypt/cli.ini
-                echo "[init-chmod-data] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
+                echo "[init-data] seeded certbot cli.ini under /opt/data/.config/letsencrypt"
               fi
               # certbot wrapper (opencode-style): image ships /usr/bin/certbot; init installs ~/.local/bin/certbot.
               if [ ! -e /opt/data/.local/bin/certbot ] && [ -f /opt/certbot-wrapper/certbot ]; then
                 cp /opt/certbot-wrapper/certbot /opt/data/.local/bin/certbot
                 chmod a+rx /opt/data/.local/bin/certbot
               fi
-              chown 1000:1000 /opt/data /opt/data/.local /opt/data/.local/bin /opt/data/.claude /opt/data/.claude/skills /opt/data/.install-state /opt/data/.config /opt/data/.config/letsencrypt /opt/data/letsencrypt /opt/data/letsencrypt/config /opt/data/letsencrypt/work /opt/data/letsencrypt/logs
-              chown 1000:1000 /opt/data/.config/letsencrypt/cli.ini /opt/data/.local/bin/certbot
-              mkdir -p /upgrade-backups
-              chown 1000:1000 /upgrade-backups
               chmod 0700 /upgrade-backups
-              echo "[init-chmod-data] /opt/data owned by 1000:1000"
+              echo "[init-data] persistent directories prepared"
           resources: {}
           volumeMounts:
             - mountPath: /opt/data
@@ -249,6 +251,8 @@ spec:
               value: Etc/UTC
             - name: TERM
               value: xterm-256color
+            - name: ENABLE_STARTUP_SCRIPT
+              value: {{ $startup | quote }}
             - name: HOME
               value: /opt/data
             - name: JAVA_HOME
@@ -308,9 +312,11 @@ spec:
             - name: DOCKER_HOST
               value: "tcp://localhost:2375"
             {{- end }}
-          command:
-            - sleep
-            - infinity
+          {{- if $startup }}
+          command: ["/usr/bin/python3", "-I", "-u", "/opt/olares-startup/launcher.py"]
+          {{- else }}
+          command: ["sleep", "infinity"]
+          {{- end }}
           readinessProbe:
             exec:
               command: [sh, -ec, 'test "$(/opt/data/.local/bin/claude --version | cut -d" " -f1)" = "{{ .Chart.AppVersion }}"']
@@ -324,6 +330,9 @@ spec:
               cpu: 100m
               memory: 2Gi
           volumeMounts:
+            {{- if $startup }}
+            - {name: startup-launcher, mountPath: /opt/olares-startup, readOnly: true}
+            {{- end }}
             - {name: upgrade-backups, mountPath: /opt/backups, readOnly: true}
             - mountPath: /opt/data
               name: app-data-home
@@ -350,6 +359,8 @@ spec:
           image: "docker.io/beclab/docker:29.3.0-dind"
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
@@ -433,6 +444,11 @@ spec:
               memory: 64Mi
       restartPolicy: Always
       volumes:
+        {{- if $startup }}
+        - name: startup-launcher
+          configMap:
+            name: {{ .Release.Name }}-startup
+        {{- end }}
         - name: upgrade-backups
           hostPath:
             path: "{{ .Values.userspace.appData }}/upgrade-backups"
