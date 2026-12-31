@@ -5,15 +5,13 @@
 {{- $ts := $t.spec.template.spec -}}
 {{- $ks := $k.spec.template.spec -}}
 {{- range $volume := $ks.volumes -}}{{- $_ := set $volume "name" (printf "tts-%s" $volume.name) -}}{{- end -}}
-{{- range $container := concat $ks.containers $ks.initContainers -}}
+{{- range $container := $ks.containers -}}
 {{- range $mount := $container.volumeMounts -}}{{- $_ := set $mount "name" (printf "tts-%s" $mount.name) -}}{{- end -}}
 {{- end -}}
-{{- range $container := $ks.initContainers -}}{{- $_ := set $container "name" (printf "tts-%s" $container.name) -}}{{- end -}}
 {{- $engine := index $ks.containers 0 -}}
 {{- range $env := $engine.env -}}{{- if eq $env.name "ENGINE_PORT" -}}{{- $_ := set $env "value" "8001" -}}{{- end -}}{{- end -}}
 {{- $_ := set $engine "ports" (list (dict "name" "tts-http" "containerPort" 8001)) -}}
 {{- $_ := set $engine.readinessProbe.httpGet "port" 8001 -}}
-{{- if $ks.securityContext -}}{{- $_ := set $engine "securityContext" (pick $ks.securityContext "runAsUser" "runAsGroup") -}}{{- end -}}
 {{- $_ := set $engine "volumeMounts" (append $engine.volumeMounts (dict "name" "run-state" "mountPath" "/run/translator" "readOnly" true)) -}}
 {{- range $env := $engine.env -}}{{- if eq $env.name "WRAPPER_COMMON" -}}{{- $_ := set $env "value" "/run/translator/wrappers/common.sh" -}}{{- end -}}{{- end -}}
 {{- $args := "" -}}{{- range $env := $engine.env -}}{{- if eq $env.name "ENGINE_ARGS" -}}{{- $args = $env.value -}}{{- end -}}{{- end -}}
@@ -69,7 +67,6 @@
 {{- $_ := set $download "args" (list "rm -f /run/llm-init/model_download_finish; /usr/local/bin/llm-init & pid=$!; trap 'kill \"$pid\" 2>/dev/null || true; wait \"$pid\" 2>/dev/null || true' EXIT; while [ ! -s /run/llm-init/model_download_finish ]; do kill -0 \"$pid\" 2>/dev/null || exit 1; sleep 1; done") -}}
 {{- $_ := set $ts "initContainers" (concat $ts.initContainers (list $download (fromYaml (include "simultranslate.recognitionPreparation" .)))) -}}
 {{- end -}}
-{{- $_ := set $ts "initContainers" (concat $ts.initContainers $ks.initContainers) -}}
 {{- $_ := set $ts "volumes" (append (concat $ts.volumes $ks.volumes) (dict "name" "process-config" "configMap" (dict "name" "model-processes"))) -}}
 {{- $_ := set $t.metadata "name" .Release.Name -}}
 {{- $_ := set $t.metadata.annotations "applications.app.bytetrade.io/gpu-inject" "audio-s2st-youdao" -}}
