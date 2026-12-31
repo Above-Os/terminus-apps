@@ -20,25 +20,20 @@ spec:
         bytetrade.io/terminal: tradingagents
     spec:
       initContainers:
-        # Preserve the existing .env and reports on upgrade.
-        - name: init-seed-dotenv
+        # Create only missing directories. Leave legacy .env files and reports untouched.
+        - name: init-data
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - "-c"
             - |
               set -e
-              mkdir -p /data/reports /data/tradingagents
-              if [ ! -f /data/.env ]; then
-                cp /seed/dotenv /data/.env
-                chmod 600 /data/.env
-              fi
+              mkdir -p /data/reports
+              umask 077
+              mkdir -p /data/tradingagents/shared-skills
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: dotenv-template
-              mountPath: /seed
-              readOnly: true
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -49,11 +44,21 @@ spec:
       containers:
         # Stable shell for beclab/terminal (clawdbot-style). No probes — never killed for 8080 issues.
         - name: tradingagents-shell
-          image: "docker.io/goai007/tradingagents:1.0.4"
+          image: "docker.io/goai007/tradingagents:1.0.4-olares.3"
           imagePullPolicy: IfNotPresent
           # The CLI offers the current directory as the default export location.
           workingDir: /app/data/reports
-          command: ["sleep", "infinity"]
+          # A nested volume subPath makes Olares create the credentials directory
+          # as root on fresh installs. Link to the directory created by UID 1000.
+          command:
+            - sh
+            - "-ec"
+            - |
+              mkdir -p "$HOME/.agents"
+              if [ ! -e "$HOME/.agents/skills" ] && [ ! -L "$HOME/.agents/skills" ]; then
+                ln -s "$TRADINGAGENTS_HOME/shared-skills" "$HOME/.agents/skills"
+              fi
+              exec sleep infinity
           env:
             - name: TRADINGAGENTS_HOME
               value: /app/data/tradingagents
@@ -65,14 +70,6 @@ spec:
               value: /bin/bash
             - name: TERM
               value: xterm-256color
-            {{- $e := .Values.olaresEnv | default dict }}
-            {{- range $name := list "TAURIC_API_KEY" "TRADINGAGENTS_MODEL" "TRADINGAGENTS_BASE_URL" "TRADINGAGENTS_MODEL_API_KEY" "OLLAMA_BASE_URL" "DEEPSEEK_API_KEY" "OPENAI_API_KEY" "ANTHROPIC_API_KEY" "GOOGLE_API_KEY" "OPENROUTER_API_KEY" }}
-            {{- $val := index $e $name }}
-            {{- if $val }}
-            - name: {{ $name | quote }}
-              value: {{ $val | quote }}
-            {{- end }}
-            {{- end }}
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -92,7 +89,7 @@ spec:
               readOnly: true
         # HTTP only; restarts do not affect tradingagents-shell / web terminal sessions.
         - name: tradingagents
-          image: "docker.io/goai007/tradingagents:1.0.4"
+          image: "docker.io/goai007/tradingagents:1.0.4-olares.3"
           imagePullPolicy: IfNotPresent
           workingDir: /home/appuser/app
           command: ["/usr/bin/python3", "-u", "serve.py"]
@@ -128,10 +125,6 @@ spec:
           hostPath:
             path: '{{ .Values.userspace.appData }}'
             type: DirectoryOrCreate
-        - name: dotenv-template
-          configMap:
-            name: tradingagents-dotenv-template
-            defaultMode: 0444
       restartPolicy: Always
 ---
 apiVersion: v1
