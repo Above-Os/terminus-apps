@@ -13,10 +13,10 @@
 {{- $gpuType = (.Values.GPU | default dict).Type | default "nvidia" -}}
 {{- end -}}
 {{- $isGb10 := or $gb10FromNodes (eq $gpuType "nvidia-gb10") -}}
-{{- /* intel-gpu = discrete Intel Arc (Xe2/Battlemage). Different image, different
-       CLI flags, and it needs /dev/dri + /sys/class/drm mounted by the chart —
-       the platform only binds the card, it does not inject the device nodes. */ -}}
 {{- $isIntel := eq $gpuType "intel-gpu" -}}
+{{- /* The launcher previously created these directories as root. Have Olares
+       prepare only these directories, without walking the model weights. */ -}}
+{{- $hubDirs := list "checkpoints" "clip" "clip_vision" "controlnet" "diffusion_models" "embeddings" "hypernetworks" "lora" "mmdets" "mmdets/bbox" "sams" "ultralytics" "ultralytics/bbox" "ultralytics/segm" "facerestore_models" "ipadapter" "inpaint" "style_models" "text_encoders" "unet" "upscale_models" "vae" -}}
 {{- $memRequest := "20Gi" -}}
 {{- $memLimit := "70Gi" -}}
 {{- if $isGb10 -}}
@@ -51,7 +51,7 @@ metadata:
   labels:
     io.kompose.service: comfyui
   annotations:
-    applications.app.bytetrade.io/gpu-inject: "true"
+    applications.app.bytetrade.io/gpu-inject: "comfyui"
   # Primary workload: named after the release (== appid comfyuisharev3) for v3
   # workload verification. Service/selector labels stay io.kompose.service: comfyui.
   name: {{ .Release.Name }}
@@ -69,6 +69,10 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: comfyui
     spec:
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -77,129 +81,321 @@ spec:
               - key: node-role.kubernetes.io/control-plane
                 operator: Exists
       initContainers:
-      - name: migrate-io
+      - name: migrate-sharedlib
         image: {{ $image }}
         command:
-          - sh
+          - python3
           - '-c'
           - |
-            set -e
-            migrate_dir() {
-              LEGACY="$1"
-              NEW="$2"
-              LABEL="$3"
-              if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
-                echo "migrate-io: $LABEL legacy empty, skip"
-                return 0
-              fi
-              mkdir -p "$NEW"
-              echo "migrate-io: rsync $LABEL sharedlib -> appCommon"
-              rsync -a --ignore-existing "$LEGACY/" "$NEW/"
-              echo "migrate-io: verifying $LABEL"
-              find "$LEGACY" -type f -exec sh -c '
-                src="$1"
-                NEW="$2"
-                LEGACY="$3"
-                rel="${src#$LEGACY/}"
-                dst="$NEW/$rel"
-                if [ ! -f "$dst" ]; then
-                  echo "migrate-io: verify failed, missing in new store: $rel (expected $dst)"
-                  exit 1
-                fi
-                src_size=$(wc -c < "$src" | tr -d " ")
-                dst_size=$(wc -c < "$dst" | tr -d " ")
-                if [ "$src_size" != "$dst_size" ]; then
-                  echo "migrate-io: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                  exit 1
-                fi
-              ' _ {} "$NEW" "$LEGACY" \;
-              echo "migrate-io: verification passed for $LABEL, removing legacy files"
-              find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
-              echo "migrate-io: $LABEL done"
-            }
-            migrate_dir /legacy-output /new-output output
-            migrate_dir /legacy-appdata/ComfyUI/input /new-input input
+            from pathlib import Path
+            import os, shutil, stat
+
+            # Plan all stores together: appData and appCommon can share a disk.
+            space, jobs, markers = {}, [], set()
+
+            def warn(p, reason):
+                print(f'WARNING: skipping {p!s} ({reason}); original retained', flush=True)
+
+            def plan(src, dst, base, exclude=()):
+                if src.name.startswith('.olares-comfy-'):
+                    warn(src, 'reserved migration name')
+                    return
+                st = src.lstat()
+                if stat.S_ISREG(st.st_mode) and dst.parent.is_dir() and os.access(dst.parent, os.W_OK):
+                    stage = dst.parent / '.olares-comfy-stage-v1'
+                    if os.path.lexists(stage):
+                        if stage.is_symlink() or not stage.is_dir() or stage.stat().st_uid != os.getuid():
+                            raise RuntimeError(f'Unsafe migration stage {stage}')
+                        (stage / 'partial').unlink(missing_ok=True)
+                        stage.rmdir()
+                if os.path.lexists(dst):
+                    if dst.is_symlink() or not dst.is_dir() or not stat.S_ISDIR(st.st_mode):
+                        return  # Never follow destination links or replace edited files.
+                if stat.S_ISLNK(st.st_mode):
+                    link = os.readlink(src)
+                    if os.path.isabs(link) or '..' in Path(link).parts:
+                        warn(src, 'unsafe link')
+                        return
+                elif not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    warn(src, 'special file')
+                    return
+                elif not os.access(src, os.R_OK | (os.X_OK if src.is_dir() else 0)):
+                    warn(src, 'unreadable')
+                    return
+                if not dst.exists() and dst.parent.is_dir() and not os.access(dst.parent, os.W_OK | os.X_OK):
+                    warn(src, 'destination directory is not writable')
+                    return
+                if not dst.exists():
+                    space[base.stat().st_dev][1] += ((st.st_size + 4095) // 4096 + 1) * 4096
+                    jobs.append((src, dst, st))
+                if stat.S_ISDIR(st.st_mode):
+                    for child in src.iterdir():
+                        if child not in exclude:
+                            plan(child, dst / child.name, base, exclude)
+
+            def store(src, dst, label, exclude=(), models=False):
+                marker = dst / ('.olares-comfy-' + label + '-migrated-v1')
+                if marker.is_dir() or not src.is_dir() or src.is_symlink():
+                    return
+                if not os.access(src, os.R_OK | os.X_OK):
+                    warn(src, 'unreadable')
+                    return
+                space.setdefault(dst.stat().st_dev, [dst, 0])
+                for child in src.iterdir():
+                    markers.add(marker)
+                    target = 'checkpoints' if models and child.name == 'main' else child.name
+                    plan(child, dst / target, dst, exclude)
+
+            app = Path('/legacy-appdata')
+            tree = app / 'ComfyUI'
+            store(Path('/legacy-output'), Path('/new-output'), 'io')
+            if not tree.is_symlink():
+                store(tree / 'input', Path('/new-input'), 'io')
+            store(app, Path('/new-appdata'), 'appdata', (tree/'input', tree/'output', tree/'temp'))
+            store(Path('/legacy-model'), Path('/app-common-model'), 'models', models=True)
+
+            for base, size in space.values():
+                if size and shutil.disk_usage(base).free < size + 64 * 1024**2:
+                    raise RuntimeError(f'Need {size} bytes plus 64 MiB free for sharedlib migration to {base}')
+            for src, dst, st in jobs:
+                if os.path.lexists(dst):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    dst.mkdir(mode=0o755)
+                elif stat.S_ISLNK(st.st_mode):
+                    dst.symlink_to(os.readlink(src))
+                else:
+                    # Stage on the same mount. A failed copy must not become a final file.
+                    stage = dst.parent / '.olares-comfy-stage-v1'
+                    stage.mkdir(mode=0o700)
+                    tmp = stage / 'partial'
+                    try:
+                        with src.open('rb') as reader, tmp.open('xb') as writer:
+                            shutil.copyfileobj(reader, writer, 1024 * 1024)
+                        if tmp.stat().st_size != st.st_size:
+                            raise RuntimeError(f'Incomplete copy of {src}')
+                        tmp.chmod((st.st_mode & 0o777) | 0o600)
+                        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                        tmp.rename(dst)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                        stage.rmdir()
+            for marker in markers:
+                marker.mkdir()
+
         resources: {}
         volumeMounts:
           - name: legacy-output
             mountPath: /legacy-output
+            readOnly: true
           - name: output
             mountPath: /new-output
           - name: legacy-appdata
             mountPath: /legacy-appdata
+            readOnly: true
           - name: input
             mountPath: /new-input
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
-      - name: migrate-appdata
-        image: {{ $image }}
-        command:
-          - sh
-          - '-c'
-          - |
-            set -e
-            LEGACY=/legacy-appdata
-            NEW=/new-appdata
-            if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
-              echo "migrate-appdata: legacy store empty, skip"
-              exit 0
-            fi
-            mkdir -p "$NEW"
-            echo "migrate-appdata: rsync sharedlib/ai/comfyui -> appData/comfyui (excluding input/output)"
-            rsync -a --ignore-existing \
-              --exclude='ComfyUI/output/' \
-              --exclude='ComfyUI/output' \
-              --exclude='ComfyUI/input/' \
-              --exclude='ComfyUI/input' \
-              "$LEGACY/" "$NEW/"
-            echo "migrate-appdata: verifying every legacy file exists in new store with same size"
-            find "$LEGACY" -type f ! -path "$LEGACY/ComfyUI/output/*" ! -path "$LEGACY/ComfyUI/input/*" -exec sh -c '
-              src="$1"
-              NEW="$2"
-              LEGACY="$3"
-              rel="${src#$LEGACY/}"
-              dst="$NEW/$rel"
-              if [ ! -f "$dst" ]; then
-                echo "migrate-appdata: verify failed, missing in new store: $rel (expected $dst)"
-                exit 1
-              fi
-              src_size=$(wc -c < "$src" | tr -d " ")
-              dst_size=$(wc -c < "$dst" | tr -d " ")
-              if [ "$src_size" != "$dst_size" ]; then
-                echo "migrate-appdata: verify failed, size mismatch: $rel ($src_size vs $dst_size)"
-                exit 1
-              fi
-            ' _ {} "$NEW" "$LEGACY" \;
-            echo "migrate-appdata: verification passed, removing legacy appdata files"
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} +
-            echo "migrate-appdata: done"
-        resources: {}
-        volumeMounts:
-          - name: legacy-appdata
-            mountPath: /legacy-appdata
           - name: appdata
             mountPath: /new-appdata
+          - name: legacy-modellib
+            mountPath: /legacy-model
+            readOnly: true
+          - name: modellib-hub
+            mountPath: /app-common-model
+          {{- range $i, $dir := $hubDirs }}
+          - name: model-dir-{{ $i }}
+            mountPath: /app-common-model/{{ $dir }}
+          {{- end }}
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: upversion
         image: {{ $image }}
         command:
           - sh
           - '-c'
-          - >-
-              chmod +x /runner-scripts/up-version-cp.sh; sh
-              /runner-scripts/up-version-cp.sh; rsync -av --update
-              /runner-scripts/ /root/runner-scripts/;
+          - |
+            set -e
+            python3 - <<'PY'
+            from pathlib import Path
+            import hashlib, os, shutil, stat
+
+            def backup(path):
+                key = hashlib.sha256(os.fsencode(path.name)).hexdigest()
+                return path.with_name('.pre-uid1000-' + key)
+
+            def discard(job):
+                tmp = job / 'copy'
+                if tmp.is_symlink():
+                    raise RuntimeError(f'Unexpected staged link {tmp}')
+                if tmp.is_dir():
+                    shutil.rmtree(tmp)
+                else:
+                    tmp.unlink(missing_ok=True)
+                job.rmdir()
+
+            def recover(parent):
+                vault = parent / '.uid1000-migration'
+                if parent.is_symlink() or vault.is_symlink():
+                    raise RuntimeError(f'Unsafe migration path {vault}')
+                vault.mkdir(mode=0o700, exist_ok=True)
+                if vault.stat().st_uid != os.getuid():
+                    raise RuntimeError(f'Unexpected owner at {vault}')
+                for job in vault.iterdir():
+                    if job.is_symlink() or not job.is_dir() or job.stat().st_uid != os.getuid():
+                        raise RuntimeError(f'Unexpected migration entry {job}')
+                    live = parent / job.name
+                    old, tmp = backup(live), job / 'copy'
+                    if tmp.is_symlink() or old.is_symlink():
+                        raise RuntimeError(f'Unsafe backup at {job}')
+                    # Atomic publication consumes copy. An empty job is already finished:
+                    # a later user deletion or rename must never resurrect the backup.
+                    if tmp.exists() and old.exists() and not live.exists() and not live.is_symlink():
+                        old.rename(live)
+                    discard(job)
+                return vault
+
+            def readable(path):
+                if path.is_symlink():
+                    return True
+                if os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0)):
+                    return True
+                print(f'WARNING: skipping unreadable path {path}; original retained', flush=True)
+                return False
+
+            def inspect(path):
+                st = path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    return False, 4096
+                if not readable(path):
+                    return False, 0
+                blocked = st.st_uid == 0 and not os.access(path, os.W_OK)
+                if stat.S_ISREG(st.st_mode):
+                    return blocked, ((st.st_size + 4095) // 4096 + 1) * 4096
+                if not stat.S_ISDIR(st.st_mode):
+                    print(f'WARNING: skipping special file {path}', flush=True)
+                    return False, 0
+                size = 4096
+                for child in path.iterdir():
+                    needs_copy, length = inspect(child)
+                    blocked |= needs_copy
+                    size += length
+                return blocked, size
+
+            def duplicate(src, dst):
+                if src.is_symlink():
+                    dst.symlink_to(os.readlink(src))
+                    return
+                if not readable(src):
+                    return
+                st = src.stat()
+                if not (src.is_dir() or src.is_file()):
+                    return
+                if src.is_dir():
+                    dst.mkdir(mode=0o700)
+                    for child in src.iterdir():
+                        duplicate(child, dst / child.name)
+                else:
+                    shutil.copyfile(src, dst)
+                    if dst.stat().st_size != st.st_size:
+                        raise RuntimeError(f'Incomplete copy of {src}')
+                dst.chmod((st.st_mode & 0o777) | (0o700 if src.is_dir() else 0o600))
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+            def publish(live, job):
+                old, tmp = backup(live), job / 'copy'
+                if old.is_symlink():
+                    raise RuntimeError(f'Unexpected link {old}')
+                job.mkdir(mode=0o700)
+                try:
+                    duplicate(live, tmp)
+                    if not tmp.exists():
+                        return
+                    if old.exists():
+                        i = 1
+                        while os.path.lexists(old.with_suffix('.' + str(i))):
+                            i += 1
+                        old.rename(old.with_suffix('.' + str(i)))
+                    print(f'Keeping original {live} at {old}', flush=True)
+                    live.rename(old)
+                    try:
+                        tmp.rename(live)
+                    except BaseException:
+                        old.rename(live)
+                        raise
+                finally:
+                    # If rollback itself failed, keep the unfinished copy for recovery.
+                    if live.exists() or not old.exists():
+                        discard(job)
+
+            def migrate(root):
+                # ComfyUI clears temp on startup. Keep legacy previews out of
+                # the live path without copying them or following any symlink.
+                temp = root / 'temp'
+                if os.path.lexists(temp) and (temp.is_symlink() or temp.lstat().st_uid == 0):
+                    saved = root / '.pre-uid1000-temp'
+                    i = 0
+                    while os.path.lexists(saved):
+                        i += 1
+                        saved = root / f'.pre-uid1000-temp.{i}'
+                    temp.rename(saved)
+                    print(f'Keeping old previews at {saved}', flush=True)
+                work, space = [], {}
+                for parent, selected in [
+                    (root.parent, {'.local', '.cache'}),
+                    (root, {'user', 'custom_nodes', 'launchercache'}),
+                    (root/'input', None), (root/'output', None),
+                ]:
+                    vault = recover(parent)
+                    for live in parent.iterdir():
+                        if live == vault or live.name.startswith('.pre-uid1000-') or live.is_symlink():
+                            continue
+                        if selected and live.name not in selected:
+                            continue
+                        blocked, size = inspect(live)
+                        if blocked:
+                            work.append((live, vault / live.name))
+                            dev = parent.stat().st_dev
+                            space[dev] = (parent, space.get(dev, (None, 0))[1] + size)
+                for parent, size in space.values():
+                    if shutil.disk_usage(parent).free < size + 64 * 1024**2:
+                        raise RuntimeError(f'Need {size} bytes plus 64 MiB free to migrate {parent}')
+                for live, job in work:
+                    publish(live, job)
+
+            migrate(Path('/root/ComfyUI'))
+            PY
+            if [ -d /app/server/dist/locales ]; then
+              cp -R /app/server/dist/locales/. /launcher-locales/
+            fi
+            # Only the plugin index and its backup need to be writable. Keep
+            # the rest of the launcher's application code in the image.
+            index=/app/server/dist/controllers/plugin/all_nodes.mirrored.json
+            if [ -f "$index" ]; then
+              cp "$index" /launcher-index/all_nodes.mirrored.json
+            else
+              printf '{}\n' > /launcher-index/all_nodes.mirrored.json
+            fi
+            : > /launcher-index/all_nodes.mirrored.json.backup
+            bash /runner-scripts/up-version-cp.sh
+            rsync -av --update /runner-scripts/ /root/runner-scripts/
         resources: {}
         volumeMounts:
+          - name: launcher-locales
+            mountPath: /launcher-locales
+          - name: launcher-index
+            mountPath: /launcher-index
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -208,19 +404,25 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: installcomfyui
         image: {{ $image }}
         command:
           - sh
           - '-c'
           - >-
-            if [ ! -d /root/ComfyUI ]; then chmod u+x
-            /runner-scripts/download.sh; /runner-scripts/download.sh; fi
+            if [ ! -d /root/ComfyUI ]; then bash /runner-scripts/download.sh; fi
         resources: {}
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -229,7 +431,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       # Seed or merge extra_model_paths.yaml: keep user edits, fill missing default keys.
       - name: seed-extra-model-paths
         image: {{ $image }}
@@ -265,6 +472,8 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -273,7 +482,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       # Grant ComfyUI-Manager full install rights by default.
       # The main container starts ComfyUI with --listen (non-loopback), so Manager refuses every
       # install unless network_mode = personal_cloud and security_level is normal or below.
@@ -366,6 +580,8 @@ spec:
         volumeMounts:
           - name: appdata
             mountPath: /root
+          - name: comfy-tree
+            mountPath: /root/ComfyUI
           - name: output
             mountPath: /root/ComfyUI/output
           - name: input
@@ -374,147 +590,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
-      - name: migrate-models-appcommon
-        image: {{ $image }}
-        command:
-          - sh
-          - '-c'
-          - |
-            set -e
-            LEGACY=/legacy-model
-            NEW=/app-common-model
-            if [ ! -d "$LEGACY" ] || [ -z "$(ls -A "$LEGACY" 2>/dev/null)" ]; then
-              echo "migrate-models: legacy store empty, skip"
-              exit 0
-            fi
-            mkdir -p "$NEW"
-            # Move file-by-file (mv or rsync+delete) to avoid needing 2x disk during migration.
-            # Legacy "main/" maps to "checkpoints/" for ComfyUI.
-            # Match existing dst by size + mtime (within a few seconds); re-sync otherwise.
-            MTIME_TOLERANCE=5
-            map_dst_rel() {
-              rel="$1"
-              case "$rel" in
-                main/*) printf 'checkpoints/%s\n' "${rel#main/}" ;;
-                main) printf 'checkpoints\n' ;;
-                *) printf '%s\n' "$rel" ;;
-              esac
-            }
-            file_size() {
-              wc -c < "$1" | tr -d ' '
-            }
-            file_mtime() {
-              stat -c %Y "$1"
-            }
-            mtime_close() {
-              src_m="$1"
-              dst_m="$2"
-              diff=$(( src_m > dst_m ? src_m - dst_m : dst_m - src_m ))
-              [ "$diff" -le "$MTIME_TOLERANCE" ]
-            }
-            same_file_meta() {
-              src="$1"
-              dst="$2"
-              src_size=$(file_size "$src")
-              dst_size=$(file_size "$dst")
-              [ "$src_size" = "$dst_size" ] || return 1
-              src_mtime=$(file_mtime "$src")
-              dst_mtime=$(file_mtime "$dst")
-              mtime_close "$src_mtime" "$dst_mtime"
-            }
-            # rsync src -> dst, verify size; retry once if size still differs
-            sync_and_remove() {
-              src="$1"
-              dst="$2"
-              rel="$3"
-              mkdir -p "$(dirname "$dst")"
-              rsync -a "$src" "$dst"
-              src_size=$(file_size "$src")
-              dst_size=$(file_size "$dst")
-              if [ "$src_size" = "$dst_size" ]; then
-                rm -f "$src"
-                return 0
-              fi
-              echo "migrate-models: size mismatch after rsync, re-sync $rel -> $(map_dst_rel "$rel")"
-              rsync -a "$src" "$dst"
-              dst_size=$(file_size "$dst")
-              if [ "$src_size" != "$dst_size" ]; then
-                echo "migrate-models: size still mismatch after re-sync: $rel ($src_size vs $dst_size)"
-                exit 1
-              fi
-              rm -f "$src"
-            }
-            move_legacy_file() {
-              src="$1"
-              rel="${src#"$LEGACY"/}"
-              dst_rel=$(map_dst_rel "$rel")
-              dst="$NEW/$dst_rel"
-              if [ -e "$dst" ]; then
-                if [ ! -f "$dst" ]; then
-                  echo "migrate-models: destination exists and is not a file: $dst_rel"
-                  exit 1
-                fi
-                if same_file_meta "$src" "$dst"; then
-                  echo "migrate-models: already present (size+mtime ok), removing legacy: $rel"
-                  rm -f "$src"
-                  return 0
-                fi
-                src_size=$(file_size "$src")
-                dst_size=$(file_size "$dst")
-                if [ "$src_size" = "$dst_size" ]; then
-                  echo "migrate-models: size match but mtime differs, re-sync $rel -> $dst_rel"
-                else
-                  echo "migrate-models: size differs, syncing $rel -> $dst_rel"
-                fi
-                sync_and_remove "$src" "$dst" "$rel"
-                return 0
-              fi
-              echo "migrate-models: move $rel -> $dst_rel"
-              if mv "$src" "$dst" 2>/dev/null; then
-                return 0
-              fi
-              sync_and_remove "$src" "$dst" "$rel"
-            }
-            echo "migrate-models: moving files one-by-one sharedlib/ai/model -> appCommon/comfyui/model"
-            FILE_LIST=/tmp/migrate-models-files.$$
-            find "$LEGACY" -type f > "$FILE_LIST"
-            while IFS= read -r src; do
-              [ -n "$src" ] || continue
-              move_legacy_file "$src"
-            done < "$FILE_LIST"
-            rm -f "$FILE_LIST"
-            find "$LEGACY" -depth -type d ! -path "$LEGACY" -exec rmdir {} + 2>/dev/null || true
-            find "$LEGACY" -mindepth 1 -depth -exec rm -rf {} + 2>/dev/null || true
-            echo "migrate-models: done"
-        resources: {}
-        volumeMounts:
-          - name: legacy-modellib
-            mountPath: /legacy-model
-          - name: modellib-hub
-            mountPath: /app-common-model
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            # appData only — do not recurse appCommon shared model/I/O trees.
-            chown -R 1000:1000 /root
-        resources: {}
-        volumeMounts:
-          - name: appdata
-            mountPath: /root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: cleanup-folders
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -533,7 +614,12 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       - name: fix-crystools-save
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         command:
@@ -549,13 +635,18 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
       containers:
         - env:
             - name: PGID
-              value: "0"
+              value: "1000"
             - name: PUID
-              value: "0"
+              value: "1000"
             - name: TZ
               value: Etc/UTC
             - name: CLI_ARGS
@@ -571,6 +662,12 @@ spec:
 {{- else }}
               value: '--disable-xformers --disable-cuda-malloc --front-end-version Comfy-Org/ComfyUI_frontend@v1.62.2'
 {{- end }}
+{{- if $isIntel }}
+            - name: ZE_AFFINITY_MASK
+              value: ""
+{{- end }}
+            - name: LOG_DIR
+              value: /app/logs
             - name: HOME
               value: /root
             - name: PIP_CACHE_DIR
@@ -604,6 +701,11 @@ spec:
             # not have that marker, so this only affects the Intel branch.
             - name: PIP_BREAK_SYSTEM_PACKAGES
               value: '1'
+{{- end }}
+{{- if not $isIntel }}
+            # PyTorch calls getpass.getuser() even when UID 1000 has no passwd entry.
+            - name: USER
+              value: comfyui
 {{- end }}
             - name: MODELS_DIR
               value: '/root/ComfyUI/models'
@@ -650,9 +752,22 @@ spec:
                   apiVersion: v1
                   fieldPath: spec.nodeName
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: {{ $image }}
           name: comfyui
+          # Dependencies are baked into the image. The entrypoint's redundant
+          # npm install tries to modify the root-owned image at every boot.
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              startup=$(mktemp /tmp/launcher.XXXXXXXX)
+              sed 's@cd /app/server && npm install --production=false@cd /app/server@g' /app/start.sh > "$startup"
+              exec bash "$startup"
           ports:
             - containerPort: 8188
             - containerPort: 8190
@@ -666,8 +781,20 @@ spec:
               cpu: "4"
               memory: {{ $memLimit }}
           volumeMounts:
+            - name: launcher-logs
+              mountPath: /app/logs
+            - name: launcher-locales
+              mountPath: /app/server/dist/locales
+            - name: launcher-index
+              mountPath: /app/server/dist/controllers/plugin/all_nodes.mirrored.json
+              subPath: all_nodes.mirrored.json
+            - name: launcher-index
+              mountPath: /app/server/dist/controllers/plugin/all_nodes.mirrored.json.backup
+              subPath: all_nodes.mirrored.json.backup
             - name: appdata
               mountPath: /root
+            - name: comfy-tree
+              mountPath: /root/ComfyUI
             - name: modellib-hub
               mountPath: /mnt/olares-shared-model
             - name: output
@@ -675,18 +802,6 @@ spec:
             - name: input
               mountPath: /root/ComfyUI/input
 {{- if $isIntel }}
-            # Intel Arc: the accelerator binding owns the device cgroup entry for
-            # the assigned render node (there is no Intel device plugin, and
-            # `privileged: true` is NOT required — the sibling intel-gpu apps on
-            # this platform run unprivileged). What the binding does not do is
-            # create the nodes inside the container, so the chart mounts them.
-            # /sys/class/drm is mounted alongside /dev/dri because Level-Zero
-            # reads card name and topology from sysfs, not from the node alone.
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-              readOnly: true
             # Default /dev/shm in a container is 64MiB. ComfyUI's loader and
             # several custom nodes use shared memory; tmpfs-backed emptyDir is
             # what the other Intel apps on this platform do.
@@ -710,6 +825,12 @@ spec:
           imagePullPolicy: IfNotPresent
       restartPolicy: Always
       volumes:
+        - name: launcher-logs
+          emptyDir: {}
+        - name: launcher-locales
+          emptyDir: {}
+        - name: launcher-index
+          emptyDir: {}
         - name: script
           configMap:
             name: script
@@ -726,7 +847,7 @@ spec:
             type: DirectoryOrCreate
             path: {{ .Values.userspace.appCommon }}/comfyui/input
         # Legacy paths (pre appData/appCommon layout). migrate-* init containers
-        # rsync into the new stores, verify sizes, then remove legacy files.
+        # copy readable files without removing the originals.
         - name: legacy-output
           hostPath:
             type: DirectoryOrCreate
@@ -735,6 +856,12 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: {{ .Values.sharedlib }}/ai/comfyui
+        # Nested input/output mounts can create the parent as root.
+        # Expose it separately so Olares prepares it for UID 1000.
+        - name: comfy-tree
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ .Values.userspace.appData }}/comfyui/ComfyUI
         - name: appdata
           hostPath:
             type: DirectoryOrCreate
@@ -743,8 +870,7 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: {{ .Values.userspace.appCache}}
-        # Legacy model store (pre-App Common). migrate-models-appcommon init rsyncs
-        # into modellib-hub, verifies sizes, then deletes legacy files.
+        # Legacy model store (pre-App Common). The original models stay in sharedlib.
         - name: legacy-modellib
           hostPath:
             type: DirectoryOrCreate
@@ -757,23 +883,17 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: {{ .Values.userspace.appCommon }}/comfyui/model
+        {{- range $i, $dir := $hubDirs }}
+        - name: model-dir-{{ $i }}
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ $.Values.userspace.appCommon }}/comfyui/model/{{ $dir }}
+        {{- end }}
         - name: volume-script
           configMap:
             name: script
             defaultMode: 420
 {{- if $isIntel }}
-        # Intel Arc device passthrough (same shape as the platform's other
-        # intel-gpu apps: vllmintelqwen359bv3, audioqwen3asr06v3).
-        # type: Directory (not DirectoryOrCreate) — the host must really have
-        # these; creating an empty dir would silently hide a missing driver.
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
         - name: dshm
           emptyDir:
             medium: Memory
