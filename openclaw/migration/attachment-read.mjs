@@ -21,8 +21,10 @@ export function regular(path) {
   try {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     return stat?.isFile() && stat.nlink === 1 && realpathSync(path) === resolve(path);
-  } catch {
-    return false;
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP'].includes(err.code)) return false;
+    // Offline indexing must fail so the next startup can retry.
+    throw err;
   }
 }
 
@@ -37,24 +39,25 @@ export default {
       if (event.toolName !== 'read' || ctx.agentId !== 'main' || !ctx.sessionId) return;
       const name = filename(event.params);
       if (!name) return;
-      if (!keys) {
-        const file = resolve(root, '.attachment-reads-v1.json');
-        if (!regular(file)) return;
-        try {
+      try {
+        if (!keys) {
+          const file = resolve(root, '.attachment-reads-v1.json');
+          if (!regular(file)) return;
           const index = JSON.parse(readFileSync(file, 'utf8'));
           const id = readFileSync(resolve(root, '.offline-id'), 'utf8');
           if (!/^[a-f0-9]{64}$/.test(id) || index.id !== id ||
               !['imported-attachments', 'imported-attachments-' + id.slice(0, 20)].includes(index.folder)) return;
           folder = index.folder;
           keys = new Set(index.keys);
-        } catch {
-          return;
         }
+        if (!keys.has(readKey(ctx.sessionId, name))) return;
+        const path = folder + '/' + name;
+        if (!regular(resolve(root, 'workspace', path))) return;
+        return { params: { ...event.params, path } };
+      } catch {
+        // At runtime leave the original parameters to the sandbox.
+        return;
       }
-      if (!keys.has(readKey(ctx.sessionId, name))) return;
-      const path = folder + '/' + name;
-      if (!regular(resolve(root, 'workspace', path))) return;
-      return { params: { ...event.params, path } };
-    });
+    }, { matcher: ['read'] });
   },
 };
