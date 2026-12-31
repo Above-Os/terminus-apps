@@ -435,6 +435,25 @@ spec:
                       "tools": {"alsoAllow": ["web_search", "web_fetch", "memory_search", "memory_get"]}
                   }
                   changed = True
+          # The SSH exec backend exports docker.env over sshd's login PATH.
+          # Apply once, without shadowing system binaries or editing includes.
+          path_marker = path.parent / ".olares-ssh-path-v1"
+          first_path_setup = not os.path.lexists(path_marker)
+          if first_path_setup:
+              agents = cfg.get("agents", {})
+              defaults = agents.get("defaults", {})
+              sandbox = defaults.get("sandbox", {})
+              docker = sandbox.get("docker", {})
+              env = docker.get("env", {}) if isinstance(docker, dict) else None
+              if (sandbox.get("backend") == "ssh" and sandbox.get("mode") == "all"
+                      and sandbox.get("ssh", {}).get("target") == "sandbox@sandbox:2222"
+                      and all(isinstance(v, dict) and "$include" not in v
+                              for v in (cfg, agents, defaults, sandbox, sandbox["ssh"], docker, env))
+                      and "PATH" not in env):
+                  sandbox.setdefault("docker", {}).setdefault("env", {})["PATH"] = (
+                      "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:"
+                      "/home/sandbox/.local/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin")
+                  changed = True
           # Only register on imports with legacy read calls. Respect plugin restrictions.
           index = path.parent / ".attachment-reads-v1.json"
           if (index.is_file() and not index.is_symlink() and (path.parent / ".verified").is_file()
@@ -467,6 +486,8 @@ spec:
               print("Updated Olares profile settings")
           if first_tool_setup:
               tool_marker.touch(mode=0o600, exist_ok=False)
+          if first_path_setup:
+              path_marker.touch(mode=0o600, exist_ok=False)
           PY
         resources:
           requests: {cpu: 500m, memory: 1408Mi}
