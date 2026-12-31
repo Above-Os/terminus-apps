@@ -96,6 +96,18 @@ data:
         esac
         log "starting vLLM with model=$MODEL_NAME args=${ENGINE_ARGS:-<empty>}"
         # shellcheck disable=SC2086  # intentional word-splitting of ENGINE_ARGS
+        # Some xe kernels hide used VRAM from an unprivileged process.
+        # Probe after an actual allocation, then exit the probe process so
+        # its context is released before the engine loads any weights.
+        case " ${ENGINE_ARGS:-} " in
+            *" --kv-cache-memory-bytes "*|*" --kv-cache-memory-bytes="*) ;;
+            *)
+                if python -c 'import torch,sys; t=torch.empty(1048576,device="xpu"); free,total=torch.xpu.mem_get_info(); sys.exit(0 if free == total else 1)'; then
+                    log "XPU does not report used memory; using the model-specific KV cache limit"
+                    ENGINE_ARGS="${ENGINE_ARGS:-} --kv-cache-memory-bytes 7516192768"
+                fi
+                ;;
+        esac
         exec vllm serve \
             --model "$MODEL_NAME" \
             --served-model-name "$MODEL_NAME" \
