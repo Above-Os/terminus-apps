@@ -1,3 +1,7 @@
+{{- /* A previous ComfyUI installation may have created root-owned
+       model directories. Let Olares prepare only the directories this
+       app writes to. The model files themselves are left untouched. */ -}}
+{{- $modelDirs := list "upscale_models" ".llm-init-verified" }}
 # One Pod, three containers talking over localhost:
 #   web      nginx: the only entrance; shell page, Easy UI, /console/ and /comfy/ proxies
 #   console  llm-init comfyui mode: downloads models, probes ComfyUI, /api/status
@@ -40,35 +44,176 @@ spec:
         checksum/files: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       enableServiceLinks: false
+{{- if $xpu }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       terminationGracePeriodSeconds: 15
       initContainers:
-      # The platform creates these roots as root:root; the console and ComfyUI
-      # run as uid 1000. Never chown -R: subdirectories another app already
-      # owns would fail with EPERM and wedge the Pod in Init.
-      - name: fix-perms
-        image: {{ .Values.images.busybox }}
+      - name: migrate-storage
+        image: {{ ternary .Values.images.comfyuiXpu .Values.images.comfyui $xpu }}
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
-        - sh
+        - {{ ternary "python" "python3" $xpu }}
         - -c
         - |
-          root=/data/appCommon/comfyui/model
-          mkdir -p "$root" && chown 1000:1000 "$root"
-          for d in upscale_models .llm-init-verified; do
-            mkdir -p "$root/$d" && chown 1000:1000 "$root/$d"
+          import os
+          import shutil
+          import stat
+          from pathlib import Path
+
+          def migrate(src):
+              # Recreate strategy stops the old writer before SQLite and its WAL are copied.
+              backup = src.with_name('.pre-uid1000-' + src.name)
+              stage = src.with_name('.stage-uid1000-' + src.name)
+              if any(p.is_symlink() for p in (src, backup, stage)):
+                  raise RuntimeError(f'Unsafe migration path at {src}')
+              marker = stage / '.copy-in-progress'
+              if stage.exists():
+                  if not stage.is_dir() or stage.stat().st_uid != os.getuid() or marker.is_symlink():
+                      raise RuntimeError(f'Unexpected staging directory at {stage}')
+                  if not marker.is_file():
+                      # Interrupted just after mkdir or just before rmdir.
+                      stage.rmdir()
+              if backup.exists() and not src.exists() and marker.is_file() and (stage / 'data').is_dir():
+                  # The previous run stopped between publishing the backup and the new tree.
+                  generation = 1
+                  while True:
+                      candidate = backup.with_name(f'.pre-uid1000-{src.name}-{generation}')
+                      if candidate.is_symlink():
+                          raise RuntimeError(f'Unsafe backup at {candidate}')
+                      if not candidate.exists():
+                          break
+                      backup = candidate
+                      generation += 1
+                  backup.rename(src)
+              def discard_stage():
+                  data = stage / 'data'
+                  if data.exists():
+                      shutil.rmtree(data)
+                  marker.unlink(missing_ok=True)
+                  stage.rmdir()
+              if stage.exists():
+                  discard_stage()
+              if not src.exists():
+                  return
+              if not src.is_dir():
+                  raise RuntimeError(f'Expected a directory at {src}')
+              def entries(p):
+                  # Never publish a partial database or WAL. Media originals remain in the backup.
+                  if p.is_symlink():
+                      raise RuntimeError(f'Cannot migrate symlink {p}')
+                  if not os.access(p, os.R_OK | (os.X_OK if p.is_dir() else 0)):
+                      if src.name == 'db':
+                          raise PermissionError(f'Cannot read database entry {p}')
+                      print(f'WARNING: unreadable media retained in original tree: {p}', flush=True)
+                      return
+                  yield p
+                  if p.is_dir():
+                      for child in p.iterdir():
+                          yield from entries(child)
+              if src.stat().st_uid != 0 and not any(p.lstat().st_uid == 0 for p in entries(src)):
+                  return
+              size = 0
+              for p in entries(src):
+                  st = p.lstat()
+                  if stat.S_ISREG(st.st_mode):
+                      size += st.st_size
+                  elif not stat.S_ISDIR(st.st_mode):
+                      raise RuntimeError(f'Cannot migrate special file {p}')
+              if shutil.disk_usage(src.parent).free < size + 64 * 1024**2:
+                  raise RuntimeError(f'Need space for {size} bytes to migrate {src}')
+              print(f'Preparing writable copy of {src} ({size} bytes)')
+              stage.mkdir(mode=0o700)
+              marker.touch()
+              dest = stage / 'data'
+              # Keep timestamps, without inheriting root-only modes or ownership.
+              def copy_file(a, b):
+                  shutil.copyfile(a, b)
+                  st = os.stat(a)
+                  if st.st_size != os.stat(b).st_size:
+                      raise RuntimeError(f'Incomplete copy of {a}')
+                  os.utime(b, ns=(st.st_atime_ns, st.st_mtime_ns))
+              try:
+                  dest.mkdir(mode=0o700)
+                  for p in entries(src):
+                      if p == src:
+                          continue
+                      target = dest / p.relative_to(src)
+                      if p.is_dir():
+                          target.mkdir(mode=0o700)
+                      else:
+                          copy_file(p, target)
+              except BaseException:
+                  discard_stage()
+                  raise
+              # A rollback may create new root-owned files. Keep each previous snapshot.
+              original = backup
+              generation = 0
+              while backup.exists() or backup.is_symlink():
+                  generation += 1
+                  backup = original.with_name(f'{original.name}-{generation}')
+              print(f'Keeping original {src} at {backup}', flush=True)
+              src.rename(backup)
+              try:
+                  dest.rename(src)
+              except BaseException:
+                  backup.rename(src)
+                  raise
+              marker.unlink()
+              stage.rmdir()
+
+          for folder in ('/data/appData/db', '/data/appData/studio', '/data/appData/output',
+                         '/data/studio/.users', '/data/studio/3d', '/data/studio/video'):
+              migrate(Path(folder))
+        volumeMounts:
+        - name: app-data
+          mountPath: /data/appData
+        - name: studio-files
+          mountPath: /data/studio
+      # Olares prepares the mount roots. Only create missing subdirectories.
+      - name: prepare-dirs
+        image: {{ .Values.images.busybox }}
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        command:
+        - sh
+        - -ec
+        - |
+          # Only check the directories allocated to this model.
+          for d in {{ join " " $modelDirs }}; do
+            test -w "/models/$d" || { echo "Not writable: /models/$d" >&2; exit 1; }
           done
           for d in output db studio; do
-            mkdir -p /data/appData/$d && chown 1000:1000 /data/appData/$d
+            mkdir -p "/data/appData/$d"
           done
-          mkdir -p /data/appCommon/Studio/videoupscaleganx4 && chown 1000:1000 /data/appCommon/Studio/videoupscaleganx4
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        {{- range $i, $dir := $modelDirs }}
+        - name: model-dir-{{ $i }}
+          mountPath: /models/{{ $dir }}
+        {{- end }}
         - name: app-data
           mountPath: /data/appData
       containers:
       - name: web
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: {{ .Values.images.web }}
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         ports:
@@ -93,6 +238,13 @@ spec:
             port: 8080
           periodSeconds: 10
       - name: console
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: {{ .Values.images.console }}
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         args: ["comfyui"]
@@ -125,8 +277,8 @@ spec:
             cpu: "2"
             memory: 512Mi
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        - name: models
+          mountPath: /data/appCommon/comfyui/model
         - name: files
           mountPath: /etc/comfy-app/app-config.json
           subPath: app-config.json
@@ -136,13 +288,17 @@ spec:
             port: 8090
           periodSeconds: 20
       - name: comfyui
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         imagePullPolicy: {{ .Values.imagePullPolicy }}
         {{- if $xpu }}
         image: {{ .Values.images.comfyuiXpu }}
-        # Runs as the image's own user (root): /dev/dri/renderD* belongs to
-        # the host's render group, whose gid varies per machine. No explicit
-        # runAsUser: OPA denies an explicit UID 0 for images outside
-        # docker.io/beclab. torch.xpu.device_count() reads 0 before XPU init
+        # torch.xpu.device_count() reads 0 before XPU init
         # in a HAMi Pod (Level Zero Sysman cannot start), which would send
         # ComfyUI down its CUDA path, so XPU is initialized before main.py.
         workingDir: /llm/ComfyUI
@@ -159,8 +315,6 @@ spec:
           --enable-assets --database-url sqlite:////data/appData/db/comfyui.db
         {{- else }}
         image: {{ .Values.images.comfyui }}
-        securityContext:
-          runAsUser: 1000
         workingDir: /opt/ComfyUI
         # Same flags as FlowStudio's NVIDIA engine; /opt/ComfyUI is root-owned,
         # so writable dirs live on emptyDir and outputs on appData. The assets
@@ -235,8 +389,8 @@ spec:
             cpu: "12"
             memory: 48Gi
         volumeMounts:
-        - name: app-common
-          mountPath: /data/appCommon
+        - name: models
+          mountPath: /data/appCommon/comfyui/model
         - name: app-data
           mountPath: /data/appData
         - name: comfy-run
@@ -301,12 +455,18 @@ spec:
           mountPath: {{ $root }}/custom_nodes/comfyapp/web/flows/upscale_image.json
           subPath: flow-upscale_image.json
       volumes:
+      {{- range $i, $dir := $modelDirs }}
+      - name: model-dir-{{ $i }}
+        hostPath:
+          path: {{ $.Values.userspace.appCommon }}/comfyui/model/{{ $dir }}
+          type: DirectoryOrCreate
+      {{- end }}
       - name: files
         configMap:
           name: videoupscaleganx4-files
-      - name: app-common
+      - name: models
         hostPath:
-          path: {{ .Values.userspace.appCommon }}
+          path: {{ .Values.userspace.appCommon }}/comfyui/model
           type: DirectoryOrCreate
       - name: app-data
         hostPath:
@@ -317,8 +477,6 @@ spec:
       - name: studio
         configMap:
           name: videoupscaleganx4-studio
-      # kubelet creates this as root; fix-perms gives it to uid 1000 (app-service
-      # only does that for spec.runAsUser apps).
       - name: studio-files
         hostPath:
           path: {{ .Values.userspace.appCommon }}/Studio/videoupscaleganx4
