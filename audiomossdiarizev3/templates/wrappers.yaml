@@ -49,6 +49,24 @@ data:
 
     wait_for_sentinel
 
+    # SGLang imports TVM FFI on XPU even when CUDA collectives are unused.
+    # Remove this dependency bootstrap when the XPU image includes it.
+    if [ "$OLARES_GPU_MODE" = intel-gpu ] && ! audio-python -c 'import tvm_ffi' 2>/dev/null; then
+        req='apache-tvm-ffi==0.1.16 --hash=sha256:30e63c6fee0028fb0458253752ffe31a7b27f123589edaabdc9132e8b6cb6285'
+        wheels=/cache/xpu-wheels
+        deps=$(mktemp -d /var/tmp/moss-ffi.XXXXXXXX)
+        if [ ! -f "$wheels/apache_tvm_ffi-0.1.16-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl" ] && ! printf '%s\n' "$req" | audio-python -m pip download --disable-pip-version-check --no-deps --only-binary=:all: --no-cache-dir --require-hashes -r /dev/stdin --dest "$wheels"; then
+            exit 1
+        fi
+        printf '%s\n' "$req" | audio-python -m pip install --disable-pip-version-check --no-index --find-links "$wheels" --no-deps --only-binary=:all: --require-hashes -r /dev/stdin --target "$deps"
+        export PYTHONPATH="$deps${PYTHONPATH:+:$PYTHONPATH}"
+    fi
+
+    # Without a mask, PyTorch queries Sysman before XPU initialization and
+    # may report zero devices. Use the runtime count, respecting any explicit mask.
+    if [ "$OLARES_GPU_MODE" = intel-gpu ]; then
+        export ZE_AFFINITY_MASK="${ZE_AFFINITY_MASK-}"
+    fi
     export HF_HUB_OFFLINE=1
     export PYTHONUNBUFFERED=1
 
