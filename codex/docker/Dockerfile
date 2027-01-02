@@ -15,18 +15,19 @@
 # Build & push:
 #   docker buildx build \
 #     --platform linux/amd64,linux/arm64 \
-#     -t beclab/harveyff-codex-base:0.5.10 \
+#     -t beclab/harveyff-codex-base:0.5.11 \
 #     --push .
 # syntax=docker/dockerfile:1.7
 
 # ---- Stage 1: olares-cli binary + Olares skills (Codex layout) ----
 # @olares/cli postinstall downloads the Go binary; copy vendor binary (not JS
 # wrapper) so the full verb set and its matching embedded skill suite are available.
-FROM node:24-bookworm-slim AS olares-assets
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node-runtime
+FROM node-runtime AS olares-assets
 ARG OLARES_CLI_NPM_VERSION=1.12.7-cli.10
 
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=4 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
       git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
@@ -48,24 +49,24 @@ RUN HOME=/skills-build /out/bin/olares-cli skills install \
 FROM ubuntu:24.04
 
 # Keep PHP and its ABI-coupled extensions on the same Ubuntu security revision.
-ARG PHP_PACKAGE_VERSION=8.3.6-0ubuntu0.24.04.13
-ARG COMPOSER_VERSION=2.10.3
-ARG COMPOSER_SHA256=7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6
+ARG PHP_PACKAGE_VERSION=8.3.6-0ubuntu0.24.04.15
+ARG COMPOSER_VERSION=2.11.4
+ARG COMPOSER_SHA256=564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get -o Acquire::Retries=4 update \
+ && apt-get -o Acquire::Retries=4 install -y --no-install-recommends ca-certificates curl \
  && mkdir -p -m 755 /etc/apt/keyrings \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
       > /etc/apt/sources.list.d/github-cli.list \
- && apt-get update \
- && apt-get install -y --no-install-recommends \
+ && apt-get -o Acquire::Retries=4 update \
+ && apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
         ca-certificates \
         curl \
         git \
@@ -196,13 +197,12 @@ RUN curl -fsSL --retry 3 "https://getcomposer.org/download/${COMPOSER_VERSION}/c
  && php --version \
  && composer --no-ansi --version
 
-# Node 20 LTS via NodeSource. Ubuntu 24.04's nodejs is v18.19.1, which is
-# too old for some CLIs (e.g. @larksuite/cli needs node >= 20.12.0). This
-# ships node + npm under /usr/local, replacing the distro packages above.
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
- && apt-get install -y --no-install-recommends nodejs \
- && rm -rf /var/lib/apt/lists/* \
- && node --version && npm --version
+# Use the Node 24 LTS binary and matching npm from the clean Node stage.
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && node --version && npm --version && npx --version
 
 COPY --from=olares-assets /out/bin/olares-cli /usr/local/bin/olares-cli
 COPY --from=olares-assets /out/share/olares-cli /usr/local/share/olares-cli

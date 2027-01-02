@@ -17,10 +17,10 @@ readline, sqlite, lzma, xml, xslt, yaml, jpeg, png, **curl**, **ICU**, **LDAP**,
 **libpq**, **default-libmysqlclient-dev**), `gettext`, `protobuf-compiler`,
 `libprotobuf-dev`, `gfortran`.
 
-**Runtimes (distro):** Python 3 (`python3`, `pip`, `venv`, `pipx`), Node.js +
-`npm`, Go (`golang-go`), Rust (`rustc`, `cargo`), Ruby + `bundler`, OpenJDK 21
+**Runtimes:** Python 3 (`python3`, `pip`, `venv`, `pipx`), Node.js 24 LTS with
+`npm` and `npx`, Go (`golang-go`), Rust (`rustc`, `cargo`), Ruby + `bundler`, OpenJDK 21
 (headless JDK), `maven`, **Gradle**, PHP 8.3 CLI + extensions (`curl`, `intl`,
-`mysql`, `pgsql`, `sqlite3`, `mbstring`, `xml`, `zip`) + Composer 2.10.3, `lua5.4`,
+`mysql`, `pgsql`, `sqlite3`, `mbstring`, `xml`, `zip`) + Composer 2.11.4, `lua5.4`,
 `sqlite3`, `perl`.
 
 **Database clients:** `postgresql-client`, `default-mysql-client`,
@@ -46,13 +46,13 @@ omitted from apt on purpose: Codex bundles its own.
 
 ```bash
 # Single-arch (local dev)
-docker build -t beclab/harveyff-codex-base:0.5.10 .
+docker build -t beclab/harveyff-codex-base:0.5.11 .
 
 # Multi-arch release (recommended, matches chart supportArch)
 docker buildx create --use --name codex-builder || true
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  -t beclab/harveyff-codex-base:0.5.10 \
+  -t beclab/harveyff-codex-base:0.5.11 \
   --push .
 ```
 
@@ -60,9 +60,9 @@ docker buildx build \
 
 When bumping apt dependencies or base Ubuntu:
 
-1. Increment the tag (e.g. `0.5.9 -> 0.5.10`).
+1. Increment the tag (e.g. `0.5.10 -> 0.5.11`).
 2. Update all references in `codex/templates/deployment.yaml`
-   (init-skills + init-install-codex + main container).
+   (backup-workspace, init-skills, init-install-codex and the main container).
 3. Bump `version` in `codex/Chart.yaml` and `metadata.version` in
    `OlaresManifest.yaml`.
 
@@ -73,15 +73,11 @@ The Codex standalone package is controlled separately by `appVersion` in
 `$HOME/.install-state/codex-standalone-<version>-<target>` is missing or the
 install is binary-only (no `~/.codex/packages/standalone/current`).
 
-## Dependency refresh (2026-10-23)
+## Dependency refresh for 0.5.11
 
-- `@olares/cli` is fixed at `1.12.7-cli.10`; the native vendor binary is copied and its version command must succeed during the build.
-- PHP CLI and all listed PHP extensions use Ubuntu package revision `8.3.6-0ubuntu0.24.04.13`. This includes Ubuntu's security backports; `php --version` still reports 8.3.6, so verify the complete version with `dpkg-query`.
-- Composer 2.10.3 is downloaded from its fixed upstream release URL and checked against SHA256 `7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6` before execution. The older Ubuntu Composer package is no longer installed.
-- The base image tag is `0.5.10`. The application binary remains controlled by the Chart's fixed installer version.
+- The [Node.js 24 LTS](https://nodejs.org/en/about/previous-releases) binary, npm and npx come from a pinned multi-architecture Node image. Rebuild native modules compiled for Node.js 20 if they fail to load.
+- All PHP 8.3 extensions use the same [Ubuntu Noble package revision](https://launchpad.net/ubuntu/+source/php8.3/8.3.6-0ubuntu0.24.04.15) as the CLI, `8.3.6-0ubuntu0.24.04.15`. Check the revision with `dpkg-query -W php8.3-cli`.
+- The build verifies [Composer 2.11.4](https://getcomposer.org/download/2.11.4/composer.phar.sha256sum) against its upstream SHA-256 before running it.
+- [`@olares/cli`](https://www.npmjs.com/package/@olares/cli/v/1.12.7-cli.10) stays at `1.12.7-cli.10`. The native CLI reports `1.12.7`. The build exports the matching skills from the binary with `olares-cli skills install`. Check the npm revision and binary checksums under `/usr/local/share/olares-cli/`.
 
-Sources: [Olares CLI npm release](https://www.npmjs.com/package/@olares/cli/v/1.12.7-cli.10), [Ubuntu PHP advisory](https://ubuntu.com/security/notices/USN-8948-1), [Composer stable release](https://getcomposer.org/download/).
-
-The native CLI reports base version `1.12.7`; the npm revision is verified by its archive checksum and the installed binary SHA256. Skills are exported offline from that same binary using `olares-cli skills install`.
-
-Workspace backups are keyed by application and Chart revision, so an image-only update makes a new backup while retaining prior archives. npm provenance is available at `/usr/local/share/olares-cli/package.json` and `checksums.txt`.
+Workspace backups are keyed by application and Chart revision, so an image-only update makes a new backup while retaining prior archives.
