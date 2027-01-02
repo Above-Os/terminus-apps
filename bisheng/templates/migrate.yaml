@@ -1,0 +1,339 @@
+{{- $ex := lookup "v1" "Secret" .Release.Namespace "bs313-keys" }}
+{{- if and .Release.IsUpgrade (gt (int (index .Values.workloads "bisheng-backend").replicaCount) 0) (or (not $ex) (eq (index $ex.data "mode" | b64dec) "legacy")) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bisheng-migrate-{{ .Release.Revision }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 1600
+  template:
+    metadata:
+      annotations:
+        linkerd.io/inject: disabled
+      labels:
+        gateway.olares.io/shared-caller-outbound: 'false'
+    spec:
+      initContainers:
+      - name: check-ready
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        args:
+        - mysql:3306,redis:6379,openfga:8080,milvus:19530,minio:9000,elasticsearch:9200
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        imagePullPolicy: IfNotPresent
+        command:
+        - python
+        - -u
+        - -c
+        - |
+          import socket,sys,time
+          pending=set(sys.argv[1].split(','))
+          deadline=time.monotonic()+240
+          while pending:
+           for target in list(pending):
+            host,port=target.split(':')
+            try:
+             with socket.create_connection((host,int(port)),timeout=2):pending.remove(target)
+            except OSError:pass
+           if pending:
+            if time.monotonic()>=deadline:sys.exit("Unavailable services: "+", ".join(sorted(pending)))
+            time.sleep(3)
+      - name: restore-sql
+        image: docker.io/beclab/mysql:8.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        env:
+        - name: MYSQL_PWD
+          valueFrom:
+            secretKeyRef:
+              name: bs313-keys
+              key: mysqlroot
+        command:
+        - sh
+        - -ec
+        - |-
+          umask 077
+          test ! -f /state/active || exit 0
+          cd /archive
+          batch=$(cat snapshot)
+          echo "$batch"|grep -Eq '^[0-9a-f]{32}$'
+          echo "$batch" >/tmp/batch
+          test -s "$batch/source.sql"
+          db=bs$(tr -d '-' </proc/sys/kernel/random/uuid |cut -c1-20)
+          echo "$db" >/tmp/attempt
+          mysql -hmysql -uroot -e "CREATE DATABASE $db CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON $db.* TO 'bisheng'@'%';"
+          echo Importing "$db"
+          export MYSQL_PWD=$(cat /run/settings/db)
+          mysql -hmysql -ubisheng "$db" < "$batch/source.sql"
+          echo SQL_RESTORED
+        volumeMounts:
+        - name: scratch
+          mountPath: /tmp
+          readOnly: false
+        - name: archive
+          mountPath: /archive
+          readOnly: true
+        - name: runtime
+          mountPath: /run/generated
+          readOnly: false
+        - name: settings
+          mountPath: /run/settings
+          readOnly: true
+        - name: conversion
+          mountPath: /scripts
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+        - name: switch
+          mountPath: /state
+          readOnly: false
+      - name: restore-search
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        - name: config
+          value: /run/generated/config.yaml
+        - name: BISHENG_API_WORKERS
+          value: '1'
+        command:
+        - sh
+        - -ec
+        - test -f /state/active || exec python -u /scripts/restore.py
+        volumeMounts:
+        - name: scratch
+          mountPath: /tmp
+          readOnly: false
+        - name: archive
+          mountPath: /archive
+          readOnly: true
+        - name: runtime
+          mountPath: /run/generated
+          readOnly: false
+        - name: settings
+          mountPath: /run/settings
+          readOnly: true
+        - name: conversion
+          mountPath: /scripts
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+        - name: switch
+          mountPath: /state
+          readOnly: false
+      - name: migrate-302
+        image: docker.io/dataelement/bisheng-backend:v3.0.2
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        env:
+        - name: HOME
+          value: /tmp
+        command:
+        - sh
+        - -ec
+        - |-
+          umask 077
+          test ! -f /state/active || exit 0
+          export PYTHONPATH=./
+          export config=/tmp/stage.yaml
+          python /scripts/bridge.py prepare
+          python -m alembic upgrade head >/tmp/schema302.log 2>&1 || { tail -4 /tmp/schema302.log;exit 1; }
+          echo SCHEMA_302
+          python /scripts/predecessor.py --apply
+          python /scripts/bridge.py migrate
+          python /scripts/bridge.py verify
+        volumeMounts:
+        - name: scratch
+          mountPath: /tmp
+          readOnly: false
+        - name: archive
+          mountPath: /archive
+          readOnly: true
+        - name: runtime
+          mountPath: /run/generated
+          readOnly: false
+        - name: settings
+          mountPath: /run/settings
+          readOnly: true
+        - name: conversion
+          mountPath: /scripts
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+        - name: switch
+          mountPath: /state
+          readOnly: false
+      containers:
+      - name: migrate-313
+        image: docker.io/dataelement/bisheng-backend:v3.1.3
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 100m
+            memory: 96Mi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        env:
+        - name: BISHENG_SITE_DOMAINS
+          value: '{{ .Values.domain.bisheng }}'
+        - name: HOME
+          value: /tmp
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TZ
+          value: Asia/Shanghai
+        - name: BS_SECRET_KEYS_FILE
+          value: /run/generated/keys.json
+        - name: config
+          value: /run/generated/config.yaml
+        - name: BISHENG_API_WORKERS
+          value: '1'
+        command:
+        - sh
+        - -ec
+        - exec sh /scripts/migrate.sh
+        volumeMounts:
+        - name: scratch
+          mountPath: /tmp
+          readOnly: false
+        - name: archive
+          mountPath: /archive
+          readOnly: true
+        - name: runtime
+          mountPath: /run/generated
+          readOnly: false
+        - name: settings
+          mountPath: /run/settings
+          readOnly: true
+        - name: conversion
+          mountPath: /scripts
+          readOnly: true
+        - name: setup
+          mountPath: /setup
+          readOnly: true
+        - name: switch
+          mountPath: /state
+          readOnly: false
+      volumes:
+      - name: settings
+        secret:
+          secretName: bs313-keys
+          items:
+          - key: keys.json
+            path: keys.json
+          - key: deployment.json
+            path: deployment.json
+          - key: db
+            path: db
+          - key: redis
+            path: redis
+          - key: jwt
+            path: jwt
+          - key: hmac
+            path: hmac
+          - key: access
+            path: access
+          - key: minio
+            path: minio
+          - key: milvus
+            path: milvus
+          - key: mode
+            path: mode
+      - name: runtime
+        emptyDir: {}
+      - name: archive
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs-migrate-313'
+          type: DirectoryOrCreate
+      - name: switch
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/bs313-state'
+          type: DirectoryOrCreate
+      - name: setup
+        configMap:
+          name: bs313-setup
+      - name: scratch
+        emptyDir: {}
+      - name: conversion
+        configMap:
+          name: bs313-scripts
+      restartPolicy: Never
+      automountServiceAccountToken: false
+{{- end }}
