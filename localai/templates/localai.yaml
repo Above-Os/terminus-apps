@@ -23,8 +23,72 @@ spec:
       labels:
         app: localai
     spec:
+{{- if .Release.IsUpgrade }}
+      initContainers:
+      - name: migrate-legacy-state
+        image: beclab/python:3.12.12-alpine3.22
+        command: ["python3", "-I", "-S", "-c"]
+        args:
+          - |
+              # Only legacy files whose names are declared below can change ownership.
+              # Keep every mode bit and reject links, special files and other owners.
+              import os
+              import stat
+
+              def migrate(directory, name, folder=False):
+                  try:
+                      old = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                  except FileNotFoundError:
+                      return
+                  is_expected = stat.S_ISDIR if folder else stat.S_ISREG
+                  if not is_expected(old.st_mode) or (not folder and old.st_nlink != 1):
+                      raise RuntimeError("Unsafe legacy entry: " + name)
+                  if old.st_uid != 0:
+                      return
+                  flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                  if folder:
+                      flags |= os.O_DIRECTORY
+                  fd = os.open(name, flags, dir_fd=directory)
+                  try:
+                      current = os.fstat(fd)
+                      if not os.path.samestat(current, old) or current.st_uid != 0 or (not folder and current.st_nlink != 1):
+                          raise RuntimeError("Legacy entry changed: " + name)
+                      os.fchown(fd, 1000, 1000)
+                      print("Migrated", name)
+                  finally:
+                      os.close(fd)
+
+              root = os.open("/legacy", os.O_DIRECTORY | os.O_NOFOLLOW)
+
+              migrate(root, ".local_user_id")
+              for folder in ("assets", "collections", "outputs"):
+                  migrate(root, folder, folder=True)
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 1000
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["CHOWN"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        volumeMounts:
+          - name: localai-storage
+            mountPath: /legacy
+            subPath: data
+{{- end }}
       containers:
         - name: localai
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
           image: "docker.io/localai/localai:v4.5.6-gpu-nvidia-cuda-12"
           env:
             - name: TZ
@@ -84,6 +148,11 @@ spec:
             - mountPath: /data
               name: localai-storage
               subPath: data
+            - name: localai-storage
+              mountPath: /configuration
+              subPath: configuration
+            - name: localai-backends
+              mountPath: /backends
             - name: hf-cache
               mountPath: /cache/hf/hub
       volumes:
@@ -91,6 +160,10 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: "{{ .Values.userspace.appData }}"
+        - name: localai-backends
+          hostPath:
+            type: DirectoryOrCreate
+            path: "{{ .Values.userspace.appCache }}/backends"
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
