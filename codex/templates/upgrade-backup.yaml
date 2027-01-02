@@ -5,47 +5,270 @@ metadata:
   namespace: {{ .Release.Namespace }}
 data:
   backup.py: |
-    import hashlib,json,os,tarfile,sqlite3,tempfile
+    """Publish a verified workspace archive as one generation, never as loose files."""
+    import fcntl
+    import hashlib
+    import json
+    import os
     from pathlib import Path
+    import re
+    import shutil
+    import stat
+    import tarfile
+    import tempfile
+    import time
+    import uuid
+
     os.umask(0o077)
-    root=Path('/upgrade-backups')
-    generation='{{ .Chart.AppVersion }}-chart-{{ .Chart.Version }}'
-    def sha(p):
-     h=hashlib.sha256()
-     with p.open('rb') as f:
-      for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
-     return h.hexdigest()
-    for home,label in [(Path('/opt/data'),'workspace')]:
-     target=root/('before-'+generation+'-'+label+'.tar');marker=target.with_suffix('.json')
-     if marker.exists():
-      saved=json.loads(marker.read_text());assert target.exists() and sha(target)==saved['sha256'],'Backup verification failed'
-      print(label+': previously verified backup retained');continue
-     assert not target.exists(),'Unverified backup already exists; preserve for inspection'
-     inventory={};databases=[]
-     with tarfile.open(target,'w',dereference=False) as t:
-      for p in sorted(home.rglob('*')):
-       rel=p.relative_to(home).as_posix()
-       if p.is_symlink():inventory[rel]={'link':os.readlink(p)}
-       elif p.is_file():inventory[rel]={'sha256':sha(p),'size':p.stat().st_size,'mode':p.stat().st_mode&0o777}
-       t.add(p,arcname=rel,recursive=False)
-     with tarfile.open(target) as t:
-      for name,item in inventory.items():
-       m=t.getmember(name)
-       if 'link' in item:assert m.issym() and m.linkname==item['link']
-       else:
-        h=hashlib.sha256();f=t.extractfile(m)
-        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
-        assert h.hexdigest()==item['sha256'] and m.size==item['size']
-        p=home/name
-        with p.open('rb') as f:magic=f.read(16)
-        if magic==b'SQLite format 3\x00':
-         backup=root/(generation+'-'+label+'-sqlite-'+hashlib.sha256(name.encode()).hexdigest()[:16]+'.sqlite')
-         assert not backup.exists(),'An unverified SQLite backup exists; preserve for inspection'
-         src=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True);dst=sqlite3.connect(backup);src.backup(dst)
-         assert dst.execute('PRAGMA integrity_check').fetchone()[0]=='ok';src.close();dst.close()
-         with tempfile.TemporaryDirectory(prefix='olares-sqlite-restore-') as temp:
-          restored=Path(temp)/'restored.sqlite';restored.write_bytes(backup.read_bytes());db=sqlite3.connect(restored)
-          assert db.execute('PRAGMA integrity_check').fetchone()[0]=='ok';db.close()
-         databases.append({'path':name,'backup':backup.name,'sha256':sha(backup),'integrity':'ok','restore':'ok'})
-     saved={'sha256':sha(target),'files':len(inventory),'bytes':sum(i.get('size',0) for i in inventory.values()),'inventory':inventory,'databases':databases}
-     marker.write_text(json.dumps(saved));print(json.dumps({'label':label,**{k:v for k,v in saved.items() if k!='inventory'}}))
+    home = Path('/opt/data')
+    root = Path('/upgrade-backups/snapshots-v2')
+    generation = '{{ .Chart.AppVersion }}-chart-{{ .Chart.Version }}'
+    target = root / generation
+    stage = root / ('.' + generation + '.partial')
+    reserve = 16 * 1024 * 1024
+    chunk = 1024 * 1024
+
+
+    def digest(stream):
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(chunk), b''):
+            h.update(block)
+        return h.hexdigest()
+
+
+    def sha(path):
+        with path.open('rb') as stream:
+            return digest(stream)
+
+
+    def check(ok, message):
+        if not ok:
+            raise ValueError(message)
+
+
+    def paths(onerror):
+        # rglob silently skips unreadable subtrees. Never follow directory links.
+        for parent, dirs, files in os.walk(home, onerror=onerror):
+            for name in dirs + files:
+                yield Path(parent) / name
+
+
+    def estimate():
+        size = reserve
+        for path in paths(None):
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            size += 2048 + (info.st_size if stat.S_ISREG(info.st_mode) else 0)
+        return size
+
+
+    def add(archive, path):
+        # Keep source permission errors separate from archive I/O errors.
+        name = str(path.relative_to(home))
+        meta = archive.gettarinfo(str(path), arcname=name)
+        if meta is None or not (meta.isfile() or meta.isdir() or meta.issym()):
+            return {'path': name, 'warning': 'unsupported file type'}
+        entry = {'path': name, 'mode': meta.mode & 0o7777}
+        if meta.isfile():
+            with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+                info = os.fstat(src.fileno())
+                check(stat.S_ISREG(info.st_mode) and info.st_size == meta.size, 'file changed')
+                entry.update(size=meta.size, sha256=digest(src))
+                src.seek(0)
+                archive.addfile(meta, src)
+        else:
+            if meta.issym():
+                entry['link'] = meta.linkname
+            else:
+                entry['directory'] = True
+            archive.addfile(meta)
+        # Keep memory bounded for large repos. Store hard links independently.
+        archive.members.clear()
+        archive.inodes.clear()
+        return entry
+
+
+    def verify():
+        with tarfile.open(stage / 'workspace.tar', 'r|') as archive, \
+                (stage / 'inventory.jsonl').open() as index:
+            for line in index:
+                entry = json.loads(line)
+                if 'warning' in entry:
+                    continue
+                meta = archive.next()
+                check(meta and meta.name == entry['path'], 'unexpected archive member')
+                if 'link' in entry:
+                    check(meta.issym() and meta.linkname == entry['link'], 'link mismatch')
+                elif 'directory' in entry:
+                    check(meta.isdir(), 'directory mismatch')
+                else:
+                    check(meta.isfile() and meta.size == entry['size'], 'size mismatch')
+                    with archive.extractfile(meta) as stream:
+                        check(digest(stream) == entry['sha256'], 'content mismatch')
+                archive.members.clear()
+            check(archive.next() is None, 'extra archive member')
+
+
+    def sqlite_copy(path, name):
+        import sqlite3
+        from contextlib import closing
+
+        with path.open('rb') as stream:
+            if stream.read(16) != b'SQLite format 3\x00':
+                return None
+        # Always keep the original bytes in the tar, even for broken test fixtures.
+        dest = stage / (hashlib.sha256(os.fsencode(name)).hexdigest() + '.sqlite')
+        deadline = time.monotonic() + 120
+
+        def progress(*_):
+            if time.monotonic() > deadline:
+                raise TimeoutError('SQLite backup timed out')
+
+        def integrity(db):
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+            check(db.execute('PRAGMA integrity_check').fetchone() == ('ok',), 'integrity check failed')
+
+        try:
+            size = path.stat().st_size
+            check(shutil.disk_usage(stage).free > 2 * size + reserve, 'low space for SQLite')
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as src, \
+                    closing(sqlite3.connect(dest)) as dst:
+                src.backup(dst, pages=128, progress=progress)
+                integrity(dst)
+            with tempfile.TemporaryDirectory(dir=stage) as temp:
+                restored = Path(temp) / 'restored.sqlite'
+                with dest.open('rb') as src, restored.open('wb') as dst:
+                    shutil.copyfileobj(src, dst, length=chunk)
+                with closing(sqlite3.connect(restored.as_uri() + '?mode=ro', uri=True)) as db:
+                    integrity(db)
+            return {'path': name, 'backup': dest.name, 'sha256': sha(dest)}
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            dest.unlink(missing_ok=True)
+            return {'path': name, 'warning': 'SQLite snapshot: ' + str(exc)}
+
+
+    def build():
+        check(shutil.disk_usage(root).free >= estimate(), 'not enough space for workspace backup')
+        stage.mkdir()
+        counts = {'warnings': 0, 'entries': 0}
+
+        with (stage / 'inventory.jsonl').open('w') as index:
+            def record(item):
+                index.write(json.dumps(item) + '\n')
+                if 'warning' in item:
+                    counts['warnings'] += 1
+                    if counts['warnings'] <= 10:
+                        print('backup warning:', json.dumps(item), flush=True)
+                else:
+                    counts['entries'] += 1
+
+            def inaccessible(exc):
+                record({'path': os.path.relpath(exc.filename, home), 'warning': exc.strerror})
+
+            with tarfile.open(stage / 'workspace.tar', 'w', dereference=False) as archive:
+                for path in paths(inaccessible):
+                    try:
+                        entry = add(archive, path)
+                    except (PermissionError, FileNotFoundError) as exc:
+                        if exc.filename != str(path):
+                            raise
+                        inaccessible(exc)
+                        continue
+                    record(entry)
+        verify()
+        # Check the individual SQLite copies only after the entire raw archive is safe.
+        with (stage / 'inventory.jsonl').open() as index, (stage / 'databases.jsonl').open('w') as dbs:
+            for line in index:
+                entry = json.loads(line)
+                if 'sha256' not in entry:
+                    continue
+                name = entry['path']
+                try:
+                    result = sqlite_copy(home / name, name)
+                except OSError as exc:
+                    result = {'path': name, 'warning': str(exc)}
+                if result:
+                    dbs.write(json.dumps(result) + '\n')
+                    if 'warning' in result:
+                        counts['warnings'] += 1
+                        if counts['warnings'] <= 10:
+                            print('backup warning:', json.dumps(result), flush=True)
+        files = {p.name: sha(p) for p in stage.iterdir()}
+        manifest = dict(generation=generation, format=2, created=time.time_ns(), files=files,
+                        status='partial' if counts['warnings'] else 'complete', **counts)
+        (stage / 'manifest.json').write_text(json.dumps(manifest))
+        os.rename(stage, target)
+        return manifest
+
+
+    def read_snapshot(folder):
+        check(folder.is_dir() and not folder.is_symlink(), 'invalid snapshot directory')
+        check(not (folder / 'manifest.json').is_symlink(), 'invalid snapshot manifest')
+        metadata = json.loads((folder / 'manifest.json').read_text())
+        check(metadata['format'] == 2 and metadata['generation'] == folder.name, 'unknown snapshot')
+        files = metadata['files']
+        check(metadata['status'] in ('complete', 'partial') and isinstance(metadata['warnings'], int), 'bad status')
+        check(isinstance(files, dict), 'invalid file index')
+        check({'inventory.jsonl', 'workspace.tar'} <= files.keys(), 'missing inventory or archive')
+        check(set(os.listdir(folder)) == set(files) | {'manifest.json'}, 'unexpected contents')
+        for name, expected in files.items():
+            path = folder / name
+            check(not path.is_symlink() and sha(path) == expected, 'snapshot checksum mismatch')
+        return metadata
+
+
+    def prune():
+        # A partial snapshot can replace an older partial, never the last complete one.
+        # Unverified folders and legacy flat backups are outside this rotation.
+        previous = []
+        for folder in root.iterdir():
+            if folder == target or folder.is_symlink() or not re.fullmatch(r'[\d.]+-chart-[\d.]+', folder.name):
+                continue
+            try:
+                meta = read_snapshot(folder)
+                previous.append((meta['status'] == 'complete', int(meta['created']), folder))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                print('backup: retained unverified snapshot:', exc)
+
+        # Keep the current generation and the newest verified complete predecessor.
+        # If all older snapshots are partial, keep the most recent one.
+        for _, _, folder in sorted(previous, reverse=True)[1:]:
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                print('backup: could not rotate old snapshot:', exc)
+
+
+    def main():
+        root.mkdir(exist_ok=True)
+        check(not root.is_symlink(), 'invalid backup root')
+        with (root / '.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if stage.exists() or stage.is_symlink():
+                abandoned = root / ('.abandoned-' + uuid.uuid4().hex)
+                stage.rename(abandoned)
+                try:
+                    shutil.rmtree(abandoned)
+                except OSError as exc:
+                    print('backup: could not remove abandoned staging area:', exc)
+            if target.exists() or target.is_symlink():
+                try:
+                    meta = read_snapshot(target)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    print('backup: preserving invalid snapshot:', exc)
+                    target.rename(root / ('.invalid-' + generation + '-' + uuid.uuid4().hex))
+                else:
+                    print('backup: retained', generation, meta['status'], 'warnings:', meta['warnings'])
+                    return
+            try:
+                meta = build()
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+            print('backup:', generation, meta['status'], 'warnings:', meta['warnings'])
+            prune()
+
+
+    main()
