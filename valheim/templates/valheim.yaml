@@ -25,6 +25,7 @@ spec:
   template:
     metadata:
       annotations:
+        checksum/runtime: {{ include (print $.Template.BasePath "/runtime.yaml") . | sha256sum }}
         # SERVER_PASS reaches the pod via a Secret, so roll the pod when it changes.
         checksum/server-secret: {{ get $env "SERVER_PASS" | toString | sha256sum }}
       labels:
@@ -41,19 +42,62 @@ spec:
                     operator: Exists
       enableServiceLinks: false
       terminationGracePeriodSeconds: 120
-      # The upstream entrypoint starts as root, prepares /config and
-      # /opt/valheim, then drops the game process to PUID/PGID.
+      # SteamCMD self-updates in place. Seed a writable copy from the same image.
+      initContainers:
+        - name: prepare-steamcmd
+          image: docker.io/lloesche/valheim-server:sha-0ab6cdcc16dd
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              cp -R /opt/steamcmd/. /work/
+              # PlayFab needs a passwd entry for the running UID. The stock entrypoint
+              # rewrites the image's valheim (0:0) account as root.
+              awk -F: 'BEGIN {OFS=":"} $1=="valheim" {$3=$4=1000} {print}' /etc/passwd > /runtime/passwd
+              awk -F: 'BEGIN {OFS=":"} $1=="valheim" {$3=1000} {print}' /etc/group > /runtime/group
+              # The stock updater and server repeatedly chmod every world file.
+              # Keep existing modes. New files are created by the same UID.
+              cp /usr/local/etc/valheim/common /runtime/common
+              printf '\nensure_permissions() { :; }\n' >> /runtime/common
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: steamcmd
+              mountPath: /work
+            - name: runtime-files
+              mountPath: /runtime
       containers:
         - name: valheim
           image: docker.io/lloesche/valheim-server:sha-0ab6cdcc16dd
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/bash", "/etc/valheim-start.sh"]
           env:
             - name: TZ
               value: {{ get $env "TZ" | default "Etc/UTC" | quote }}
-            - name: PUID
-              value: "1000"
-            - name: PGID
-              value: "1000"
+            - name: HOME
+              value: /home/valheim
+            - name: USER
+              value: valheim
             - name: SERVER_NAME
               value: {{ get $env "SERVER_NAME" | default "Olares Valheim" | quote }}
             - name: WORLD_NAME
@@ -96,10 +140,10 @@ spec:
             - name: crossplay
               containerPort: 2458
               protocol: UDP
-          # First start downloads ~1 GB via SteamCMD before the server runs.
+          # First start downloads ~2 GB via SteamCMD before the server runs.
           startupProbe:
             exec:
-              command: ["pgrep", "-f", "valheim_server.x86_64"]
+              command: ["/bin/sh", "-c", "supervisorctl status valheim-server | grep -qw RUNNING"]
             periodSeconds: 10
             failureThreshold: 180
           resources:
@@ -110,11 +154,52 @@ spec:
               cpu: "4"
               memory: 8Gi
           volumeMounts:
+            - name: runtime
+              mountPath: /usr/local/etc/supervisord.conf
+              subPath: supervisord.conf
+              readOnly: true
+            - name: runtime
+              mountPath: /etc/valheim-start.sh
+              subPath: start.sh
+              readOnly: true
+            - name: runtime
+              mountPath: /etc/valheim-schedule.sh
+              subPath: schedule.sh
+              readOnly: true
+            - name: steamcmd
+              mountPath: /opt/steamcmd
+            - name: runtime-files
+              mountPath: /etc/passwd
+              subPath: passwd
+              readOnly: true
+            - name: runtime-files
+              mountPath: /etc/group
+              subPath: group
+              readOnly: true
+            - name: runtime-files
+              mountPath: /usr/local/etc/valheim/common
+              subPath: common
+              readOnly: true
+            - name: home
+              mountPath: /home/valheim
+            - name: run
+              mountPath: /run
             - name: config
               mountPath: /config
             - name: server
               mountPath: /opt/valheim
       volumes:
+        - name: runtime
+          configMap:
+            name: valheim-runtime
+        - name: steamcmd
+          emptyDir: {}
+        - name: runtime-files
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
         - name: config
           hostPath:
             type: DirectoryOrCreate
