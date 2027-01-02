@@ -31,25 +31,8 @@ spec:
           command: ["sh", "-c"]
           args:
             - |
-              set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-              if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
-              fi
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              {{- include "difyv3.migrateAppCache" . | nindent 14 }}
+              migrate_cache /old-data /new-data
           volumeMounts:
             - name: worker-claim0-legacy
               mountPath: /old-data
@@ -62,6 +45,11 @@ spec:
       containers:
         - name: worker
           image: "docker.io/langgenius/dify-api:1.20.0"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
           envFrom:
             - configMapRef:
                 name: dify-api-env
@@ -82,10 +70,14 @@ spec:
               cpu: "1"
               memory: 2Gi
           volumeMounts:
+            - name: app-logs
+              mountPath: /app/logs
             - mountPath: /app/api/storage
               name: worker-claim0
       restartPolicy: Always
       volumes:
+        - name: app-logs
+          emptyDir: {}
         - name: worker-claim0-legacy
           hostPath:
             type: DirectoryOrCreate
