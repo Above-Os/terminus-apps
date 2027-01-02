@@ -113,7 +113,7 @@ spec:
             sizeLimit: 2Gi
 {{- end }}
       initContainers:
-        - name: init-permissions
+        - name: check-voices
           image: docker.io/beclab/llm-init:v1.7.26
           command:
             - python3
@@ -121,7 +121,7 @@ spec:
             - -S
             - -c
             - |
-              # Only a legacy owner can hand off private 0700 directories and 0600 files.
+              # Upgrade older stores through 1.0.17 before proceeding.
               # Keep the lock inode, never read voice data or follow a link.
               import fcntl, os, stat
               from contextlib import contextmanager
@@ -151,12 +151,12 @@ spec:
                           if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
                               raise RuntimeError("Unsafe voice metadata")
                       if s.st_uid == 0:
-                          os.fchown(fd, 1000, 1000)
+                          raise PermissionError("Legacy voice files require startup with 1.0.17 before upgrading")
                       yield fd
                   finally:
                       os.close(fd)
 
-              def repair(root, name, files, card=False):
+              def check_store(root, name, files, card=False):
                   with entry(root, name, directory=True, card=card) as folder:
                       if folder is not None:
                           for item in files.intersection(os.listdir(folder)):
@@ -171,7 +171,7 @@ spec:
                           if (name.startswith(".") and not staging) or name in ("history", "pending"):
                               continue
                           if stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
-                              repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"}, card=not staging)
+                              check_store(root, name, {"meta.json", "prompt.wav", "prompt.txt"}, card=not staging)
 
               for path in ("/data/voices", "/data/shared-voices"):
                   with entry(None, path, directory=True) as root:
@@ -185,7 +185,7 @@ spec:
                               with entry(root, "history", directory=True) as history:
                                   for name in os.listdir(history):
                                       if stat.S_ISDIR(os.stat(name, dir_fd=history, follow_symlinks=False).st_mode):
-                                          repair(history, name, {"item.json", "audio.bin"})
+                                          check_store(history, name, {"item.json", "audio.bin"})
                                       elif name == "chars.json":
                                           with entry(history, name):
                                               pass
@@ -195,13 +195,13 @@ spec:
             - name: shared-voices
               mountPath: /data/shared-voices
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsNonRoot: true
             runAsGroup: 1000
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE"]
             seccompProfile:
               type: RuntimeDefault
       containers:
