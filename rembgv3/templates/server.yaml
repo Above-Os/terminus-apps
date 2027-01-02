@@ -1,5 +1,5 @@
 {{- /* rembg HTTP server + CDN model download. ONNX models are extracted from the
-       Olares CDN tar.zst bundle into /root/.u2net; the engine waits for the
+       Olares CDN tar.zst bundle into /models; the engine waits for the
        downloader-init success marker before starting rembg s. */ -}}
 ---
 apiVersion: v1
@@ -36,6 +36,13 @@ spec:
     spec:
       containers:
         - name: rembgv3
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/harveyff-rembg-cuda:v2.0.87"
           ports:
             - containerPort: 7000
@@ -45,8 +52,8 @@ spec:
             - |
               {{- if and (hasKey .Values "models") (gt (len .Values.models) 0) }}
               {{- range $i, $model := .Values.models }}
-              while [ ! -f /root/.u2net/.success.{{ $model.name }} ]; do
-                echo "Waiting for /root/.u2net/.success.{{ $model.name }} ..."
+              while [ ! -f /models/.success.{{ $model.name }} ]; do
+                echo "Waiting for /models/.success.{{ $model.name }} ..."
                 sleep 5
               done
               {{- end }}
@@ -55,6 +62,9 @@ spec:
               echo "Starting rembg server..."
               exec rembg s
           env:
+            - {name: HOME, value: /tmp}
+            - {name: U2NET_HOME, value: /models}
+            - {name: XDG_CACHE_HOME, value: /tmp/.cache}
             - name: PGID
               value: "1000"
             - name: PUID
@@ -70,11 +80,11 @@ spec:
               memory: 18Gi
           volumeMounts:
             - name: models
-              mountPath: /root/.u2net
+              mountPath: /models
       volumes:
         - name: models
           hostPath:
-            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}"
+            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}/nonroot-v1"
             type: DirectoryOrCreate
 
 {{- if gt (int .Values.workloads.rembgv3.replicaCount) 0 }}
@@ -129,15 +139,20 @@ spec:
               mountPath: /app/tasks
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: downloader-tmp-vol
           hostPath:
-            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}/download/temp"
+            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}/nonroot-v1/download/temp"
             type: DirectoryOrCreate
         - name: downloads-vol
           hostPath:
-            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}"
+            path: "{{ .Values.userspace.appCache }}/{{ .Release.Name }}/nonroot-v1"
             type: DirectoryOrCreate
         - name: tasks-txt-vol
           emptyDir: {}
