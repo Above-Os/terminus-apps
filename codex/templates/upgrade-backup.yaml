@@ -64,10 +64,42 @@ data:
         return size
 
 
+    def legacy_usage():
+        # Only count allocated blocks for old flat backups, never follow symlinks.
+        total = 0
+        try:
+            for path in root.parent.iterdir():
+                if not ((path.name.startswith('before-') and path.suffix in {'.tar', '.json'})
+                        or ('-workspace-sqlite-' in path.name and path.suffix == '.sqlite')):
+                    continue
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    total += info.st_blocks * 512
+        except OSError:
+            return 'unknown'
+        return f'{total} bytes ({total / 2**20:.1f} MiB)'
+
+
+    def check_space(required):
+        available = shutil.disk_usage(root).free
+        if available < required:
+            raise RuntimeError(
+                f'not enough space for workspace backup: estimated required={required} bytes '
+                f'({required / 2**20:.1f} MiB), available={available} bytes '
+                f'({available / 2**20:.1f} MiB), legacy backups={legacy_usage()}. '
+                'Free space in Files and retry. Review drive/Data/codex/upgrade-backups '
+                'before removing old copies. Keep the last verified backup.'
+            )
+
+
     def add(archive, path):
         # Keep source permission errors separate from archive I/O errors.
         name = str(path.relative_to(home))
         meta = archive.gettarinfo(str(path), arcname=name)
+        if meta is None and stat.S_ISSOCK(path.lstat().st_mode):
+            return {'path': name, 'skipped': 'socket'}
+        if meta is not None and meta.isfifo():
+            return {'path': name, 'skipped': 'fifo'}
         if meta is None or not (meta.isfile() or meta.isdir() or meta.issym()):
             return {'path': name, 'warning': 'unsupported file type'}
         entry = {'path': name, 'mode': meta.mode & 0o7777}
@@ -95,7 +127,7 @@ data:
                 (stage / 'inventory.jsonl').open() as index:
             for line in index:
                 entry = json.loads(line)
-                if 'warning' in entry:
+                if 'warning' in entry or 'skipped' in entry:
                     continue
                 meta = archive.next()
                 check(meta and meta.name == entry['path'], 'unexpected archive member')
@@ -150,14 +182,16 @@ data:
 
 
     def build():
-        check(shutil.disk_usage(root).free >= estimate(), 'not enough space for workspace backup')
+        check_space(estimate())
         stage.mkdir()
-        counts = {'warnings': 0, 'entries': 0}
+        counts = {'warnings': 0, 'entries': 0, 'skipped': 0}
 
         with (stage / 'inventory.jsonl').open('w') as index:
             def record(item):
                 index.write(json.dumps(item) + '\n')
-                if 'warning' in item:
+                if 'skipped' in item:
+                    counts['skipped'] += 1
+                elif 'warning' in item:
                     counts['warnings'] += 1
                     if counts['warnings'] <= 10:
                         print('backup warning:', json.dumps(item), flush=True)
@@ -247,10 +281,13 @@ data:
         with (root / '.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if stage.exists() or stage.is_symlink():
-                abandoned = root / ('.abandoned-' + uuid.uuid4().hex)
-                stage.rename(abandoned)
+                stage.rename(root / ('.abandoned-' + uuid.uuid4().hex))
+            # A previous cleanup may itself have been interrupted. Sweep before
+            # checking disk space or returning a previously verified snapshot.
+            for abandoned in root.glob('.abandoned-*'):
                 try:
-                    shutil.rmtree(abandoned)
+                    if not abandoned.is_symlink() and abandoned.is_dir():
+                        shutil.rmtree(abandoned)
                 except OSError as exc:
                     print('backup: could not remove abandoned staging area:', exc)
             if target.exists() or target.is_symlink():
