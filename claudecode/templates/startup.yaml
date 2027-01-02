@@ -6,94 +6,151 @@ metadata:
   namespace: {{ .Release.Namespace }}
 data:
   launcher.py: |
-    """Run one trusted foreground job and keep terminal exec available as PID 1."""
+    """Run one trusted Bash script. Remain PID 1 after the script exits."""
+    from datetime import datetime, timezone
+    import json
     import os
+    import secrets
     import signal
     import stat
     import subprocess
     import time
 
+    home = '/opt/data'
     stop = False
     job = None
+    started = datetime.now(timezone.utc).isoformat()
+
 
     def request_stop(*_):
         global stop
         stop = True
 
-    def launch():
-        if os.environ.get("ENABLE_STARTUP_SCRIPT") != "true":
-            print("startup: disabled")
-            return None
-        # Check each path component. Give Bash the checked descriptor, never a reopened path.
-        directory = os.open("/opt/data", os.O_RDONLY | os.O_DIRECTORY)
+
+    def directory(parts, create=False):
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            for component in (".config", "olares"):
-                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                os.close(directory)
-                directory = child
-                info = os.fstat(directory)
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
-                    print("startup: rejected directory owner or permissions")
-                    return None
-            fd = os.open("startup.sh", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            try:
+            for part in parts:
+                if create:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
                 info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or info.st_mode & 0o022):
-                    print("startup: rejected file type, owner or permissions")
-                    return None
-                return subprocess.Popen(
-                    ["/bin/bash", "--noprofile", "--norc", f"/proc/self/fd/{fd}"],
-                    pass_fds=(fd,), stdin=subprocess.DEVNULL, cwd="/opt/data",
-                    start_new_session=True, umask=0o077,
-                )
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise ValueError('unsafe owner or permissions on ' + part)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+    def report(state, **fields):
+        data = json.dumps(dict(state=state, started_at=started, **fields)) + '\n'
+        print('startup:', data.rstrip())
+        # Never follow a user-supplied status link or truncate an existing file.
+        try:
+            fd = directory(('.local', 'state', 'olares'), create=True)
+            try:
+                temp = '.status-' + secrets.token_hex(12)
+                out = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
+                try:
+                    with os.fdopen(out, 'w') as stream:
+                        stream.write(data)
+                    os.replace(temp, 'startup.status', src_dir_fd=fd, dst_dir_fd=fd)
+                except OSError:
+                    os.unlink(temp, dir_fd=fd)
+                    raise
             finally:
                 os.close(fd)
+        except (OSError, ValueError) as exc:
+            print('startup: cannot update status:', exc)
+
+
+    def launch():
+        folder = directory(('.config', 'olares'))
+        try:
+            fd = os.open('startup.sh', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         finally:
-            os.close(directory)
+            os.close(folder)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError('unsafe startup.sh type, owner or permissions')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                previous = b''
+                for block in iter(lambda: stream.read(65536), b''):
+                    if b'\r\n' in previous + block:
+                        raise ValueError('CRLF detected, save startup.sh with LF line endings')
+                    previous = block[-1:]
+            os.lseek(fd, 0, os.SEEK_SET)
+            return subprocess.Popen(
+                ['/bin/bash', '--noprofile', '--norc', f'/proc/self/fd/{fd}'],
+                pass_fds=(fd,), stdin=subprocess.DEVNULL, cwd=home,
+                start_new_session=True, umask=0o077,
+            )
+        finally:
+            os.close(fd)
+
 
     def reap():
+        """True while any child remains, including adopted orphans."""
         while True:
             try:
                 pid, status = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                return
-            if pid == 0:
-                return
-            if job and pid == job.pid:
+                return False
+            if not pid:
+                return True
+            if job and job.pid == pid and job.returncode is None:
                 job.returncode = os.waitstatus_to_exitcode(status)
-                print(f"startup: exit={job.returncode}")
+                report('exited', pid=pid, exit_code=job.returncode)
+
+
+    def signal_children(sig, notified, groups):
+        # Only address our children, including services that started a new session.
+        # A new PID cannot replace a child between enumeration and signal before reap().
+        with open('/proc/thread-self/children') as children:
+            pids = set(map(int, children.read().split()))
+        notified.intersection_update(pids)
+        for pid in pids - notified:
+            try:
+                group = os.getpgid(pid)
+                if group == pid:
+                    os.killpg(pid, sig)
+                    groups.add(group)
+                elif group not in groups:
+                    os.kill(pid, sig)
+                notified.add(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError as exc:
+                print('startup: unable to notify child:', exc)
+
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, request_stop)
 
-    try:
-        job = launch()
-        if job:
-            print(f"startup: launched pid={job.pid}")
-    except FileNotFoundError as exc:
-        print(f"startup: missing {exc.filename} (expected ~/.config/olares/startup.sh)")
-    except OSError as exc:
-        print(f"startup: skipped ({exc.strerror})")
+    if os.environ.get('ENABLE_STARTUP_SCRIPT') == 'true':
+        try:
+            job = launch()
+            report('running', pid=job.pid)
+        except FileNotFoundError:
+            report('missing', reason='expected ~/.config/olares/startup.sh')
+        except (ValueError, OSError) as exc:
+            report('rejected', reason=str(exc))
 
-    # Keep terminal exec available even if the script fails.
     while not stop:
         reap()
-        time.sleep(0.5)
+        time.sleep(0.25)
 
-    if job and job.returncode is None:
-        try:
-            os.killpg(job.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        deadline = time.monotonic() + 10
-        while job.returncode is None and time.monotonic() < deadline:
-            reap()
+    for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, 1)):
+        deadline = time.monotonic() + timeout
+        notified, groups = set(), set()
+        while reap() and time.monotonic() < deadline:
+            signal_children(sig, notified, groups)
             time.sleep(0.05)
-        if job.returncode is None:
-            try:
-                os.killpg(job.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            job.wait()
 {{- end }}
